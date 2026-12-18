@@ -115,6 +115,7 @@ static int64_t linux_file_ioctl(open_file_t *open_file, uint64_t request, uint64
     return linux_compatibility_file_ioctl(file->file, (uint32_t)request, argument);
 }
 
+/* Every Linux entry point takes the Linux lock (linux_compatibility_call_enter), so the files need no kernel lock. */
 /* A device node's open file holds its own reference on the Linux file's node. */
 static void character_file_release(open_file_t *open_file) {
     vnode_release(&((linux_file_t *)open_file->private_data)->vnode);
@@ -123,21 +124,28 @@ static void character_file_release(open_file_t *open_file) {
 
 static const file_operations_t character_file_operations = {
     .read = linux_file_read, .poll = linux_file_poll, .ioctl = linux_file_ioctl, .release = character_file_release,
+    .lock_free = 1, .ioctl_lock_free = 1,
 };
 static const file_operations_t anonymous_file_operations = {
     .read = linux_file_read, .poll = linux_file_poll, .ioctl = linux_file_ioctl, .release = vnode_file_release,
+    .lock_free = 1, .ioctl_lock_free = 1,
 };
 
 void linux_compatibility_poll_wake(void *wrapper, unsigned int events) {
     linux_wait_queue_wake(&((linux_file_t *)wrapper)->poll_queue, (int)events);
 }
 
-/* Last reference to the node (descriptors and device-node opens): the Linux file loses the reference it held. */
+/* Last reference to the node: under the Linux lock, so a descriptor install that finds the wrapper revives it instead. */
 static void file_node_release(vnode_t *vnode) {
-    if (!vnode_release_finish(vnode)) return;
     linux_file_t *file = vnode->private;
-    *linux_compatibility_file_wrapper(file->file) = NULL;
-    linux_compatibility_file_put(file->file);
+    linux_compatibility_lock();
+    int last = vnode_release_finish(vnode);
+    if (last) {
+        *linux_compatibility_file_wrapper(file->file) = NULL;
+        linux_compatibility_file_put(file->file);
+    }
+    linux_compatibility_unlock();
+    if (!last) return;
     linux_wait_queue_destroy(&file->poll_queue);
     kfree(file);
 }
@@ -175,38 +183,44 @@ static int64_t placeholder_ioctl(open_file_t *file, uint64_t request, uint64_t a
 /* What a reserved descriptor holds until fd_install replaces it. */
 static const file_operations_t placeholder_operations = { .ioctl = placeholder_ioctl };
 
+/* The table is referenced: close_range may unshare it while a lock-free ioctl runs. */
+static fd_table_t *descriptor_table(void) { return fd_table_current() ? fd_table_current_reference() : NULL; }
+
 int linux_compatibility_descriptor_reserve(int close_on_exec) {
-    fd_table_t *table = fd_table_current();
+    fd_table_t *table = descriptor_table();
     if (!table) return -EBADF;
     open_file_t *placeholder = open_file_create(&placeholder_operations, O_RDONLY, VFS_TYPE_CHR);
-    if (!placeholder) return -ENOMEM;
-    return fd_install(table, placeholder, 0, close_on_exec);
+    int descriptor = placeholder ? fd_install(table, placeholder, 0, close_on_exec) : -ENOMEM;
+    fd_table_release(table);
+    return descriptor;
 }
 
 void linux_compatibility_descriptor_unreserve(int descriptor) {
-    fd_table_t *table = fd_table_current();
-    if (table) fd_close(table, descriptor);
+    fd_table_t *table = descriptor_table();
+    if (!table) return;
+    fd_close(table, descriptor);
+    fd_table_release(table);
 }
 
 /* fd_install consumes the caller's Linux reference; a file that already has its node keeps the one that node holds. */
 void linux_compatibility_descriptor_install(int descriptor, void *linux_file, unsigned int status_flags) {
-    fd_table_t *table = fd_table_current();
+    fd_table_t *table = descriptor_table();
     linux_file_t *file = *linux_compatibility_file_wrapper(linux_file);
     if (file) linux_compatibility_file_put(linux_file);
     else file = file_wrap(linux_file);
     open_file_t *open_file = NULL;
     if (!file || !table || open_file_from_vnode(&file->vnode, "anon_inode:[linux]", status_flags, &open_file) < 0) {
-        linux_compatibility_descriptor_unreserve(descriptor);
-        return;
+        if (table) fd_close(table, descriptor);
+    } else {
+        fd_install_at(table, descriptor, open_file, fd_close_on_exec_get(table, descriptor));
+        open_file_release(open_file);
     }
-    fd_install_at(table, descriptor, open_file, fd_close_on_exec_get(table, descriptor));
-    open_file_release(open_file);
+    if (table) fd_table_release(table);
 }
 
 /* fget: the Linux file behind a descriptor, with a new Linux reference; NULL for other files. */
 void *linux_compatibility_descriptor_file(int descriptor) {
-    fd_table_t *table = fd_table_current();
-    open_file_t *open_file = table ? fd_get_reference(table, descriptor) : NULL;
+    open_file_t *open_file = fd_table_current() ? fd_get_current_reference(descriptor) : NULL;
     if (!open_file) return NULL;
     void *linux_file = NULL;
     if (open_file->operations == &anonymous_file_operations || open_file->operations == &character_file_operations) {

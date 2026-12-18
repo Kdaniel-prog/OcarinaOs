@@ -68,6 +68,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex (linux-abi.md, "Sockets"). Other socket families take the kernel lock |
+| `ioctl` | the same lookup; then the file's own locks if its operations set `ioctl_lock_free` (DRM, `/dev/fb0`, the Linux shim's files: [drivers/graphics.md](../drivers/graphics.md#locking)), else the kernel lock; `FIOCLEX`, `FIONCLEX` and `FIONBIO` always take it |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -98,7 +99,8 @@ Rules for a lock-free call:
   retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
   under the kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
-  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection),
+  the DRM nodes, `/dev/fb0` and the Linux shim's files. `ioctl_lock_free` says the same for `ioctl`.
   Every other file takes the kernel lock in the lookup, until its stage converts it.
 
 ### Removing the kernel lock (KLOCK-1)
@@ -116,7 +118,10 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
    `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
-7. Device files: DRM, ALSA and evdev ioctls.
+7. Device files: DRM, ALSA and evdev ioctls. 🟡 Done: `ioctl` dispatch per file (`ioctl_lock_free`); DRM
+   (`card0`, `renderD128`), virtio-gpu, `/dev/fb0` and the Linux shim's files with their own locks
+   ([drivers/graphics.md](../drivers/graphics.md#locking)); smoke step 3 races 4 threads on one card0 file with 4 CPUs.
+   Left: ALSA and evdev.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
@@ -339,7 +344,10 @@ Take locks in this order; never the reverse.
    that takes only an address-space lock never waits for the kernel lock while it holds one.
    The Linux driver shim's **Linux lock** (sleeping, recursive per thread) also comes after the kernel lock; it is
    dropped whenever a Linux thread sleeps ([linux-driver-compatibility.md](../drivers/linux-driver-compatibility.md#threads-and-the-linux-lock)).
-2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
+   DRM's sleep locks follow the same rule, in the order `mode_lock`, `master_lock`, a file's `handle_lock`, its
+   `context_lock` ([drivers/graphics.md](../drivers/graphics.md#locking)).
+2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash; DRM's
+   `object_lock` and `event_lock`, virtio-gpu's `slot_lock` and `queue_lock`).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU).
@@ -373,9 +381,8 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
   buffers have their own sleeping locks (`kernel/lib/locks/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
   volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
-  queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the
-  free slots and the ring). DRM takes its own sleep locks (per-file `context_lock`, device `mode_lock`) and
-  reference-counts GEM objects across every sleep ([drivers/graphics.md](../drivers/graphics.md))..
+  queue interrupt too, each in its own command slot; `queue_lock` and `slot_lock` guard the ring and the free slots.
+  DRM has its own locks and atomic reference counts and needs no kernel lock ([drivers/graphics.md](../drivers/graphics.md#locking)).
   Each ALSA card has a sleep lock (`sound_card_t.lock`, taken by its ioctls, poll, open, close and service pass,
   dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
   card lock) ([drivers/audio.md](../drivers/audio.md)).

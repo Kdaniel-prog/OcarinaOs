@@ -55,8 +55,11 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 - **Descriptors.** `get_unused_fd_flags` reserves a slot in the caller's OcarinaOs table with a placeholder,
   `fd_install` replaces it with an open file of the Linux file's vnode (made on its first descriptor), and `fget`
   returns the Linux file behind a descriptor. So dma-buf and sync_file descriptors pass through `SCM_RIGHTS`, `dup`
-  and `close` like any other file.
-- **read, poll, ioctl** go to the file's `file_operations`. A Linux wait queue that `poll` registered on gets a hook
+  and `close` like any other file. The bridge references the descriptor table for each of these, since a lock-free
+  ioctl may race `close_range`'s unshare. The last release of a Linux file's vnode clears its wrapper under the Linux
+  lock, so an `fd_install` that finds the wrapper meanwhile revives the vnode instead of using a freed one.
+- **read, poll, ioctl** go to the file's `file_operations`, without the kernel lock (`lock_free`, `ioctl_lock_free`):
+  each enters Linux code through `linux_compatibility_call_enter`, which takes the Linux lock. A Linux wait queue that `poll` registered on gets a hook
   entry whose wake function wakes the vnode's OcarinaOs poll queue, so `poll`/`epoll` on a DRM fd sleeps until a
   vblank or flip event arrives. `read` gives the driver the kernel buffer the VFS passes; `copy_to_user` writes there
   directly for the length of the call.

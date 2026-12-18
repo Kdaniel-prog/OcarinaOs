@@ -13,6 +13,7 @@
 #include "lib/crypto/random.h"
 #include "sched/sched.h"
 #include "compatibility/linux/process/wait.h"
+#include "compatibility/linux/file/fd.h"
 #include "compatibility/linux/system/log/kmsg.h"
 #include "compatibility/linux/synchronization/ntsync/ntsync.h"
 #include "compatibility/linux/terminal/pseudoterminal/pseudoterminal.h"
@@ -206,13 +207,6 @@ static uint64_t fb0_mmap_phys(vnode_t *vn, uint64_t offset, uint64_t *size_out) 
     return virt_to_phys(base) + offset;
 }
 
-static int fb0_poll(vnode_t *vn, int events, poll_table_t *table) {
-    (void)vn; (void)table;
-    int r = 0;
-    if (events & POLLIN)  r |= POLLIN;
-    if (events & POLLOUT) r |= POLLOUT;
-    return r;
-}
 
 /* Linux x86-64 fbdev queries. Keep physical and MMIO addresses private. */
 #define FBIOGET_VSCREENINFO 0x4600
@@ -265,12 +259,42 @@ static int64_t fb0_ioctl(vnode_t *node, uint64_t request, uint64_t argument) {
     return -ENOTTY;
 }
 
+/* The framebuffer's address and size are fixed at boot, so fb0 needs no lock; like Linux char devices, no position lock. */
+static int64_t fb0_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    int64_t result = fb0_read(file->vnode, buffer, file->position, count);
+    if (result > 0) file->position += (uint64_t)result;
+    return result;
+}
+
+static int64_t fb0_file_write(open_file_t *file, const void *buffer, uint64_t count) {
+    int64_t result = fb0_write(file->vnode, buffer, file->position, count);
+    if (result > 0) file->position += (uint64_t)result;
+    return result;
+}
+
+static int fb0_file_poll(open_file_t *file, poll_table_t *table) {
+    (void)file; (void)table;
+    return POLLIN | POLLOUT;
+}
+
+static int64_t fb0_file_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
+    return fb0_ioctl(file->vnode, request, argument);
+}
+
+static const file_operations_t fb0_file_operations = {
+    .read = fb0_file_read, .write = fb0_file_write, .poll = fb0_file_poll, .ioctl = fb0_file_ioctl,
+    .release = vnode_file_release, .lock_free = 1, .ioctl_lock_free = 1,
+};
+
+static int fb0_open(vnode_t *vnode, open_file_t *file) {
+    (void)vnode;
+    file->operations = &fb0_file_operations;
+    return 0;
+}
+
 static vnode_ops_t fb0_ops = {
-    .ioctl     = fb0_ioctl,
-    .read      = fb0_read,
-    .write     = fb0_write,
+    .open      = fb0_open,
     .mmap_phys = fb0_mmap_phys,
-    .poll      = fb0_poll,
 };
 
 /* ── /dev/input/event0 — keyboard event ring buffer (evdev-style) ──
