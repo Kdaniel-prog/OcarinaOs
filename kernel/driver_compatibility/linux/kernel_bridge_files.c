@@ -124,11 +124,11 @@ static void character_file_release(open_file_t *open_file) {
 
 static const file_operations_t character_file_operations = {
     .read = linux_file_read, .poll = linux_file_poll, .ioctl = linux_file_ioctl, .release = character_file_release,
-    .lock_free = 1, .ioctl_lock_free = 1,
+    .lock_free = 1,
 };
 static const file_operations_t anonymous_file_operations = {
     .read = linux_file_read, .poll = linux_file_poll, .ioctl = linux_file_ioctl, .release = vnode_file_release,
-    .lock_free = 1, .ioctl_lock_free = 1,
+    .lock_free = 1,
 };
 
 void linux_compatibility_poll_wake(void *wrapper, unsigned int events) {

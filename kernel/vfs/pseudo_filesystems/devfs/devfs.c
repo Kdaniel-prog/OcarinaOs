@@ -284,7 +284,7 @@ static int64_t fb0_file_ioctl(open_file_t *file, uint64_t request, uint64_t argu
 
 static const file_operations_t fb0_file_operations = {
     .read = fb0_file_read, .write = fb0_file_write, .poll = fb0_file_poll, .ioctl = fb0_file_ioctl,
-    .release = vnode_file_release, .lock_free = 1, .ioctl_lock_free = 1,
+    .release = vnode_file_release, .lock_free = 1,
 };
 
 static int fb0_open(vnode_t *vnode, open_file_t *file) {

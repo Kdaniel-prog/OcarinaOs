@@ -203,7 +203,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
 
 ### Locking
 `/dev/dri/card0`, `renderD128` and `/dev/fb0` run `read`, `poll` and `ioctl` without the kernel lock on every CPU at
-once (`lock_free` and `ioctl_lock_free` in their file operations, KLOCK-1 stage 7 in
+once (`lock_free` in their file operations, which covers `ioctl` too, KLOCK-1 stage 7 in
 [../kernel/scheduler.md](../kernel/scheduler.md#removing-the-kernel-lock-klock-1)). Nothing in `kernel/drm` or the virtio-gpu
 driver relies on the kernel lock or on "nothing else runs". The locks, outermost first:
 | Lock | Kind | Guards |
@@ -230,8 +230,7 @@ driver relies on the kernel lock or on "nothing else runs". The locks, outermost
 - **`/dev/fb0`** reads only the boot framebuffer's fixed address and size, so it needs no lock (its file position has
   none, as Linux character devices).
 - **Still under the kernel lock:** `open` of the nodes (VFS path lookup, stage 6), `mmap` (stage 4/5), the last
-  `close` of a file (`open_file_release`), the descriptor requests `FIOCLEX`, `FIONCLEX` and `FIONBIO`, growing a
-  descriptor table during a PRIME export, and the kernel threads (display worker), which start with it but do not rely
+  `close` of a file (`open_file_release`), growing a descriptor table during a PRIME export, and the kernel threads (display worker), which start with it but do not rely
   on it.
 - **Race check:** `drm_test` starts 4 threads on one card0 file that create, map, fill, PRIME-export and re-import,
   verify and close 64 buffers each (`[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents

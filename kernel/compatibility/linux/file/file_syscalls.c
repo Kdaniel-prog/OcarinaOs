@@ -5,7 +5,6 @@
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
 #include "mm/heap/heap.h"
-#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define ANONYMOUS_FILE_PERMISSIONS    0600
@@ -386,10 +385,12 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     case F_GETFD: return fd_close_on_exec_get(table, (int)fd) ? FD_CLOEXEC : 0;
     case F_SETFD: fd_close_on_exec_set(table, (int)fd, (argument & FD_CLOEXEC) != 0); return 0;
     case F_GETFL: return file->status_flags;
-    case F_SETFL:
-        file->status_flags = (file->status_flags & ~(uint32_t)(O_APPEND | O_NONBLOCK)) |
-                             ((uint32_t)argument & (O_APPEND | O_NONBLOCK));
+    case F_SETFL: {   /* a lock-free FIONBIO may change the same word meanwhile */
+        uint32_t old = __atomic_load_n(&file->status_flags, __ATOMIC_RELAXED), wanted;
+        do wanted = (old & ~(uint32_t)(O_APPEND | O_NONBLOCK)) | ((uint32_t)argument & (O_APPEND | O_NONBLOCK));
+        while (!__atomic_compare_exchange_n(&file->status_flags, &old, wanted, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
         return 0;
+    }
     case F_GETLK: case F_SETLK: case F_SETLKW:
     case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
         return file_lock_fcntl(table, (int)fd, (int)command, argument);
@@ -400,29 +401,26 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     }
 }
 
-/* Called with the kernel lock held: the requests every descriptor answers, as fcntl does. */
-static int64_t descriptor_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
+/* Lock-free (KLOCK-1 stage 7): a file whose operations are not lock_free gets the kernel lock in the lookup. */
+static int64_t file_ioctl(open_file_t *file, int fd, uint64_t request, uint64_t argument) {
+    int32_t nonblocking;
     switch (request) {
-    case FIOCLEX:  fd_close_on_exec_set(current_files(), (int)fd, 1); return 0;
-    case FIONCLEX: fd_close_on_exec_set(current_files(), (int)fd, 0); return 0;
-    default: {
-        int32_t nonblocking;
+    case FIOCLEX:  fd_close_on_exec_set(current_files(), fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(current_files(), fd, 0); return 0;
+    case FIONBIO:
         if (get_user(nonblocking, argument) < 0) return -EFAULT;
-        if (nonblocking) file->status_flags |= O_NONBLOCK;
-        else file->status_flags &= ~(uint32_t)O_NONBLOCK;
+        if (nonblocking) __atomic_fetch_or(&file->status_flags, O_NONBLOCK, __ATOMIC_RELAXED);
+        else __atomic_fetch_and(&file->status_flags, ~(uint32_t)O_NONBLOCK, __ATOMIC_RELAXED);
         return 0;
-    }
+    default:
+        return file->operations->ioctl ? file->operations->ioctl(file, request, argument) : -ENOTTY;
     }
 }
 
-/* Runs without the kernel lock for files whose ioctl takes its own locks (docs/kernel/scheduler.md, KLOCK-1). */
 static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
-    open_file_t *file = fd_get_current_reference((int)fd);
+    open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
-    int descriptor_request = request == FIOCLEX || request == FIONCLEX || request == FIONBIO;
-    if (descriptor_request || !file->operations->ioctl_lock_free) kernel_lock_acquire();
-    int64_t result = descriptor_request ? descriptor_ioctl(file, fd, request, argument)
-                   : file->operations->ioctl ? file->operations->ioctl(file, request, argument) : -ENOTTY;
+    int64_t result = file_ioctl(file, (int)fd, request, argument);
     open_file_release(file);
     return result;
 }
