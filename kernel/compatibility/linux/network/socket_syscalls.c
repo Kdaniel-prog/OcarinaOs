@@ -209,7 +209,11 @@ static int64_t unix_write(open_file_t *file, const void *buffer, uint64_t count)
 
 static int64_t unix_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
     if (request != FIONREAD) return -ENOTTY;
-    return put_user((int32_t)ring_used(file->private_data), argument);
+    unix_sock_t *socket = file->private_data;
+    unix_sock_lock(socket);
+    int32_t pending = (int32_t)ring_used(socket);
+    unix_sock_unlock(socket);
+    return put_user(pending, argument);
 }
 
 static void unix_release(open_file_t *file) {

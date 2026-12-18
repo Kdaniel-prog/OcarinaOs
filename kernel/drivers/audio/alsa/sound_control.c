@@ -170,9 +170,10 @@ static int control_poll(vnode_t *vnode, int events, struct poll_table *table) {
 }
 
 static int control_open(vnode_t *vnode, struct open_file *file) {
-    (void)file;
     sound_card_t *card = vnode->private;
-    return __atomic_load_n(&card->disconnected, __ATOMIC_ACQUIRE) ? -ENODEV : 0;
+    if (__atomic_load_n(&card->disconnected, __ATOMIC_ACQUIRE)) return -ENODEV;
+    sound_file_attach(file);
+    return 0;
 }
 
 static void control_release(vnode_t *vnode) { sound_node_release(vnode, vnode->private); }

@@ -47,6 +47,13 @@ then the device's control lock, then the xHCI lock. Callbacks never take a class
 that keeps an asynchronous transfer in flight ends it with `xhci_transfer_cancel` (UVC bulk cameras); its callback may
 still run once with a stop code meanwhile, and `XHCI_TRANSFER_STUCK` means the buffer must never be reused.
 
+The device tree (`devices[]`, hubs, ports, class driver binding and `disconnect`) belongs to the USB thread alone:
+enumeration, hub status changes, unplug and the class drivers' `poll` hooks all run there, so it needs no lock of its
+own. Fields a callback shares with the thread are read under the xHCI lock (HID's restart state in `hid_poll`). Files
+on a USB device hold their class driver's references (ALSA card, V4L2 device), so an unplug that races an open file
+only marks it disconnected; the memory goes with the last reference. The evdev event ring has its own irqsave
+spinlock, because HID callbacks and ACPI events fill it from any thread while a reader drains it.
+
 ## xHCI driver
 
 Bring-up per controller: map BAR0 with `vmm_map_mmio`, take ownership from the firmware (USB Legacy Support

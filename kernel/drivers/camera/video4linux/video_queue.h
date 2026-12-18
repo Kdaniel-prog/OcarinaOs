@@ -32,7 +32,7 @@ typedef struct {
     video_buffer_t *last;
 } video_buffer_list_t;
 
-/* buffers, count and owner change under the device lock while not streaming; lock (irqsave) guards the rest against the driver. */
+/* buffers, count and owner change under the device lock while not streaming (buffers and count also under lock, for mmap); lock (irqsave) guards the rest. */
 typedef struct {
     spinlock_t lock;
     video_buffer_t *buffers[VIDEO_QUEUE_MAXIMUM_BUFFERS];

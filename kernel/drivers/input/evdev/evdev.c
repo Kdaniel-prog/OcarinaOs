@@ -1,6 +1,7 @@
 /* kernel/drivers/input/evdev/evdev.c — per-device /dev/input/eventN nodes with the Linux evdev ABI (see docs/drivers/input.md). */
 #include "evdev.h"
 #include "hal/platform/serial.h"
+#include "hal/cpu/spinlock.h"
 #include "hal/platform/time/system_timer.h"
 #include "vfs/vfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
@@ -94,6 +95,7 @@ struct evdev_device {
     input_event_t ring[EVDEV_RING_EVENTS];
     uint32_t      ring_head;
     uint32_t      ring_tail;
+    spinlock_t    ring_lock;      /* irqsave: producers (HID callbacks, ACPI events) run in any thread */
     device_t      input_device;   /* /sys/class/input/inputN */
     device_t      event_device;   /* /sys/class/input/eventN, the node's 13:64+N */
 };
@@ -149,6 +151,8 @@ void evdev_set_axis(evdev_device_t *device, uint16_t code, int32_t minimum, int3
 }
 
 static void ring_push(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
+    uint64_t now = system_timer_nanoseconds();
+    uint64_t flags = spinlock_acquire_save(&device->ring_lock);
     uint32_t next = (device->ring_tail + 1) % EVDEV_RING_EVENTS;
     if (next == device->ring_head) {
         // Linux semantics: drop what is queued and tell the reader with SYN_DROPPED.
@@ -158,10 +162,17 @@ static void ring_push(evdev_device_t *device, uint16_t type, uint16_t code, int3
         value = 0;
         next = (device->ring_tail + 1) % EVDEV_RING_EVENTS;
     }
-    uint64_t now = system_timer_nanoseconds();
     device->ring[device->ring_tail] = (input_event_t){
         now / NANOSECONDS_PER_SECOND, (now % NANOSECONDS_PER_SECOND) / NANOSECONDS_PER_MICROSECOND, type, code, value };
     device->ring_tail = next;
+    spinlock_release_restore(&device->ring_lock, flags);
+}
+
+static int ring_empty(evdev_device_t *device) {
+    uint64_t flags = spinlock_acquire_save(&device->ring_lock);
+    int empty = device->ring_head == device->ring_tail;
+    spinlock_release_restore(&device->ring_lock, flags);
+    return empty;
 }
 
 void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
@@ -215,21 +226,22 @@ static int64_t evdev_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_
     evdev_device_t *device = vnode->private;
     if (device->gone) return -ENODEV;
     if (length < sizeof(input_event_t)) return -EINVAL;
-    if (device->ring_head == device->ring_tail) return -EAGAIN;
     uint64_t copied = 0;
+    uint64_t flags = spinlock_acquire_save(&device->ring_lock);   /* buffer is kernel memory: the file layer copies it out */
     while (device->ring_head != device->ring_tail && copied + sizeof(input_event_t) <= length) {
         bytes_copy((uint8_t *)buffer + copied, &device->ring[device->ring_head], sizeof(input_event_t));
         device->ring_head = (device->ring_head + 1) % EVDEV_RING_EVENTS;
         copied += sizeof(input_event_t);
     }
-    return (int64_t)copied;
+    spinlock_release_restore(&device->ring_lock, flags);
+    return copied ? (int64_t)copied : -EAGAIN;
 }
 
 static int evdev_poll(vnode_t *vnode, int events, poll_table_t *table) {
     evdev_device_t *device = vnode->private;
     poll_wait(table, &device->queue);
     if (device->gone) return POLLERR | POLLHUP;
-    return (events & POLLIN) && device->ring_head != device->ring_tail ? POLLIN : 0;
+    return (events & POLLIN) && !ring_empty(device) ? POLLIN : 0;
 }
 
 /* Copies a bitmap or string reply, truncated to the caller's buffer; returns the bytes copied. */

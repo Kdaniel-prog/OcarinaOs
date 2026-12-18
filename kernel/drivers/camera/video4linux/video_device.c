@@ -354,12 +354,9 @@ static int node_open(vnode_t *vnode, open_file_t *file) {
 }
 
 static vnode_t *node_map(open_file_t *file, uint64_t *offset, int *error) {
-    video_device_t *device = file->private_data;
-    sleep_lock_acquire(&device->lock);
+    video_device_t *device = file->private_data;   /* no device lock: mmap holds the address-space lock (docs/drivers/camera.md) */
     *error = -ENODEV;
-    vnode_t *node = device_disconnected(device) ? NULL : video_queue_map(&device->queue, offset, error);
-    sleep_lock_release(&device->lock);
-    return node;
+    return device_disconnected(device) ? NULL : video_queue_map(&device->queue, offset, error);
 }
 
 static vnode_ops_t node_operations = { .open = node_open, .release = node_release, .mmap_redirect = node_map };

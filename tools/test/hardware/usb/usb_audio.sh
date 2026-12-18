@@ -13,7 +13,7 @@ BOOT_TIMEOUT_SECONDS=300
 QMP_TIMEOUT_SECONDS=60
 TONE_HERTZ=1000
 mkdir -p "$directory/root"
-if ! gcc -static -O2 -o "$directory/root/ocarina-autostart" tools/test/hardware/usb/usb_audio_test.c >"$directory/build.log" 2>&1 \
+if ! gcc -static -O2 -pthread -o "$directory/root/ocarina-autostart" tools/test/hardware/usb/usb_audio_test.c >"$directory/build.log" 2>&1 \
     || ! /usr/sbin/mkfs.ext4 -q -F -d "$directory/root" "$directory/disk.img" 16M >>"$directory/build.log" 2>&1; then
     report FAIL "USB audio test disk (tools/test/hardware/usb/usb_audio_test.c)"
     tail -5 "$directory/build.log"
@@ -55,6 +55,7 @@ redirect_checks=(
     "OCARINA-USB-AUDIO-UAC2-CAPTURE-OK|UAC2: capture delivers the device's sample ramp in order"
     "OCARINA-USB-AUDIO-UAC1-CAPTURE-16K-OK|UAC1: capture at 16 kHz after SET_CUR on the endpoint"
     "OCARINA-USB-AUDIO-UAC1-CAPTURE-48K-OK|UAC1: capture at 48 kHz"
+    "OCARINA-USB-AUDIO-UAC1-RACE-OK|UAC1: capture while three threads call STATUS, poll and the volume controls (lock-free files)"
     "OCARINA-USB-AUDIO-UAC2-UNPLUG-PLAYBACK-OK|UAC2: unplug during playback: ENODEV, POLLERR, nodes gone"
     "OCARINA-USB-AUDIO-UAC1-UNPLUG-CAPTURE-OK|UAC1: unplug during capture: ENODEV, POLLERR, nodes gone"
     "OCARINA-USB-AUDIO-TEST-DONE|usb-redir: the guest test finished"

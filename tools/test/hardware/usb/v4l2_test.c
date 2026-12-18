@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,8 @@
 #define NODE_GONE_SECONDS   10
 #define CAMERA_COUNT        3
 #define JPEG_MARKER_BYTES   2
+#define RACE_THREADS        3
+#define RACE_PAUSE_MICROSECONDS 500
 
 typedef struct {
     const char *card;               /* product string of the usb_redirect_device.py personality */
@@ -322,6 +325,50 @@ static int owner_check(int descriptor, const char *path) {
     return passed;
 }
 
+/* ── Concurrency ──────────────────────────────────────────────────────── */
+
+typedef struct {
+    int descriptor;
+    int stop;
+    int errors;
+} race_t;
+
+/* Controls must always work; QUERYBUF and mmap may see no buffers (EINVAL) while the main thread reallocates them. */
+static void *race_hammer(void *argument) {
+    race_t *race = argument;
+    for (uint32_t round = 0; !__atomic_load_n(&race->stop, __ATOMIC_RELAXED); round++) {
+        struct v4l2_control brightness = { V4L2_CID_BRIGHTNESS, (int32_t)(round % 64) };
+        int32_t value;
+        int passed = request(race->descriptor, VIDIOC_S_CTRL, &brightness) == 0
+                  && control_value(race->descriptor, V4L2_CID_BRIGHTNESS, &value) == 0 && value >= 0 && value < 64;
+        struct v4l2_buffer buffer = { .index = round % BUFFER_COUNT, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };
+        if (request(race->descriptor, VIDIOC_QUERYBUF, &buffer) == 0) {
+            void *mapped = mmap(NULL, buffer.length, PROT_READ, MAP_SHARED, race->descriptor, buffer.m.offset);
+            if (mapped != MAP_FAILED) munmap(mapped, buffer.length);
+            else passed = passed && errno == EINVAL;
+        } else passed = passed && errno == EINVAL;
+        struct pollfd entry = { race->descriptor, POLLIN, 0 };
+        passed = passed && poll(&entry, 1, 0) >= 0;
+        if (!passed) __atomic_add_fetch(&race->errors, 1, __ATOMIC_RELAXED);
+        usleep(RACE_PAUSE_MICROSECONDS);
+    }
+    return NULL;
+}
+
+/* A whole stream_check (S_FMT, REQBUFS, mmap, streaming, REQBUFS 0) while other threads use the same file: no file lock serializes them. */
+static int race_check(int descriptor) {
+    race_t race = { .descriptor = descriptor };
+    pthread_t threads[RACE_THREADS];
+    int started = 0;
+    while (started < RACE_THREADS && pthread_create(&threads[started], NULL, race_hammer, &race) == 0) started++;
+    frame_format_t small = { V4L2_PIX_FMT_YUYV, 160, 120 };
+    int passed = started == RACE_THREADS && stream_check(descriptor, &small);
+    __atomic_store_n(&race.stop, 1, __ATOMIC_RELAXED);
+    for (int index = 0; index < started; index++) pthread_join(threads[index], NULL);
+    if (!passed || race.errors) printf("[v4l2-test] race: %d threads, %d failed calls\n", started, race.errors);
+    return passed && race.errors == 0;
+}
+
 /* ── Cameras ──────────────────────────────────────────────────────────── */
 
 static int camera_open(const camera_t *camera) { return open(camera->path, O_RDWR | O_NONBLOCK | O_CLOEXEC); }
@@ -338,6 +385,7 @@ static void camera_checks(const camera_t *camera) {
     report(camera->check, "STREAM-MJPEG", stream_check(descriptor, &jpeg), "MJPEG frames");
     report(camera->check, "EXPBUF", export_check(descriptor), "dma-buf export");
     report(camera->check, "OWNER", owner_check(descriptor, camera->path), "a second open file changed the owner's queue");
+    report(camera->check, "RACE", descriptor >= 0 && race_check(descriptor), "controls, QUERYBUF, mmap or poll from other threads while streaming");
     if (descriptor >= 0) close(descriptor);
 }
 

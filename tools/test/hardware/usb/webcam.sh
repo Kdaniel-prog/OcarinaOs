@@ -19,7 +19,7 @@ if [ -z "$redirect_qemu" ]; then
     report SKIP "UVC cameras over usb-redir: no QEMU with usb-redir (install qemu-system-x86 from the distribution)"
     exit 0
 fi
-if ! gcc -static -O2 -o "$directory/root/ocarina-autostart" tools/test/hardware/usb/v4l2_test.c >"$directory/build.log" 2>&1 \
+if ! gcc -static -O2 -pthread -o "$directory/root/ocarina-autostart" tools/test/hardware/usb/v4l2_test.c >"$directory/build.log" 2>&1 \
     || ! /usr/sbin/mkfs.ext4 -q -F -d "$directory/root" "$directory/disk.img" 16M >>"$directory/build.log" 2>&1; then
     report FAIL "webcam test disk (tools/test/hardware/usb/v4l2_test.c)"
     tail -5 "$directory/build.log"
@@ -37,6 +37,7 @@ guest_checks=(
     "OCARINA-V4L2-ISOCHRONOUS-STREAM-MJPEG-OK|isochronous: MJPEG frames from SOI to EOI"
     "OCARINA-V4L2-ISOCHRONOUS-EXPBUF-OK|isochronous: EXPBUF dma-buf maps the same frame and outlives REQBUFS 0"
     "OCARINA-V4L2-ISOCHRONOUS-OWNER-OK|isochronous: a second open file gets EBUSY on the owner's queue"
+    "OCARINA-V4L2-ISOCHRONOUS-RACE-OK|isochronous: streaming while three threads set controls, QUERYBUF, mmap and poll (lock-free file)"
     "OCARINA-V4L2-BULK-QUERYCAP-OK|bulk: QUERYCAP"
     "OCARINA-V4L2-BULK-FORMATS-OK|bulk: formats, frame sizes and intervals"
     "OCARINA-V4L2-BULK-FORMAT-OK|bulk: format and frame rate negotiation"
@@ -46,6 +47,7 @@ guest_checks=(
     "OCARINA-V4L2-BULK-STREAM-MJPEG-OK|bulk: MJPEG frames"
     "OCARINA-V4L2-BULK-EXPBUF-OK|bulk: dma-buf export"
     "OCARINA-V4L2-BULK-OWNER-OK|bulk: queue owner"
+    "OCARINA-V4L2-BULK-RACE-OK|bulk: streaming with three threads on the same file"
     "OCARINA-V4L2-INVALID-FORMATS-OK|malformed descriptors: the frame without a size is skipped, the camera still works"
     "OCARINA-V4L2-ISOCHRONOUS-UNPLUG-OK|isochronous: unplug while streaming: the wait fails, POLLERR, ENODEV, the node goes"
     "OCARINA-V4L2-BULK-UNPLUG-OK|bulk: unplug while streaming"

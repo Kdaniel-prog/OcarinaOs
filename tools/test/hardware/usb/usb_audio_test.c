@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,8 @@
 #define RAMP_MASK             0x7FFF
 #define RAMP_BREAKS_ALLOWED   3          /* packets the user-space device generator may drop when the host is busy */
 #define UNPLUG_SECONDS        30
+#define RACE_THREADS          3
+#define RACE_PAUSE_MICROSECONDS 500
 #define BITS_PER_BYTE         8
 
 typedef enum { PATTERN_TONE, PATTERN_RAMP } pattern_t;
@@ -288,21 +291,13 @@ static void play_check(const card_t *card, const char *check, const stream_forma
 }
 
 /* The device's ramp must arrive in order; a dropped packet shows as a break. */
-static int capture(int card, const stream_format_t *format, unsigned periods, unsigned *breaks) {
+static int capture_frames(int pcm, unsigned periods, unsigned *breaks) {
     static int16_t samples[PERIOD_FRAMES];
-    int pcm = pcm_open(card, 0);
-    if (pcm < 0 || !pcm_configure(pcm, format)) {
-        if (pcm >= 0) close(pcm);
-        return 0;
-    }
     int previous = -1, nonzero = 0;
     *breaks = 0;
     for (unsigned period = 0; period < periods; period++) {
         struct snd_xferi transfer = { 0, samples, PERIOD_FRAMES };
-        if (ioctl(pcm, SNDRV_PCM_IOCTL_READI_FRAMES, &transfer) != 0 || transfer.result != PERIOD_FRAMES) {
-            close(pcm);
-            return 0;
-        }
+        if (ioctl(pcm, SNDRV_PCM_IOCTL_READI_FRAMES, &transfer) != 0 || transfer.result != PERIOD_FRAMES) return 0;
         for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
             int value = samples[frame] & RAMP_MASK;
             if (previous >= 0 && value != ((previous + 1) & RAMP_MASK)) (*breaks)++;
@@ -310,9 +305,19 @@ static int capture(int card, const stream_format_t *format, unsigned periods, un
             previous = value;
         }
     }
+    return nonzero;
+}
+
+static int capture(int card, const stream_format_t *format, unsigned periods, unsigned *breaks) {
+    int pcm = pcm_open(card, 0);
+    if (pcm < 0 || !pcm_configure(pcm, format)) {
+        if (pcm >= 0) close(pcm);
+        return 0;
+    }
+    int captured = capture_frames(pcm, periods, breaks);
     ioctl(pcm, SNDRV_PCM_IOCTL_DROP);
     close(pcm);
-    return nonzero;
+    return captured;
 }
 
 static void capture_check(const card_t *card, const char *check, const stream_format_t *format, unsigned periods) {
@@ -320,6 +325,57 @@ static void capture_check(const card_t *card, const char *check, const stream_fo
     int captured = capture(card->card, format, periods, &breaks);
     printf("[usb-audio-test] %s: %u frames at %u Hz, %u ramp breaks\n", check, periods * PERIOD_FRAMES, format->rate, breaks);
     report(check, captured && breaks <= RAMP_BREAKS_ALLOWED, "READI or the ramp");
+}
+
+/* ── Concurrency ──────────────────────────────────────────────────────── */
+
+typedef struct {
+    int pcm;
+    int control;
+    struct snd_ctl_elem_id volume;
+    int stop;
+    int errors;
+} race_t;
+
+/* One of the threads that use the stream and its card while the main thread reads frames: no file lock serializes them. */
+static void *race_hammer(void *argument) {
+    race_t *race = argument;
+    while (!__atomic_load_n(&race->stop, __ATOMIC_RELAXED)) {
+        struct snd_pcm_status status;
+        struct snd_ctl_elem_value value;
+        struct pollfd entry = { race->pcm, POLLIN, 0 };
+        memset(&status, 0, sizeof(status));
+        memset(&value, 0, sizeof(value));
+        value.id = race->volume;
+        int passed = ioctl(race->pcm, SNDRV_PCM_IOCTL_STATUS, &status) == 0 && poll(&entry, 1, 0) >= 0
+                  && ioctl(race->control, SNDRV_CTL_IOCTL_ELEM_READ, &value) == 0
+                  && ioctl(race->control, SNDRV_CTL_IOCTL_ELEM_WRITE, &value) >= 0;
+        if (!passed) __atomic_add_fetch(&race->errors, 1, __ATOMIC_RELAXED);
+        usleep(RACE_PAUSE_MICROSECONDS);
+    }
+    return NULL;
+}
+
+static int capture_race(const card_t *card, const stream_format_t *format, unsigned periods) {
+    race_t race = { .pcm = pcm_open(card->card, 0), .control = control_open(card->card) };
+    struct snd_ctl_elem_info info = { 0 };
+    int passed = race.pcm >= 0 && race.control >= 0 && pcm_configure(race.pcm, format)
+              && element_info(race.control, "Mic Capture Volume", &info) == 0;
+    race.volume = info.id;
+    pthread_t threads[RACE_THREADS];
+    int started = 0;
+    while (passed && started < RACE_THREADS && pthread_create(&threads[started], NULL, race_hammer, &race) == 0) started++;
+    unsigned breaks = 0;
+    passed = passed && started == RACE_THREADS && capture_frames(race.pcm, periods, &breaks);
+    __atomic_store_n(&race.stop, 1, __ATOMIC_RELAXED);
+    for (int index = 0; index < started; index++) pthread_join(threads[index], NULL);
+    if (race.pcm >= 0) {
+        ioctl(race.pcm, SNDRV_PCM_IOCTL_DROP);
+        close(race.pcm);
+    }
+    if (race.control >= 0) close(race.control);
+    printf("[usb-audio-test] race: %u frames with %d threads, %d failed calls\n", periods * PERIOD_FRAMES, started, race.errors);
+    return passed && race.errors == 0;
 }
 
 /* ── Unplug ───────────────────────────────────────────────────────────── */
@@ -437,6 +493,7 @@ static void redirected_devices(const card_t *headset, const card_t *microphone) 
     capture_check(headset, "UAC2-CAPTURE", &mono, 48);
     capture_check(microphone, "UAC1-CAPTURE-16K", &mono_slow, 16);
     capture_check(microphone, "UAC1-CAPTURE-48K", &mono, 48);
+    report("UAC1-RACE", capture_race(microphone, &mono, 48), "STATUS, poll or the volume from other threads during capture");
     unplug_t unplug[] = {
         { headset, sixteen, 1, PATTERN_RAMP, "UAC2-UNPLUG-PLAYBACK" },
         { microphone, mono, 0, PATTERN_RAMP, "UAC1-UNPLUG-CAPTURE" },

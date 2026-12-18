@@ -71,10 +71,12 @@ Ioctls: `QUERYCAP`, `ENUM_FMT`, `G/S/TRY_FMT`, `ENUM_FRAMESIZES`, `ENUM_FRAMEINT
   (`EAGAIN`); `poll`, `select` and `epoll` report `POLLIN` for a done buffer and `POLLERR` while stopped.
 
 ## Locking
-- `video_device_t.lock` (sleeping): ioctls, `mmap`, the owner's close, unplug and every driver operation (class
-  requests use the camera's one DMA page under it). `DQBUF` drops it while it sleeps.
-- `video_queue_t.lock` (spinlock, interrupts off): the queued and done lists, buffer states, `streaming`, `error` and
-  the frame sequence. Transfer callbacks take it; it is never held while sleeping, copying user memory or taking
+- `video_device_t.lock` (sleeping): ioctls, the owner's close, unplug and every driver operation (class
+  requests use the camera's one DMA page under it). `DQBUF` drops it while it sleeps. `mmap` does not take it: the
+  mmap caller holds the address-space lock, and an ioctl holding the video lock may fault on user memory.
+- `video_queue_t.lock` (spinlock, interrupts off): the queued and done lists, buffer states, `streaming`, `error`,
+  the frame sequence, and the buffer table, which `REQBUFS` publishes and unpublishes under it so `mmap` looks a
+  buffer up and takes its reference under it alone (vnodes are released after it is dropped). Transfer callbacks take it; it is never held while sleeping, copying user memory or taking
   another lock (the wake-up comes after it is released).
 - The xHCI lock: transfer callbacks run under it and they alone touch the stream state (`running`, the frame being
   filled, the bulk payload). `uvc_stream_stop` clears `running` under it before it stops the transfers, so no callback
@@ -82,7 +84,8 @@ Ioctls: `QUERYCAP`, `ENUM_FMT`, `G/S/TRY_FMT`, `ENUM_FRAMESIZES`, `ENUM_FRAMEINT
 - Order: video lock, then the xHCI lock, then the queue lock, then a wait queue's lock. The `/dev/video*` file
   operations are `lock_free`: `poll` and `close` run without the kernel lock; `disconnected` and `references` are atomics.
   Sleepers use `linux_wait_queue_sleep_unless`, which rechecks the queue under its lock, so a wake-up from a callback
-  between the check and the sleep is not lost.
+  between the check and the sleep is not lost. `make test` step 31 streams while three threads set controls, call
+  `QUERYBUF`, map buffers and poll the same file (`RACE` on both cameras).
 
 ## Unplug
 The USB core disables the slot first: isochronous packets complete as cancelled, a pending bulk transfer gets the

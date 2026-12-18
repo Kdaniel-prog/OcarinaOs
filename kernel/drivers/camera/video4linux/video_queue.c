@@ -103,11 +103,14 @@ void video_queue_stream_off(video_queue_t *queue, uint8_t error) {
 
 void video_queue_free(video_queue_t *queue) {
     video_queue_stream_off(queue, queue->error);
-    for (uint32_t index = 0; index < queue->count; index++) {
-        vnode_release(&queue->buffers[index]->node);
-        queue->buffers[index] = NULL;
-    }
+    video_buffer_t *released[VIDEO_QUEUE_MAXIMUM_BUFFERS];
+    uint64_t flags = spinlock_acquire_save(&queue->lock);   /* unpublished first: mmap looks buffers up without the device lock */
+    uint32_t count = queue->count;
+    memory_copy(released, queue->buffers, count * sizeof(released[0]));
+    memory_zero(queue->buffers, sizeof(queue->buffers));
     queue->count = 0;
+    spinlock_release_restore(&queue->lock, flags);
+    for (uint32_t index = 0; index < count; index++) vnode_release(&released[index]->node);
     queue->owner = NULL;
 }
 
@@ -122,13 +125,15 @@ int video_queue_request(video_queue_t *queue, struct v4l2_requestbuffers *reques
     if (request->count == 0) return 0;
     if (buffer_bytes == 0 || buffer_bytes > VIDEO_QUEUE_MAXIMUM_BUFFER_BYTES) return -EINVAL;
     uint32_t wanted = request->count < VIDEO_QUEUE_MAXIMUM_BUFFERS ? request->count : VIDEO_QUEUE_MAXIMUM_BUFFERS;
-    while (queue->count < wanted) {
-        video_buffer_t *buffer = buffer_allocate(queue->count, buffer_bytes);
-        if (!buffer) break;
-        queue->buffers[queue->count++] = buffer;
-    }
-    if (queue->count == 0) return -ENOMEM;
-    request->count = queue->count;
+    video_buffer_t *allocated[VIDEO_QUEUE_MAXIMUM_BUFFERS];
+    uint32_t count = 0;
+    while (count < wanted && (allocated[count] = buffer_allocate(count, buffer_bytes))) count++;
+    if (count == 0) return -ENOMEM;
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
+    memory_copy(queue->buffers, allocated, count * sizeof(allocated[0]));
+    queue->count = count;
+    spinlock_release_restore(&queue->lock, flags);
+    request->count = count;
     return 0;
 }
 
@@ -249,13 +254,16 @@ int video_queue_poll(video_queue_t *queue, poll_table_t *table) {
 /* Like Linux vb2_mmap: the offset must be a buffer's start as QUERYBUF reported it. */
 vnode_t *video_queue_map(video_queue_t *queue, uint64_t *offset, int *error) {
     *error = -EINVAL;
-    if (queue->count == 0) return NULL;
-    uint64_t stride = queue->buffers[0]->node.size;
-    uint64_t index = *offset / stride;
-    if (*offset % stride || index >= queue->count) return NULL;
-    *offset = 0;
-    vnode_retain(&queue->buffers[index]->node);
-    return &queue->buffers[index]->node;
+    vnode_t *node = NULL;
+    uint64_t flags = spinlock_acquire_save(&queue->lock);
+    uint64_t stride = queue->count ? queue->buffers[0]->node.size : 0;
+    if (stride && *offset % stride == 0 && *offset / stride < queue->count) {
+        node = &queue->buffers[*offset / stride]->node;
+        vnode_retain(node);
+        *offset = 0;
+    }
+    spinlock_release_restore(&queue->lock, flags);
+    return node;
 }
 
 /* ── Driver side ───────────────────────────────────────────────────────── */

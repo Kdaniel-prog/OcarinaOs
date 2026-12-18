@@ -19,6 +19,7 @@ static const uint16_t lock_free_syscalls[] = {
     1,   /* write */
     3,   /* close */
     7,   /* poll */
+    16,  /* ioctl */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */

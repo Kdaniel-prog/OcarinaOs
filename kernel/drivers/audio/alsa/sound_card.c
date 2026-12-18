@@ -8,6 +8,7 @@
 #include "mm/heap/heap.h"
 #include "core/kernel_services.h"
 #include "compatibility/linux/linux_uapi.h"
+#include "compatibility/linux/file/fd.h"
 #include <stddef.h>
 
 #define SOUND_MAJOR             116
@@ -90,6 +91,28 @@ void sound_node_remove(const char *name) {
     text_append(&text, name);
     vfs_unlink(path, 0);
 }
+
+/* The node operations lock the card or the timer themselves (docs/drivers/audio.md "Card lock"). */
+static int64_t sound_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    vnode_t *vnode = file->vnode;
+    return vnode->ops->read ? vnode->ops->read(vnode, buffer, 0, count) : -EINVAL;
+}
+
+static int sound_file_poll(open_file_t *file, poll_table_t *table) {
+    vnode_t *vnode = file->vnode;
+    return vnode->ops->poll(vnode, POLLIN | POLLOUT, table);
+}
+
+static int64_t sound_file_ioctl(open_file_t *file, uint64_t request, uint64_t argument) {
+    vnode_t *vnode = file->vnode;
+    return vnode->ops->ioctl(vnode, request, argument);
+}
+
+static const file_operations_t sound_file_operations = {
+    .read = sound_file_read, .poll = sound_file_poll, .ioctl = sound_file_ioctl, .release = vnode_file_release, .lock_free = 1,
+};
+
+void sound_file_attach(open_file_t *file) { file->operations = &sound_file_operations; }
 
 /* Like evdev: open files and dentries keep an unlinked node, and the card, until their last reference. */
 void sound_node_release(vnode_t *vnode, sound_card_t *card) {

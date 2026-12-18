@@ -48,8 +48,14 @@ sleeps sees a stream that claims to be running. Lock order: card lock, then the 
 The card table has its own spinlock: `sound_card_get` returns a card with a reference taken under it, and a
 registration lock orders the creation and removal of `/dev/snd` nodes. A PCM waiter counts the wake-ups it may miss
 while it drops the card lock (`wake_sequence`) and sleeps with `linux_wait_queue_sleep_unless`, so no wake-up from
-another CPU is lost. Every PCM, control and timer path therefore runs correctly without the kernel lock; the files
-still take it until KLOCK-1 stage 7 sets `lock_free` on them ([../kernel/scheduler.md](../kernel/scheduler.md)).
+another CPU is lost. Every PCM, control and timer path therefore runs correctly without the kernel lock, and every
+`/dev/snd` open installs `lock_free` file operations (`sound_file_attach`): read, poll and ioctl reach the node without
+it (KLOCK-1 stage 7, [../kernel/scheduler.md](../kernel/scheduler.md#files-without-the-kernel-lock)). `mmap` of a PCM ring
+takes no card lock, because the mmap caller holds the address-space lock and a card-lock holder may fault on user
+memory: `HW_PARAMS` publishes the ring's physical address before its virtual one (release order) and the mapping
+reads them, `disconnected` and the state with atomic loads. The global PCM timer keeps its fields under its own
+`timer_lock` spinlock and copies to user memory only after releasing it. `make test` step 30 checks capture while
+three threads call `STATUS`, poll and the volume controls on the same card (`UAC1-RACE`).
 
 **Hot-unplug** (`sound_card_disconnect`, from the driver's thread): under the card lock the card becomes
 `disconnected`, so no driver operation runs afterwards, and every open stream goes to `SNDRV_PCM_STATE_DISCONNECTED`.

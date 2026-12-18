@@ -167,3 +167,6 @@ int sound_node_create(const sound_node_t *node);
 void sound_node_remove(const char *name);
 /* From a card node's vnode release: frees the vnode and drops its card reference once it is unlinked and unused. */
 void sound_node_release(vnode_t *vnode, sound_card_t *card);
+/* Every /dev/snd node's open installs these: read, poll and ioctl reach its vnode operations without the kernel lock. */
+struct open_file;
+void sound_file_attach(struct open_file *file);

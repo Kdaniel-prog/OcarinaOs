@@ -65,6 +65,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
+| `ioctl` | the same lookup; `FIONBIO` and `F_SETFL` change the status flags atomically, `FIOCLEX` under the table's spinlock; then the file's own lock, or the kernel lock for a file that is not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex (linux-abi.md, "Sockets"). Other socket families take the kernel lock |
@@ -98,7 +99,8 @@ Rules for a lock-free call:
   retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
   under the kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
-  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection), ALSA `/dev/snd/*` (the card's sleep
+  lock, the timer's spinlock) and `/dev/video*` (the device's sleep lock and the queue's spinlock).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
 
 ### Removing the kernel lock (KLOCK-1)
@@ -116,7 +118,10 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    `close` and `dup`; step 10 checks that 4 threads make at least 2.5 times the round trips of one for each (1.5 for
    `dup` and `close`, which share one table lock as on Linux). Left: AF_INET sockets, which need the network stack's own lock first.
 6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
-7. Device files: DRM, ALSA and evdev ioctls.
+7. Device files: DRM, ALSA and evdev ioctls. 🟡 Done: ALSA and V4L2 files (read, poll, ioctl; `mmap` without the card
+   or video lock, [drivers/audio.md](../drivers/audio.md), [drivers/camera.md](../drivers/camera.md)), the evdev ring's
+   spinlock, the USB core and class drivers ([drivers/usb.md](../drivers/usb.md#locking)); step 30 and 31 race checks.
+   Left: DRM and evdev files are not `lock_free` yet; the `mmap` call itself still takes the kernel lock.
 8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)

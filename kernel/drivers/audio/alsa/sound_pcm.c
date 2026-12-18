@@ -447,6 +447,15 @@ static int pcm_geometry_set(sound_pcm_t *pcm, const pcm_constraints_t *choice) {
     return 0;
 }
 
+/* mmap reads the buffer without the card lock (it runs under the address-space lock), so the address is published last. */
+static int pcm_buffer_allocate(sound_pcm_t *pcm) {
+    dma_buffer_t buffer;
+    if (!dma_allocate(PCM_BUFFER_PAGES, pcm->card->dma_limit, &buffer)) return -1;
+    pcm->buffer.physical_address = buffer.physical_address;
+    __atomic_store_n(&pcm->buffer.virtual_address, buffer.virtual_address, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     if (pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED) return -EBADFD;
     struct snd_pcm_hw_params params;
@@ -454,7 +463,7 @@ static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     pcm_constraints_t choice = { 0 };
     constraints_read(&choice, &params);
     if (constraints_choose(pcm_capabilities(pcm), &choice) != 0 || pcm_geometry_set(pcm, &choice) != 0) return -EINVAL;
-    if (!pcm->buffer.virtual_address && !dma_allocate(PCM_BUFFER_PAGES, pcm->card->dma_limit, &pcm->buffer)) return -ENOMEM;
+    if (!pcm->buffer.virtual_address && pcm_buffer_allocate(pcm) != 0) return -ENOMEM;
     sound_bytes_zero(pcm->buffer.virtual_address, SOUND_BUFFER_BYTES_MAXIMUM);
     pcm->boundary = pcm->buffer_size;
     while (pcm->boundary * 2 <= PCM_BOUNDARY_LIMIT - pcm->buffer_size) pcm->boundary *= 2;
@@ -754,9 +763,10 @@ static int pcm_poll(vnode_t *vnode, int events, poll_table_t *table) {
     return ready;
 }
 
+/* Without the card lock: a card-lock holder may fault on user memory, which needs the address-space lock mmap holds. */
 static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size) {
     sound_pcm_t *pcm = vnode->private;
-    if (pcm->card->disconnected) return 0;
+    if (__atomic_load_n(&pcm->card->disconnected, __ATOMIC_ACQUIRE)) return 0;
     if (offset == SNDRV_PCM_MMAP_OFFSET_STATUS_OLD || offset == SNDRV_PCM_MMAP_OFFSET_STATUS_NEW) {
         *size = PCM_PAGE_SIZE;
         return pcm->status_page.physical_address;
@@ -767,7 +777,8 @@ static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *siz
         *size = PCM_PAGE_SIZE;
         return pcm->control_page.physical_address;
     }
-    if (!pcm->buffer.virtual_address || pcm->state == SNDRV_PCM_STATE_OPEN || offset >= SOUND_BUFFER_BYTES_MAXIMUM) return 0;
+    if (!__atomic_load_n(&pcm->buffer.virtual_address, __ATOMIC_ACQUIRE) || __atomic_load_n(&pcm->state, __ATOMIC_RELAXED) == SNDRV_PCM_STATE_OPEN
+        || offset >= SOUND_BUFFER_BYTES_MAXIMUM) return 0;
     *size = SOUND_BUFFER_BYTES_MAXIMUM - offset;
     return pcm->buffer.physical_address + offset;
 }
@@ -794,11 +805,11 @@ static int pcm_open_locked(sound_pcm_t *pcm) {
 }
 
 static int pcm_open(vnode_t *vnode, struct open_file *file) {
-    (void)file;
     sound_pcm_t *pcm = vnode->private;
     sleep_lock_acquire(&pcm->card->lock);
     int result = pcm_open_locked(pcm);
     sleep_lock_release(&pcm->card->lock);
+    if (result == 0) sound_file_attach(file);
     return result;
 }
 
