@@ -106,6 +106,8 @@ void sched_set_group(thread_t *thread, sched_group_t *group);
 void sched_pressure_stall_begin(pressure_resource_t resource);
 void sched_pressure_stall_end(pressure_resource_t resource);
 
+/* Thread context: moves an AP's threads and timers away and parks it (docs/kernel/scheduler.md); 0, -EINVAL or -EBUSY. */
+int      sched_cpu_offline(uint32_t cpu);
 /* Asks cpu to run the scheduler soon (an IPI unless it is the caller); safe from any context. */
 void     sched_request_reschedule(uint32_t cpu);
 /* Frequency governor input (Linux cpufreq_update_util): runs on cpu at every scheduler event, interrupts off, run queue locked. */

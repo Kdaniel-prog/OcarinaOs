@@ -6,6 +6,8 @@
 void local_apic_initialize_bootstrap(uint64_t physical_address);
 /* Enable the LAPIC of the calling application processor; the registers are already mapped. */
 void local_apic_initialize_application_processor(void);
+/* The bootstrap CPU after S3: the same setup again (the firmware left the LAPIC in its reset state). */
+void local_apic_resume(void);
 
 uint32_t local_apic_id(void);
 uint32_t local_apic_bootstrap_id(void);   /* destination of IOAPIC and MSI interrupts */
@@ -13,6 +15,9 @@ void     local_apic_end_of_interrupt(void);
 
 void     local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector);
 void     local_apic_send_nmi(uint32_t destination_apic_id);   /* reaches a CPU even with interrupts off (panic, kexec) */
+/* CPU online (Intel MP specification B.4): INIT resets the CPU, STARTUP starts it in real mode at start_page (below 1 MiB). */
+void     local_apic_send_init(uint32_t destination_apic_id);
+void     local_apic_send_startup(uint32_t destination_apic_id, uint64_t start_page);
 
 /* Calibration: count down from the maximum (divide by 16, interrupt masked) and read how far it got. */
 void     local_apic_timer_start_counting(void);

@@ -268,8 +268,9 @@ kernel reads the TSC, the HPET and the LAPIC timer at each edge, then the PIT is
   CPU. Every system call charges user and system time, and an HPET read is a slow device access (in QEMU it takes the
   emulator's global lock), so with the HPET there the lock-free calls would not scale.
 - `tick_count` (10 ms units) is derived from the clock for older code (`linux_sleep`, poll and futex timeouts).
-- `system_timer_resynchronize()` re-reads the clock base and the RTC offset. Boot uses it; resume from suspend
-  (PWR-6) must call it before threads run again.
+- `system_timer_resynchronize()` re-reads the clock base and the RTC offset; boot uses it. S3 uses
+  `system_timer_suspend`/`system_timer_resume`: the monotonic clock continues from where it stopped, the wall clock and
+  `CLOCK_BOOTTIME` move on by the RTC time spent asleep ([drivers/sleep.md](../drivers/sleep.md)).
 
 Boot prints, for example, `[TIMER] TSC 3401 MHz not invariant, clock source HPET, one-shot LAPIC timer in count mode,
 no ARAT`. QEMU without `-cpu host` does not report an invariant TSC, so the HPET is the clock there.
@@ -340,7 +341,7 @@ Take locks in this order; never the reverse.
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
-5. **Timer queue lock** (per CPU).
+5. **Timer queue lock** (per CPU). Two at once (CPU offline) are taken by address order.
 6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), the clock lock (`clock_lock` in `system/time.c`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
    queue lock) and other leaf locks: nothing is taken inside them.
 
@@ -348,16 +349,30 @@ All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (inter
 `sched_wake` may be called from interrupt handlers; `wait_queue_wait`, `sched_block_current` and the kernel lock
 may not.
 
-## CPU offline and online (design for suspend PWR-6 and thermal limits)
-Not implemented yet. The plan:
-1. Clear the CPU's bit in `scheduler_cpu_mask`, so `select_cpu` and stealing skip it.
-2. Send it a reschedule IPI; in its idle loop it moves every ready thread and every armed timer event to online CPUs
-   (timers re-armed on the target with the same deadline), then threads pinned only to it get their affinity widened,
-   as Linux does.
-3. It clears its bit in `per_cpu_online_mask` (TLB shootdowns stop targeting it), masks its LAPIC timer and halts with
-   interrupts off (or enters INIT wait).
-4. Online is the AP start path again: `cpu_initialize_current`, the LAPIC and timer setup, then `sched_idle()`.
-For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then the APs come back online.
+## CPU offline and online
+Used by S3 ([drivers/sleep.md](../drivers/sleep.md)); the bootstrap CPU never goes offline.
+
+**Offline** (`sched_cpu_offline`, `kernel/sched/sched.c`, called in thread context):
+1. The CPU's bit leaves `scheduler_cpu_mask`, so `select_cpu`, stealing and `schedule` stop giving it threads; its
+   bit is set in `offline_requested_mask` and it gets a reschedule IPI. The thread running there is preempted and
+   lands in its own queue.
+2. In its idle loop (interrupts off) the CPU claims the request (atomic fetch-and, so only one side acts), moves every
+   queued thread through `place_thread` (which retries if the CPU it chose left meanwhile) and every timer event to the
+   bootstrap CPU (`timer_migrate_cpu`: both timer queue locks in address order, deadlines unchanged), then sends the
+   bootstrap CPU a reschedule IPI so it reprograms its timer.
+3. `smp_offline_current_cpu` stops its LAPIC timer, leaves `per_cpu_online_mask` under the TLB shootdown lock
+   (`tlb_leave_current_cpu`, interrupts briefly on while it waits for the lock so a shootdown in progress can finish;
+   none targets it afterwards), wakes the waiter and halts with interrupts off. Only INIT gets it out.
+4. The caller waits on a wait queue for the online bit to clear, at most 1 s. If the CPU never claimed the request it
+   stays online and the call returns `EBUSY`; once claimed it always finishes.
+
+**Online** (`smp_cpu_online`): INIT, STARTUP twice through the real-mode trampoline
+(`kernel/hal/cpu/smp/real_mode_trampoline.c`), straight to long mode on the CPU's old stack. The CPU loads the
+bootstrap CPU's saved control state (CR0, CR4, EFER, XCR0, PAT, MTRRs), runs the normal AP start path
+(`cpu_resume_current`, LAPIC and timer, `sched_idle`) and sets its bits again. A thread pinned only to an offline CPU
+waits in no queue on a CPU it may not use: `place_thread` puts it on an online CPU for the time being.
+
+On resume the bootstrap CPU's clock is re-based (`system_timer_resume`) before any AP comes back.
 
 ## Known risks and gaps
 - Linux blocking (`kernel/compatibility/linux/process/wait.c`) is still separate from `wait_queue_t`; it is protected by the kernel lock,

@@ -53,6 +53,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/hal/platform/time/hpet.c \
             kernel/hal/platform/time/rtc.c \
             kernel/hal/cpu/cpu.c \
+            kernel/hal/cpu/suspend/cpu_state.c \
+            kernel/hal/cpu/smp/real_mode_trampoline.c \
             kernel/hal/cpu/interrupts/local_apic.c \
             kernel/hal/cpu/smp/smp.c \
             kernel/hal/cpu/smp/tlb.c \
@@ -230,6 +232,7 @@ UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 ASM_SRCS := kernel/sched/context_switch.asm \
             kernel/core/kexec/kexec_relocate.asm \
             kernel/arch/x86_64/irq.asm \
+            kernel/arch/x86_64/real_mode_trampoline.asm \
             kernel/arch/x86_64/smp_entry.asm \
             kernel/arch/x86_64/syscall.asm \
             kernel/arch/x86_64/user_copy.asm \

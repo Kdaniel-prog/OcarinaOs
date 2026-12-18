@@ -118,6 +118,23 @@ void timer_event_arm(timer_event_t *timer, uint64_t deadline) {
     interrupts_restore(flags);
 }
 
+/* Both queues locked, in address order like the run queues, so no cancel sees the timer between them. */
+void timer_migrate_cpu(uint32_t source_cpu, uint32_t target_cpu) {
+    timer_queue_t *source = &timer_queues[source_cpu], *target = &timer_queues[target_cpu];
+    timer_queue_t *first = source < target ? source : target, *second = source < target ? target : source;
+    uint64_t flags = interrupts_save_and_disable();
+    spinlock_acquire(&first->lock);
+    spinlock_acquire(&second->lock);
+    for (balanced_tree_node_t *node; (node = balanced_tree_first(&source->events));) {
+        balanced_tree_remove(&source->events, node);
+        timer_of(node)->queue_cpu = (int32_t)target_cpu;
+        balanced_tree_insert(&target->events, node);
+    }
+    spinlock_release(&second->lock);
+    spinlock_release(&first->lock);
+    interrupts_restore(flags);
+}
+
 void timer_initialize(void) {
     for (int cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) {
         timer_queues[cpu].lock = (spinlock_t)SPINLOCK_INITIALIZER;
