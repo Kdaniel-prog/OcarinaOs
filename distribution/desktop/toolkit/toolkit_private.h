@@ -23,6 +23,8 @@ struct toolkit_canvas {
     float             scale;
     float             width, height;   /* logical pixels */
     toolkit_window_t *window;
+    toolkit_rectangle_t clip;          /* hit regions are cut to it while clipped is set */
+    int               clipped;
 };
 
 typedef struct {
@@ -53,6 +55,7 @@ typedef struct {
     toolkit_rectangle_t area;
     uint32_t            flags;
     int                 scrollable;
+    int                 group;
 } toolkit_recorded_region_t;
 
 /* Region indices refer to the last frame's draw order; a stable layout keeps them valid for the next frame. */
@@ -66,6 +69,20 @@ typedef struct {
     int   pending_text_length, pending_backspace;
     float pending_scroll;
 } toolkit_interaction_t;
+
+/* The open dropdown: its list is drawn after the page, so it lies on top and takes the input (dropdown.c). */
+typedef struct {
+    int                     owner;           /* region index of the open dropdown, TOOLKIT_NO_REGION: closed */
+    int                     owner_drawn;     /* the owner was drawn in this frame */
+    int                     changed;         /* region index of a dropdown whose choice changed, reported in the next frame */
+    int                     highlighted;     /* the option the arrow keys are on */
+    int                     reveal;          /* scroll the highlighted option into view on the next frame */
+    float                   scroll;
+    toolkit_rectangle_t     anchor;
+    const toolkit_option_t *options;
+    int                     count;
+    int                    *selected;
+} toolkit_dropdown_state_t;
 
 #define TOOLKIT_CORNER_CACHE_SIZE 32
 
@@ -89,6 +106,7 @@ struct toolkit_window {
     toolkit_buffers_t         buffers;
     toolkit_input_t           input;
     toolkit_interaction_t     interaction;
+    toolkit_dropdown_state_t  dropdown;
     icon_library_t           *icons;
     toolkit_corner_mask_t     corner_masks[TOOLKIT_CORNER_CACHE_SIZE];
     toolkit_text_engine_t    *text;
@@ -110,8 +128,13 @@ void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed);
 void toolkit_interaction_scroll(toolkit_window_t *window, float delta);
 void toolkit_interaction_key(toolkit_window_t *window, const toolkit_key_t *key, const char *text);
 int  toolkit_region_last_has_focus(const toolkit_canvas_t *canvas);
+void toolkit_dropdown_close(toolkit_window_t *window);
+void toolkit_dropdown_list_draw(toolkit_canvas_t *canvas);
+int  toolkit_dropdown_key(toolkit_window_t *window, const toolkit_key_t *key);
 toolkit_text_engine_t *toolkit_text_engine_open(const char *path);
 int  toolkit_buffers_resize(toolkit_window_t *window, int width, int height);
 toolkit_buffer_t *toolkit_buffers_free_one(toolkit_window_t *window);
 void toolkit_buffers_release(toolkit_buffers_t *buffers);
 pixman_color_t toolkit_pixman_color(toolkit_color_t color);
+/* toolkit_draw_box with the straight edges of the stroke dashed, like CSS border-style: dashed. */
+void toolkit_draw_dashed_box(toolkit_canvas_t *canvas, const toolkit_box_t *box);

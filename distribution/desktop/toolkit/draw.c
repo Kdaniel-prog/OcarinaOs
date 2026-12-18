@@ -9,6 +9,7 @@
 #define WALLPAPER_ANGLE     160.0f
 #define DEGREES_PER_HALF_TURN 180.0f
 #define WALLPAPER_GLOW_STOPS 2
+#define DASH_LENGTH         4.0f   /* logical pixels of each dash and each gap */
 
 typedef struct {
     float                   x, y, radius_x, radius_y;
@@ -38,6 +39,7 @@ typedef struct {
     pixman_image_t *source;
     device_box_t    box;
     int             radius, stroke;   /* device pixels; stroke 0 fills the shape */
+    int             dash;             /* device pixels of each dash and gap on the straight edges, 0: solid */
 } rounded_shape_t;
 
 static uint16_t premultiplied_channel(uint32_t channel, uint32_t alpha) {
@@ -114,6 +116,18 @@ static void rounded_corners(toolkit_canvas_t *canvas, const rounded_shape_t *sha
     paint(canvas, &(piece_t){ shape->source, mask, radius, radius, { box->x1 - radius, box->y1 - radius, box->x1, box->y1 } });
 }
 
+/* A straight edge, cut into dashes along its longer side when the shape is dashed. */
+static void edge_paint(toolkit_canvas_t *canvas, const rounded_shape_t *shape, const device_box_t *edge) {
+    int dash = shape->dash, horizontal = edge->x1 - edge->x0 > edge->y1 - edge->y0;
+    if (dash <= 0) { paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, *edge }); return; }
+    int start = horizontal ? edge->x0 : edge->y0, end = horizontal ? edge->x1 : edge->y1;
+    for (int position = start; position < end; position += 2 * dash) {
+        int stop = position + dash < end ? position + dash : end;
+        device_box_t piece = horizontal ? (device_box_t){ position, edge->y0, stop, edge->y1 } : (device_box_t){ edge->x0, position, edge->x1, stop };
+        paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, piece });
+    }
+}
+
 static void rounded_paint(toolkit_canvas_t *canvas, const rounded_shape_t *shape) {
     const device_box_t *box = &shape->box;
     int radius = shape->radius, stroke = shape->stroke;
@@ -125,10 +139,10 @@ static void rounded_paint(toolkit_canvas_t *canvas, const rounded_shape_t *shape
         return;
     }
     int edge = radius > stroke ? radius : stroke;
-    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0 + radius, box->y0, box->x1 - radius, box->y0 + stroke } });
-    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0 + radius, box->y1 - stroke, box->x1 - radius, box->y1 } });
-    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x0, box->y0 + edge, box->x0 + stroke, box->y1 - edge } });
-    paint(canvas, &(piece_t){ shape->source, NULL, 0, 0, { box->x1 - stroke, box->y0 + edge, box->x1, box->y1 - edge } });
+    edge_paint(canvas, shape, &(device_box_t){ box->x0 + radius, box->y0, box->x1 - radius, box->y0 + stroke });
+    edge_paint(canvas, shape, &(device_box_t){ box->x0 + radius, box->y1 - stroke, box->x1 - radius, box->y1 });
+    edge_paint(canvas, shape, &(device_box_t){ box->x0, box->y0 + edge, box->x0 + stroke, box->y1 - edge });
+    edge_paint(canvas, shape, &(device_box_t){ box->x1 - stroke, box->y0 + edge, box->x1, box->y1 - edge });
 }
 
 static pixman_image_t *solid_source(toolkit_color_t color) {
@@ -177,20 +191,29 @@ static int device_radius(const toolkit_canvas_t *canvas, float radius, const dev
     return result < 0 ? 0 : result > limit ? limit : result;
 }
 
-void toolkit_draw_box(toolkit_canvas_t *canvas, const toolkit_box_t *box) {
+static void box_paint(toolkit_canvas_t *canvas, const toolkit_box_t *box, int dashed) {
     device_box_t area = device_box(canvas, &box->area);
     int radius = device_radius(canvas, box->radius, &area);
     pixman_image_t *fill = box->fill_gradient ? gradient_source(canvas, box->fill_gradient) : (box->fill >> 24) ? solid_source(box->fill) : NULL;
     if (fill) {
-        rounded_paint(canvas, &(rounded_shape_t){ fill, area, radius, 0 });
+        rounded_paint(canvas, &(rounded_shape_t){ fill, area, radius, 0, 0 });
         pixman_image_unref(fill);
     }
     if (!(box->stroke >> 24)) return;
     pixman_image_t *stroke = solid_source(box->stroke);
     if (!stroke) return;
     int stroke_width = (int)lroundf(box->stroke_width * canvas->scale);
-    rounded_paint(canvas, &(rounded_shape_t){ stroke, area, radius, stroke_width > 0 ? stroke_width : 1 });
+    int dash = dashed ? (int)lroundf(DASH_LENGTH * canvas->scale) : 0;
+    rounded_paint(canvas, &(rounded_shape_t){ stroke, area, radius, stroke_width > 0 ? stroke_width : 1, dash });
     pixman_image_unref(stroke);
+}
+
+void toolkit_draw_box(toolkit_canvas_t *canvas, const toolkit_box_t *box) {
+    box_paint(canvas, box, 0);
+}
+
+void toolkit_draw_dashed_box(toolkit_canvas_t *canvas, const toolkit_box_t *box) {
+    box_paint(canvas, box, 1);
 }
 
 void toolkit_draw_gradient(toolkit_canvas_t *canvas, const toolkit_gradient_t *gradient) {
@@ -244,7 +267,8 @@ void toolkit_draw_wallpaper(toolkit_canvas_t *canvas, const toolkit_rectangle_t 
         if (cache) pixman_image_unref(cache);
         cache = window->wallpaper = pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0);
         if (!cache) return;
-        toolkit_canvas_t target = { cache, canvas->scale, (float)width / canvas->scale, (float)height / canvas->scale, window };
+        toolkit_canvas_t target = { .image = cache, .scale = canvas->scale, .width = (float)width / canvas->scale,
+                                    .height = (float)height / canvas->scale, .window = window };
         wallpaper_render(&target, &(toolkit_rectangle_t){ 0, 0, target.width, target.height });
     }
     pixman_image_composite32(PIXMAN_OP_SRC, cache, NULL, canvas->image, 0, 0, 0, 0, box.x0, box.y0, width, height);

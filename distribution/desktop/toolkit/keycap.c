@@ -109,3 +109,14 @@ float toolkit_draw_text_with_keys(toolkit_canvas_t *canvas, const toolkit_text_t
 float toolkit_text_with_keys_height(toolkit_canvas_t *canvas, const toolkit_text_t *text) {
     return flow_run(canvas, text, 0);
 }
+
+float toolkit_text_with_keys_width(toolkit_canvas_t *canvas, const toolkit_text_t *text) {
+    token_t tokens[TOKEN_LIMIT];
+    flow_t flow = { canvas, text, 0, 0, 0, 0 };
+    flow.space_width = run_width(&flow, " ", 1, text->size);
+    int count = tokens_split(&flow, text->text, tokens);
+    float width = 0;
+    for (int index = 0; index < count; index++)
+        width += tokens[index].width + (tokens[index].space_after && index + 1 < count ? flow.space_width : 0);
+    return width;
+}

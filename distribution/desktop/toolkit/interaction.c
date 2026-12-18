@@ -43,12 +43,21 @@ void toolkit_interaction_frame_end(toolkit_window_t *window) {
     interaction->hovered = hovered;
 }
 
+static toolkit_rectangle_t rectangle_intersection(const toolkit_rectangle_t *first, const toolkit_rectangle_t *second) {
+    float left = first->x > second->x ? first->x : second->x, top = first->y > second->y ? first->y : second->y;
+    float right = first->x + first->width < second->x + second->width ? first->x + first->width : second->x + second->width;
+    float bottom = first->y + first->height < second->y + second->height ? first->y + first->height : second->y + second->height;
+    return (toolkit_rectangle_t){ left, top, right > left ? right - left : 0, bottom > top ? bottom - top : 0 };
+}
+
 uint32_t toolkit_region(toolkit_canvas_t *canvas, const toolkit_region_t *region) {
     toolkit_interaction_t *interaction = &canvas->window->interaction;
     int index = interaction->recording_count;
     if (index >= TOOLKIT_REGION_LIMIT) return 0;
-    interaction->regions[index] = (toolkit_recorded_region_t){ region->area, region->flags, region->scroll_offset != NULL };
+    toolkit_rectangle_t area = canvas->clipped ? rectangle_intersection(&region->area, &canvas->clip) : region->area;
+    interaction->regions[index] = (toolkit_recorded_region_t){ area, region->flags, region->scroll_offset != NULL, region->group };
     interaction->recording_count++;
+    if (region->flags & TOOLKIT_REGION_DISABLED) return 0;
     uint32_t state = 0;
     if (index == interaction->hovered) state |= TOOLKIT_HOVERED;
     if (index == interaction->pressed && index == interaction->hovered) state |= TOOLKIT_PRESSED;
@@ -60,6 +69,12 @@ uint32_t toolkit_region(toolkit_canvas_t *canvas, const toolkit_region_t *region
         interaction->activation_used = 1;
     }
     return state;
+}
+
+void toolkit_focus_reset(toolkit_canvas_t *canvas) {
+    toolkit_interaction_t *interaction = &canvas->window->interaction;
+    interaction->focused = interaction->pressed = interaction->activated = TOOLKIT_NO_REGION;
+    toolkit_dropdown_close(canvas->window);
 }
 
 int toolkit_region_last_has_focus(const toolkit_canvas_t *canvas) {
@@ -80,6 +95,7 @@ void toolkit_interaction_pointer_move(toolkit_window_t *window, float x, float y
 void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed) {
     toolkit_interaction_t *interaction = &window->interaction;
     int hovered = interaction->hovered;
+    if (hovered != TOOLKIT_NO_REGION && (interaction->regions[hovered].flags & TOOLKIT_REGION_DISABLED)) hovered = TOOLKIT_NO_REGION;
     if (pressed) {
         interaction->pressed = hovered;
         interaction->focus_visible = 0;
@@ -102,13 +118,46 @@ void toolkit_interaction_scroll(toolkit_window_t *window, float delta) {
     window->redraw_requested = 1;
 }
 
+static int valid_group(int group) {
+    return group > 0 && group < TOOLKIT_GROUP_LIMIT;
+}
+
+/* One bit per radio group that has a chosen member: Tab skips the group's other members. */
+static uint32_t groups_with_choice(const toolkit_interaction_t *interaction) {
+    uint32_t groups = 0;
+    for (int index = 0; index < interaction->region_count; index++) {
+        const toolkit_recorded_region_t *region = &interaction->regions[index];
+        if ((region->flags & TOOLKIT_REGION_CHECKED) && valid_group(region->group)) groups |= 1u << region->group;
+    }
+    return groups;
+}
+
+static int tab_stop(const toolkit_recorded_region_t *region, uint32_t groups) {
+    if ((region->flags & (TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_DISABLED)) != TOOLKIT_REGION_FOCUSABLE) return 0;
+    return !valid_group(region->group) || (region->flags & TOOLKIT_REGION_CHECKED) || !(groups & (1u << region->group));
+}
+
 static void focus_move(toolkit_interaction_t *interaction, int step) {
     int count = interaction->region_count;
     int index = interaction->focused != TOOLKIT_NO_REGION ? interaction->focused : (step > 0 ? -1 : count);
+    uint32_t groups = groups_with_choice(interaction);
     for (int tried = 0; tried < count; tried++) {
         index = (index + step + count) % count;
-        if (interaction->regions[index].flags & TOOLKIT_REGION_FOCUSABLE) { interaction->focused = index; return; }
+        if (tab_stop(&interaction->regions[index], groups)) { interaction->focused = index; return; }
     }
+}
+
+/* Arrow keys inside a radio group move the focus to the neighbouring member and choose it. */
+static int group_move(toolkit_interaction_t *interaction, int step) {
+    int focused = interaction->focused;
+    if (focused == TOOLKIT_NO_REGION || !valid_group(interaction->regions[focused].group)) return 0;
+    for (int index = focused + step; index >= 0 && index < interaction->region_count; index += step) {
+        const toolkit_recorded_region_t *region = &interaction->regions[index];
+        if (region->group != interaction->regions[focused].group || (region->flags & TOOLKIT_REGION_DISABLED)) continue;
+        interaction->focused = interaction->activated = index;
+        return 1;
+    }
+    return 1;
 }
 
 static int focused_takes_text(const toolkit_interaction_t *interaction) {
@@ -135,6 +184,10 @@ static int default_key(toolkit_interaction_t *interaction, const toolkit_key_t *
         if (interaction->focused == TOOLKIT_NO_REGION || focused_takes_text(interaction)) return 0;
         interaction->activated = interaction->focused;
         return 1;
+    case XKB_KEY_Up: case XKB_KEY_Left:
+        return group_move(interaction, -1);
+    case XKB_KEY_Down: case XKB_KEY_Right:
+        return group_move(interaction, 1);
     default:
         return 0;
     }
@@ -143,6 +196,7 @@ static int default_key(toolkit_interaction_t *interaction, const toolkit_key_t *
 void toolkit_interaction_key(toolkit_window_t *window, const toolkit_key_t *key, const char *text) {
     toolkit_interaction_t *interaction = &window->interaction;
     const toolkit_window_handlers_t *handlers = &window->options.handlers;
+    if (toolkit_dropdown_key(window, key)) { window->redraw_requested = 1; return; }
     int used = text_typed(interaction, key, text);
     if (!used && default_key(interaction, key)) { interaction->focus_visible = 1; used = 1; }
     if (!used && handlers->key) used = handlers->key(key, handlers->context);
