@@ -926,7 +926,6 @@ void sched_user_interrupt_return(trap_frame_t *frame) {
     thread_t *thread = sched_current();
     if (is_idle_thread(thread) || !user_return_pending || !user_return_pending(thread)) return;
     __asm__ volatile("sti");
-    kernel_lock_acquire();
     user_return_work(frame);
     __asm__ volatile("cli");
 }

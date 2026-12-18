@@ -130,12 +130,8 @@ static int interrupted_result(int64_t result) {
 
 /* A lock-free call returns straight to user mode unless signals, a stop, a freeze, io_uring work or a restart wait. */
 static void return_from_lock_free_call(linux_thread_t *thread, trap_frame_t *frame) {
-    if (kernel_lock_held() || interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) {
-        kernel_lock_acquire();
-        linux_return_from_syscall(frame);
-        return;
-    }
-    accounting_user_return(thread);
+    if (interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) linux_return_from_syscall(frame);
+    else accounting_user_return(thread);
 }
 
 void syscall_handle(trap_frame_t *frame) {

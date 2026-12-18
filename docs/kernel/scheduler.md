@@ -83,8 +83,11 @@ read is an emulated device access that takes QEMU's own global lock.
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
-  work, a CPU-time limit or a bad register state waits; only then the call takes the kernel lock and runs the normal
-  return path. A signal sent just after that check is delivered at the next kernel entry, as for a thread in user mode.
+  work, a CPU-time limit or a bad register state waits; only then it runs the normal return path, which takes no
+  kernel lock either: delivery, group stops and exits use the process lock, the freezer the cgroup lock, and only
+  io_uring task work still takes the kernel lock. A signal sent just after that check is delivered at the next kernel
+  entry, as for a thread in user mode. User-mode exceptions and interrupt returns run the same path without the
+  kernel lock; only a page fault the shared path cannot resolve takes it (stage 8).
 - **Faults on user memory:** a fault in `copy_to_user` tries the address-space lock alone first; a file, swap or
   low-memory fault takes the kernel lock for itself (`kernel_fault_on_user_memory`). With interrupts off and no kernel
   lock the fault fails with `-EFAULT`, like Linux's `pagefault_disable`.
@@ -195,19 +198,20 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
 8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
    fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
-9. Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
+9. ✅ Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
    (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
    `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
    with `tgkill` and `sigqueue` while `sigaction` flips the action, stops, continues and kills children from one thread
-   while another collects them with `waitpid`, and checks that ignored SIGCHLD reaps at once. Left: delivery on the way
-   back to user mode, which still takes the kernel lock around the process lock.
+   while another collects them with `waitpid`, and checks that ignored SIGCHLD reaps at once. Delivery on the way
+   back to user mode, after a call, an exception or an interrupt, runs without the kernel lock too.
 10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance (done: the PI lock), then the
     remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
     descriptor-creating calls (table above), then `uname`, `sethostname`, `setdomainname` and `setns`
     (`OCARINA-SCHED-UTS-RACES`), then `clone(CLONE_THREAD)` and the exit of a thread that is not the last under the
     cgroup lock (`OCARINA-SCHED-CGROUP-RACES`). Left: fork, execve, the last thread's exit, wait4, credentials,
     rlimits and `prctl`; terminal and io_uring teardown still need the kernel lock.
-11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
+11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
+    (done: user-mode exceptions enter without the kernel lock).
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
     tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
