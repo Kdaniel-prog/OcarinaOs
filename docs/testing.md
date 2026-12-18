@@ -128,15 +128,16 @@ Known findings (real undefined behaviour, not fixed yet):
 |---------|--------|
 | `make fuzz-partition` | the input is a whole disk: MBR, extended partitions, GPT with the backup header; every partition found is read at both ends |
 | `make fuzz-ext4`, `fuzz-fat`, `fuzz-exfat`, `fuzz-ntfs` | the input is a whole disk: mount it, then walk the tree (depth 4, 64 entries), look up and read every file (64 KiB) and read every symlink |
-| `make fuzz-smoke` | all five in parallel for `FUZZ_SECONDS` (default 30) each; about 1.5 minutes including the clang builds, plus about 4 minutes the first time, for the seed images. Not part of `make test`: a crash would fail every task until fixed |
+| `make fuzz-usb` | the input is a USB configuration descriptor: interfaces 0 to 3 go through the USB Audio parser (`usb_audio_descriptors.c`), the UVC parser (`uvc_descriptors.c`) and the shared walker (`usb_descriptors.c`) |
+| `make fuzz-smoke` | all six in parallel for `FUZZ_SECONDS` (default 30) each; about 1.5 minutes including the clang builds, plus about 4 minutes the first time, for the seed images. Not part of `make test`: a crash would fail every task until fixed |
 
-`FUZZ_SECONDS=600 make fuzz-ext4` runs one target longer. The seed corpus is built once into `.tmp/fuzz/seeds` by `tools/fuzz/make_seeds.sh`: the first 1 MiB of every partition image that `tools/test/storage/make_filesystem_disks.sh` builds (ext4 with and without a journal, error flag, bad block size and bad directory entry, FAT16 with a short FAT and with a cyclic chain, exFAT, NTFS) and small GPT and MBR disks made with the same tools. The working corpus is `.tmp/fuzz/corpus/<target>`; a crash input lands in `.tmp/fuzz/artifacts/<target>/`. Copy a small minimized one (`<binary> -minimize_crash=1 <input>`) to `tools/fuzz/crashes/`.
+`FUZZ_SECONDS=600 make fuzz-ext4` runs one target longer. The seed corpus is built once into `.tmp/fuzz/seeds` by `tools/fuzz/make_seeds.sh`: the first 1 MiB of every partition image that `tools/test/storage/make_filesystem_disks.sh` builds (ext4 with and without a journal, error flag, bad block size and bad directory entry, FAT16 with a short FAT and with a cyclic chain, exFAT, NTFS), small GPT and MBR disks made with the same tools, and the configuration descriptors of the usb-redir test devices (`usb_redirect_device.py`: UAC1, UAC2 and three UVC cameras). The working corpus is `.tmp/fuzz/corpus/<target>`; a crash input lands in `.tmp/fuzz/artifacts/<target>/`. Copy a small minimized one (`<binary> -minimize_crash=1 <input>`) to `tools/fuzz/crashes/`.
 
 Known crashes (not fixed yet; `make fuzz-ntfs` finds the first one within a minute and fails until it is fixed):
 - `kernel/vfs/disk_filesystems/ntfs/ntfs.c:921` `boot_sector_parse`: the sectors-per-cluster byte 0x81 to 0xC0 gives `1ULL << (256 - encoded)` with an exponent of 64 or more, which is undefined behaviour. Input: `tools/fuzz/crashes/ntfs-sectors-per-cluster-shift` (513 bytes; `.tmp/fuzz/ntfs <file>` reproduces it after `make fuzz-ntfs`). The same line is in the cppcheck baseline (`shiftTooManyBits`).
 - No crash in the partition scanner, ext4, FAT or exFAT after 7 minutes each (805 thousand executions for the partition scanner, 505 thousand for FAT, 529 thousand for exFAT, 70 thousand for ext4).
 
-Host-side limits: the harness never writes, renames or unlinks, so the write paths are not fuzzed yet; there is one sector size (512 bytes); network input and ioctls have no target.
+Host-side limits: the harness never writes, renames or unlinks, so the write paths are not fuzzed yet; there is one sector size (512 bytes); network input and ioctls have no target; USB class requests and payloads are not fuzzed.
 
 ## Parallel runs and stuck processes
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Builds and runs the libFuzzer targets (docs/testing.md, "Fuzzing"): fuzz.sh <partition|ext4|fat|exfat|ntfs|smoke> [seconds]
+# Builds and runs the libFuzzer targets (docs/testing.md, "Fuzzing"): fuzz.sh <partition|ext4|fat|exfat|ntfs|usb|smoke> [seconds]
 set -u
 cd "$(dirname "$0")/../.."
 target=${1:?target}
 seconds=${2:-30}
 output=.tmp/fuzz
 crashes_saved=tools/fuzz/crashes
-targets="partition ext4 fat exfat ntfs"
+targets="partition ext4 fat exfat ntfs usb"
 common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/partition.c kernel/lib/checksum/crc32.c kernel/lib/text/unicode.c kernel/lib/text/text.c kernel/vfs/cache/node_hash.c kernel/vfs/disk_filesystems/fat/cluster_cache.c"
 
 target_arguments() {  # target_arguments <target>: the harness, the filesystem under test and the longest input
@@ -16,6 +16,7 @@ target_arguments() {  # target_arguments <target>: the harness, the filesystem u
         fat)   echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/fat/fat.c -DMOUNT_FUNCTION=fat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/fat/fat.h\"'|1048576" ;;
         exfat) echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/exfat/exfat.c -DMOUNT_FUNCTION=exfat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/exfat/exfat.h\"'|1048576" ;;
         ntfs)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ntfs/ntfs.c -DMOUNT_FUNCTION=ntfs_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ntfs/ntfs.h\"'|1048576" ;;
+        usb)   echo "tools/fuzz/fuzz_usb_descriptors.c kernel/drivers/usb/usb_descriptors.c kernel/drivers/audio/usb/usb_audio_descriptors.c kernel/drivers/audio/alsa/sound_format.c kernel/drivers/camera/uvc/uvc_descriptors.c|65535" ;;
         *) echo "unknown target $1" >&2; exit 2 ;;
     esac
 }
@@ -30,7 +31,7 @@ build() {  # build <target>
 }
 
 ensure_seeds() {
-    [ -f "$output/seeds/.complete" ] || bash tools/fuzz/make_seeds.sh "$output/seeds"
+    [ -f "$output/seeds/.complete" ] && [ -d "$output/seeds/usb" ] || bash tools/fuzz/make_seeds.sh "$output/seeds"
 }
 
 run() {  # run <target> <seconds>: fuzzes with the seed corpus; a crash leaves its input in the artifact directory
