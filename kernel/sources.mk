@@ -90,7 +90,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/lib/crypto/random.c \
             kernel/lib/text/text.c \
             kernel/device/device.c \
-            kernel/power/device_cycle.c kernel/power/sleep/sleep_sysfs.c kernel/power/sleep/system_sleep.c \
+            kernel/power/device_cycle.c kernel/power/sleep/sleep_sysfs.c kernel/power/sleep/system_sleep.c kernel/power/sleep/thread_freezer.c \
             kernel/device/uevent.c \
             kernel/device/cpu.c \
             kernel/lib/memory.c \

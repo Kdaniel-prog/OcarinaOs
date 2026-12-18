@@ -14,6 +14,7 @@
 #include "sched/sched.h"
 #include "core/kernel_services.h"
 #include "compatibility/linux/process/wait.h"
+#include "power/sleep/thread_freezer.h"
 
 static wait_queue_t network_wait_queue = WAIT_QUEUE_INITIALIZER;
 static volatile uint32_t network_work_pending;
@@ -71,7 +72,7 @@ void network_socket_wakeup(struct linux_wait_queue *queue) {
 
 static int network_work_is_pending(void *context) {
     (void)context;
-    return network_work_pending != 0;
+    return network_work_pending != 0 || system_sleep_freezing();
 }
 
 /* The earliest stack timer as a tick deadline (0 = none); an interface without interrupts needs the next tick. */
@@ -85,8 +86,11 @@ static uint64_t network_next_deadline(void) {
     return deadline;
 }
 
+/* Freezable: while devices sleep it parks, so nothing sends through a suspended NIC (docs/drivers/sleep.md). */
 static void network_thread(void) {
+    system_sleep_freezable_register(&network_wait_queue);
     for (;;) {
+        system_sleep_freezer_point();
         __atomic_store_n(&network_work_pending, 0, __ATOMIC_RELEASE);
         int budget_exhausted;
         network_interface_poll_all(&budget_exhausted);

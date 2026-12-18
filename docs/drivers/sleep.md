@@ -17,7 +17,7 @@ Linux `kernel/power/suspend.c`; drivers take part only through their driver-mode
   CMOS alarm has no day field). A time in the past disarms. No `/dev/rtc0` yet, so util-linux `rtcwake` does not run;
   its sysfs fallback sequence (`echo +N > wakealarm; echo mem > /sys/power/state`) works.
 
-Concurrent writers to `state` get `EBUSY` (an atomic flag); `pm_test` cannot change while a transition runs.
+Concurrent writers to `state` get `EBUSY`; `pm_test` cannot change while a transition runs (see Locking).
 
 ## Transition
 `system_sleep_enter()` (thread context, the writer of `/sys/power/state`):
@@ -28,11 +28,11 @@ Concurrent writers to `state` get `EBUSY` (an atomic flag); `pm_test` cannot cha
    running in user mode or in a lock-free system call on another CPU; `linux_return_work_pending` reports the freeze,
    so the lock-free return path takes the slow path and parks. A page fault under the address-space lock finishes and
    parks on its way out. The root cgroup counts parked threads; the freezer waits (5 s, then `EBUSY` and thaw) until
-   every live Linux task except the caller is parked. Kernel threads are not frozen: the drivers that own them quiesce
-   them in `suspend` (the USB thread parks, see below). NT and Mach processes are not frozen (they run only boot-time
+   every live Linux task except the caller is parked. NT and Mach processes are not frozen (they run only boot-time
    test programs).
-3. **Devices:** `vfs_sync_all()`, the block I/O lock (no transfer reaches a suspended disk), then
-   `device_power_transition(platform)`: every device suspends children first, `platform` runs, every device resumes.
+3. **Devices:** `vfs_sync_all()`, the freezable kernel threads park (see Locking), the block I/O lock (no transfer
+   reaches a suspended disk), then `device_power_transition(platform)`: every device suspends children first,
+   `platform` runs, every device resumes.
 4. **Platform**: s2idle or S3 below. Resume runs back through the same stages; the thaw always runs, also after an error.
 
 ### s2idle
@@ -93,18 +93,49 @@ armed), and the `_PRW` GPEs of the buttons, the lid, the PS/2 keyboard and mouse
 virtio-gpu belongs to the GPU agent's DRM resume (not done: the display test uses the BGA).
 
 ## Locking
-- `sleep_running` (atomic exchange in `sleep_sysfs.c`) lets one transition run at a time; everything in
-  `system_sleep.c` is then owned by that thread.
-- `wakeup_pending` is set from any context (interrupt handlers included) before `wait_queue_wake_all`; the s2idle wait
-  checks it as its condition, so a wake between the check and the block is not lost. `sleep_target` is written only by
-  the transition thread and read without a lock by drivers and the wake path (a stale read only means one extra wake).
-- The RTC alarm state is under `cmos_lock` (irqsave spinlock: the IRQ 8 handler takes it, the index port makes every
-  CMOS access two steps).
+No part of a transition relies on the kernel lock (KLOCK-1); it quiesces the system with its own mechanisms, in
+Linux's order:
+1. **User threads**: the cgroup power freezer parks every Linux thread at its return-to-user barrier (see Transition).
+2. **Kernel threads that drive devices** park between jobs after the sync (`kernel/power/sleep/thread_freezer.c`, Linux
+   freezable kthreads). A thread registers its work wait queue at start (`system_sleep_freezable_register`), adds
+   `system_sleep_freezing()` to its wait condition and calls `system_sleep_freezer_point()` at the top of its loop,
+   holding no lock. `kernel_threads_freeze` sets the flag, wakes every registered queue and waits (5 s, else `EBUSY`
+   and thaw) until all of them parked; `kernel_threads_thaw` clears it and waits until every one has left, so the next
+   freeze counts from zero. The network thread is freezable, so no frame reaches a suspended NIC (user senders are
+   frozen too). The USB thread parks through the xHCI suspend instead (it must keep running for s2idle). The ACPI
+   thread keeps running (button and lid wake events come through it; uACPI serializes AML itself), and the kernel
+   services thread keeps running too (its sound work waits on the card locks the sound drivers hold while suspended,
+   its thermal work evaluates AML).
+3. **Devices**: the block I/O lock, then the driver-model cycle under the hot-plug lock; each driver blocks its own
+   entry points (card locks, the xHCI halt, the NIC reset).
+4. **CPUs** (S3): every application processor goes offline
+   ([scheduler.md](../kernel/scheduler.md#cpu-offline-and-online)), then the bootstrap CPU turns interrupts off.
+
+State of the code itself:
+- `settings_lock` (sleep lock, `sleep_sysfs.c`) guards `pm_test`, `mem_sleep` and `sleep_running`; a writer of
+  `/sys/power/state` claims `sleep_running` under it and runs the transition without it, so only one transition runs
+  and `pm_test` cannot change meanwhile. Everything in `system_sleep.c` is then owned by that thread.
+- `wakeup_pending` and `sleep_target` are atomics: any context (interrupt handlers included) sets `wakeup_pending`
+  before `wait_queue_wake_all`, and the s2idle wait checks it as its condition, so no wake is lost; a stale
+  `sleep_target` read only means one extra wake.
+- The RTC alarm registers and `alarm_seconds` are under `cmos_lock` (irqsave spinlock: the IRQ 8 handler takes it, the
+  index port makes every CMOS access two steps); `wakealarm_lock` (sleep lock) makes a `wakealarm` write (busy check,
+  alarm, PM1 `RTC_EN` through uACPI) one step.
 - The USB thread pause uses a wait queue in both directions; `pause_requests` is only changed by the PM thread under
-  the hot-plug lock.
-- CPU offline and online: see [scheduler.md](../kernel/scheduler.md#cpu-offline-and-online).
-- The transition adds no use of the kernel lock. The writer of `/sys/power/state` holds it only because sysfs writes are
-  not lock-free yet; every wait in the transition sleeps, which drops it.
+  the hot-plug lock. HDA and virtio-snd hold their card sleep locks from suspend to resume.
+- The transition never takes the kernel lock. Today the writer of `/sys/power/state` enters with it because sysfs
+  writes still take it; every wait in the transition sleeps and drops it, and nothing depends on it.
+
+ACPI and power code around the transition, also without the kernel lock: uACPI's kernel API uses real primitives
+(counting semaphores on wait queues for its mutexes and events, irqsave spinlocks, its own work thread); the EC
+(`lock`, one transaction at a time, plus the ACPI global lock when `_GLK` says so), the batteries (a sleep lock per
+battery) and the AC adapter (atomics) have their own locks; thermal zones and fans are under `thermal_lock` (sleep
+lock: the services thread's polling and the ACPI thread's Notify both update them; uACPI runs Notify handlers without
+its own locks, so the order is `thermal_lock`, then uACPI's); each backlight has a sleep lock around `_BCM` and its
+level; the cpufreq policy fields that other threads write (user limits, governor, `_PPC` limit, thermal step) are
+single words stored atomically, followed by the `limits_changed` flag and a reschedule IPI, and only the policy's own
+CPU applies them; the PROCHOT counters are per CPU, written by that CPU's interrupt. Driver locks come after the VFS
+lock in the lock order: sysfs files are added outside `thermal_lock`.
 
 ## Tests
 Step 30 of `make test` (`tools/test/hardware/system_sleep.sh`, guest half `system_sleep_guest.sh`): q35 with

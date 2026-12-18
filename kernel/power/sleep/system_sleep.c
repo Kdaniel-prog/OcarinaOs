@@ -1,5 +1,6 @@
 /* kernel/power/sleep/system_sleep.c — s2idle and S3 in Linux's suspend_devices_and_enter order (see docs/drivers/sleep.md). */
 #include "system_sleep.h"
+#include "thread_freezer.h"
 #include "block/block.h"
 #include "hal/bus/pci.h"
 #include "core/log/log.h"
@@ -31,23 +32,23 @@
 
 static system_sleep_state_t sleep_target;
 static system_sleep_test_t  sleep_test;
-static volatile uint32_t    wakeup_pending;
+static uint32_t             wakeup_pending;
 static wait_queue_t         wakeup_waiters = WAIT_QUEUE_INITIALIZER;
 static cpu_control_state_t  processor_state;   /* what the application processors load when they come back */
 
 int system_sleep_memory_available(void) { return acpi_sleep_memory_supported(); }
 
-system_sleep_state_t system_sleep_target(void) { return sleep_target; }
+system_sleep_state_t system_sleep_target(void) { return __atomic_load_n(&sleep_target, __ATOMIC_ACQUIRE); }
 
 void system_sleep_wakeup_event(void) {
-    if (sleep_target == SYSTEM_SLEEP_NONE) return;
-    wakeup_pending = 1;
+    if (system_sleep_target() == SYSTEM_SLEEP_NONE) return;
+    __atomic_store_n(&wakeup_pending, 1, __ATOMIC_RELEASE);
     wait_queue_wake_all(&wakeup_waiters);
 }
 
 static int wakeup_arrived(void *context) {
     (void)context;
-    return wakeup_pending != 0;
+    return __atomic_load_n(&wakeup_pending, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* Linux s2idle_loop: every CPU idles in hlt until an input, button or alarm event. */
@@ -88,7 +89,7 @@ static int core_stage(void) {
     uint64_t flags = interrupts_save_and_disable();
     system_timer_suspend();
     int result = 0, slept = 0;
-    if (wakeup_pending) result = -EBUSY;
+    if (wakeup_arrived(NULL)) result = -EBUSY;
     else if (sleep_test == SYSTEM_SLEEP_TEST_NONE) slept = !(result = machine_sleep());
     system_timer_resume();
     io_apic_resume();
@@ -131,14 +132,18 @@ static int memory_platform_stage(void) {
 /* device_power_transition calls it once every device is suspended. */
 static int platform_stage(void) {
     if (sleep_test == SYSTEM_SLEEP_TEST_DEVICES) return 0;
-    return sleep_target == SYSTEM_SLEEP_IDLE ? idle_platform_stage() : memory_platform_stage();
+    return system_sleep_target() == SYSTEM_SLEEP_IDLE ? idle_platform_stage() : memory_platform_stage();
 }
 
+/* Linux order: sync while kernel threads still run, then they park, so none drives a device while it sleeps. */
 static int devices_stage(void) {
     vfs_sync_all();
+    int result = kernel_threads_freeze(tick_count + FREEZER_TIMEOUT_TICKS);
+    if (result) return result;
     block_io_suspend();
-    int result = device_power_transition(platform_stage);
+    result = device_power_transition(platform_stage);
     block_io_resume();
+    kernel_threads_thaw();
     return result;
 }
 
@@ -164,9 +169,9 @@ static int run_on_bootstrap_cpu(void) {
 
 int system_sleep_enter(system_sleep_state_t state, system_sleep_test_t test) {
     if (state == SYSTEM_SLEEP_IDLE && test != SYSTEM_SLEEP_TEST_NONE && test <= SYSTEM_SLEEP_TEST_PROCESSORS) return -EAGAIN;
-    wakeup_pending = 0;
+    __atomic_store_n(&wakeup_pending, 0, __ATOMIC_RELEASE);
     sleep_test = test;
-    sleep_target = state;
+    __atomic_store_n(&sleep_target, state, __ATOMIC_RELEASE);
     int result;
     if (state == SYSTEM_SLEEP_IDLE) {
         result = freeze_stage();
@@ -175,6 +180,6 @@ int system_sleep_enter(system_sleep_state_t state, system_sleep_test_t test) {
         result = run_on_bootstrap_cpu();
         acpi_sleep_end();
     }
-    sleep_target = SYSTEM_SLEEP_NONE;
+    __atomic_store_n(&sleep_target, SYSTEM_SLEEP_NONE, __ATOMIC_RELEASE);
     return result;
 }

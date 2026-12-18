@@ -56,6 +56,8 @@ again. An interface without an interrupt makes the thread wake once per tick. So
 raw and TCP object points to its socket's wait queue, and the stack wakes only that queue when the socket becomes
 readable, writable or fails (`network_socket_wakeup`). With nothing to do, the network costs no wakeups (see
 [../scheduler.md](../kernel/scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+During system sleep the thread is frozen between jobs, so it never polls or sends through a suspended NIC
+([sleep.md](sleep.md#locking)).
 r8169 and igc have no QEMU model, so their interrupt paths are untested.
 
 ### Boot checks
