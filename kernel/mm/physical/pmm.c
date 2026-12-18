@@ -12,6 +12,7 @@
 #define FRAME_BLOCK_HEAD 0x04      /* first page of a pmm_allocate_block run */
 #define FRAME_BLOCK_TAIL 0x08      /* later page of that run */
 #define DMA32_PAGE_LIMIT (0x100000000ULL / PAGE_SIZE)   /* first page above the 32-bit DMA zone */
+#define REAL_MODE_PAGE_LIMIT (0x100000ULL / PAGE_SIZE)  /* first page a real-mode CPU cannot reach */
 
 /* Memory zones (Linux ZONE_DMA32 and ZONE_NORMAL); see docs/kernel/memory.md. */
 typedef enum { ZONE_DMA32, ZONE_NORMAL, ZONE_COUNT } zone_t;
@@ -136,6 +137,7 @@ typedef struct {
 } page_range_t;
 
 static page_range_t reserved_range;   /* pages kept from the allocator (pstore's ramoops region) */
+static uint64_t     real_mode_page;   /* never handed out: the real-mode trampoline (docs/drivers/sleep.md) */
 
 void pmm_reserve_before_init(uint64_t base, uint64_t length) {
     reserved_range = (page_range_t){ base / PAGE_SIZE, (base + length + PAGE_SIZE - 1) / PAGE_SIZE };
@@ -164,6 +166,29 @@ static uint64_t frame_table_location(struct limine_memmap_response *memmap, uint
     return 0;
 }
 
+static int page_in_holes(uint64_t page, const page_range_t *holes, int hole_count) {
+    for (int index = 0; index < hole_count; index++)
+        if (page >= holes[index].first && page < holes[index].end) return 1;
+    return 0;
+}
+
+/* Like Linux reserve_real_mode: the highest usable page below 1 MiB outside the holes; 0 when there is none. */
+static uint64_t real_mode_page_location(struct limine_memmap_response *memmap, const page_range_t *holes, int hole_count) {
+    uint64_t found = 0;
+    for (uint64_t index = 0; index < memmap->entry_count; index++) {
+        struct limine_memmap_entry *entry = memmap->entries[index];
+        if (entry->type != LIMINE_MEMMAP_USABLE) continue;
+        uint64_t first = (entry->base + PAGE_SIZE - 1) / PAGE_SIZE, end = (entry->base + entry->length) / PAGE_SIZE;
+        if (first == 0) first = 1;
+        if (end > REAL_MODE_PAGE_LIMIT) end = REAL_MODE_PAGE_LIMIT;
+        for (uint64_t page = end; page > first && page - 1 > found; page--)
+            if (!page_in_holes(page - 1, holes, hole_count)) { found = page - 1; break; }
+    }
+    return found;
+}
+
+uint64_t pmm_real_mode_page(void) { return real_mode_page * PAGE_SIZE; }
+
 void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     hhdm_base = hhdm_offset;
     uint64_t highest = 0;
@@ -181,17 +206,20 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     frames = (page_frame_t *)(hhdm_offset + metadata_first * PAGE_SIZE);
     for (uint64_t page = 0; page < frame_count; page++) frames[page] = (page_frame_t){ .flags = FRAME_RESERVED };
 
-    const page_range_t holes[] = { { metadata_first, metadata_first + metadata_pages }, reserved_range };
+    page_range_t holes[] = { { metadata_first, metadata_first + metadata_pages }, reserved_range, { 0, 0 } };
+    real_mode_page = real_mode_page_location(memmap, holes, 2);
+    if (real_mode_page) holes[2] = (page_range_t){ real_mode_page, real_mode_page + 1 };
     for (uint64_t index = 0; index < memmap->entry_count; index++) {
         struct limine_memmap_entry *entry = memmap->entries[index];
         if (entry->type != LIMINE_MEMMAP_USABLE) continue;
         uint64_t first = (entry->base + PAGE_SIZE - 1) / PAGE_SIZE, end = (entry->base + entry->length) / PAGE_SIZE;
         if (first == 0) first = 1;   /* physical 0 would read as the NULL "out of memory" result */
         for (uint64_t page = first; page < end; page++) frames[page].flags = 0;
-        range_free_outside(first, end, holes, 2);
+        range_free_outside(first, end, holes, 3);
     }
     for (uint64_t page = reserved_range.first; page < reserved_range.end && page < frame_count; page++)
         frames[page].flags = FRAME_RESERVED;
+    if (real_mode_page) frames[real_mode_page].flags = FRAME_RESERVED;
     for (uint64_t page = metadata_first; page < metadata_first + metadata_pages; page++) {
         frames[page].reference_count = 1;
         frames[page].tag = MEMORY_TAG_MEMORY;

@@ -11,7 +11,7 @@ set -e
 echo OCARINA-FREEZER-START
 echo freezer > /sys/power/pm_test
 /boot/busybox grep -F '[freezer]' /sys/power/pm_test
-/boot/busybox grep -Fx mem /sys/power/state
+/boot/busybox grep -Fx 'freeze mem' /sys/power/state
 /boot/busybox sleep 30 &
 worker=$!
 echo mem > /sys/power/state
@@ -23,7 +23,7 @@ kill -0 "$worker"
 kill "$worker"
 wait "$worker" || :
 echo none > /sys/power/pm_test
-if echo mem > /sys/power/state; then exit 1; fi
+if echo disk > /sys/power/state; then exit 1; fi
 echo OCARINA-FREEZER-OK
 GUEST
 make -s -f - WORK="$work" test-image <<'MAKE'
@@ -42,4 +42,4 @@ if ! grep -Fq '[PM] devices resumed' "$work/serial" || ! grep -Fq OCARINA-FREEZE
     tail -n 10 "$work/serial" "$work/serial.qemu"
     exit 1
 fi
-echo 'PASS Linux task freezer, repeat thaw, combined device cycle and disabled system sleep'
+echo 'PASS Linux task freezer, repeat thaw, combined device cycle and unsupported sleep state'

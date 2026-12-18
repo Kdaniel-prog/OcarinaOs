@@ -268,6 +268,8 @@ void             linux_resource_limits_default(struct rlimit *limits);
 /* Time (time.c) */
 uint64_t         linux_monotonic_nanoseconds(void);
 int64_t          linux_realtime_seconds(void);
+/* After a resume from S3 (system/time/time.c): the vDSO clock page and CLOCK_REALTIME follow the re-based clock. */
+void             linux_time_resume(void);
 /* tv_sec >= 0 and 0 <= tv_nsec < 10^9 (Linux timespec64_valid). */
 int              linux_timespec_valid(const struct timespec *time);
 uint64_t         linux_timespec_to_ticks(const struct timespec *duration);

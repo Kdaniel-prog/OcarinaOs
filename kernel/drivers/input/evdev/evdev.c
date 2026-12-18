@@ -10,6 +10,7 @@
 #include "mm/virtual/user_memory.h"
 #include "device/device.h"
 #include "hal/cpu/spinlock.h"
+#include "power/sleep/system_sleep.h"
 #include <stddef.h>
 
 #define EVDEV_FIRST_NUMBER     2
@@ -183,6 +184,7 @@ static void state_update(evdev_device_t *device, uint16_t type, uint16_t code, i
 
 void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
     if (device->gone) return;
+    if (type == EV_KEY && value) system_sleep_wakeup_event();   // a key or button press ends s2idle
     uint64_t flags = spinlock_acquire_save(&device->lock);
     state_update(device, type, code, value);
     ring_push(device, type, code, value);

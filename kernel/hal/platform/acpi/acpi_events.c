@@ -3,6 +3,8 @@
 #include "hal/platform/serial.h"
 #include "drivers/input/evdev/evdev.h"
 #include "power/system_power.h"
+#include "power/sleep/system_sleep.h"
+#include "hal/platform/acpi/sleep/acpi_sleep.h"
 #include <uacpi/acpi.h>
 #include <uacpi/event.h>
 #include <uacpi/notify.h>
@@ -43,7 +45,9 @@ static int button_input_create(acpi_button_t *button) {
     return 1;
 }
 
+/* While the system sleeps a press only wakes it, like Linux acpi_button_notify with button->suspended. */
 static void button_press(acpi_button_t *button) {
+    if (system_sleep_target() != SYSTEM_SLEEP_NONE) { system_sleep_wakeup_event(); return; }
     serial_puts(button->log_line);
     evdev_emit(button->input, EV_KEY, button->key, 1);
     evdev_emit(button->input, EV_SYN, SYN_REPORT, 0);
@@ -93,6 +97,7 @@ static void lid_report(uacpi_namespace_node *node) {
     uacpi_u64 open;
     if (uacpi_eval_simple_integer(node, "_LID", &open) != UACPI_STATUS_OK) return;
     serial_puts(open ? "[ACPI] lid open\n" : "[ACPI] lid closed\n");
+    if (open) system_sleep_wakeup_event();
     evdev_emit(lid_input, EV_SW, SW_LID, !open);
     evdev_emit(lid_input, EV_SYN, SYN_REPORT, 0);
 }
@@ -131,6 +136,9 @@ void acpi_events_initialize(void) {
     buttons_initialize();
     acpi_power_supply_initialize();
     acpi_video_initialize();
+    acpi_sleep_idle_initialize();
+    acpi_rtc_wake_initialize();
+    acpi_wake_devices_initialize();   // wake GPEs must be marked before the finalization enables the runtime ones
     // GPEs with an _Lxx/_Exx method start now; nothing is polled, so idle costs nothing.
     if (uacpi_finalize_gpe_initialization() != UACPI_STATUS_OK) serial_puts("[ACPI] GPE initialization failed\n");
     serial_puts(power_button.input ? "[ACPI] events enabled, power button on /dev/input\n" : "[ACPI] events enabled, no power button\n");

@@ -60,6 +60,32 @@ static inline uint16_t bga_read(uint16_t reg)
 
 /* ── Public API ──────────────────────────────────────────────────────────── */
 
+#define VBE_DISPI_INDEX_VIRTUAL_WIDTH 6
+#define VBE_DISPI_NOCLEARMEM          0x80
+#define BGA_SAVED_REGISTERS           (VBE_DISPI_INDEX_VIRTUAL_WIDTH + 1)
+
+static uint16_t saved_registers[BGA_SAVED_REGISTERS];   /* ID, XRES, YRES, BPP, ENABLE, BANK, VIRT_WIDTH */
+
+static int bga_present(void) {
+    uint16_t id = bga_read(VBE_DISPI_INDEX_ID);
+    return id >= 0xB0C0 && id <= 0xB0C5;
+}
+
+void bga_suspend(void) {
+    saved_registers[VBE_DISPI_INDEX_ENABLE] = 0;
+    if (!bga_present()) return;
+    for (uint16_t index = VBE_DISPI_INDEX_XRES; index < BGA_SAVED_REGISTERS; index++) saved_registers[index] = bga_read(index);
+}
+
+/* The mode comes back without clearing video memory, so the last frame stays until the next redraw. */
+void bga_resume(void) {
+    if (!(saved_registers[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED) || !bga_present()) return;
+    bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+    for (uint16_t index = VBE_DISPI_INDEX_XRES; index < BGA_SAVED_REGISTERS; index++)
+        if (index != VBE_DISPI_INDEX_ENABLE) bga_write(index, saved_registers[index]);
+    bga_write(VBE_DISPI_INDEX_ENABLE, saved_registers[VBE_DISPI_INDEX_ENABLE] | VBE_DISPI_NOCLEARMEM);
+}
+
 int bga_try_set_mode(int w, int h)
 {
     /* Verify BGA is present by checking the ID register.

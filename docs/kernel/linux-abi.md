@@ -334,6 +334,8 @@ kernel. Games read the clock many times per frame (Wine's `QueryPerformanceCount
 - **Clock page** (`vdso_data.h`): a sequence count (odd while the kernel writes, Linux `vdso_write_begin`), the TSC
   line of the monotonic clock (`system_timer_tsc_parameters`) and `CLOCK_REALTIME` as a line: the offset and NTP rate
   `system/time.c` publishes under `clock_lock` after every `settimeofday`, `clock_settime` and `adjtimex`.
+  `CLOCK_BOOTTIME` adds the page's boot-time offset (time spent in S3). After a resume `linux_time_resume`
+  republishes the TSC line, the boot-time offset and the realtime line ([drivers/sleep.md](../drivers/sleep.md)).
 - **Fallbacks:** with the HPET as clock source (no invariant TSC and no `tsc=reliable`), while an NTP phase or
   `adjtime` slew runs (realtime is then no line), for the CPU-time clocks and for an unknown clock the vDSO makes the
   system call, which is lock-free too.

@@ -29,3 +29,6 @@
  * Returns 0 if the BGA VBE extension is not found (fall back to Limine mode).
  */
 int bga_try_set_mode(int w, int h);
+/* S3: keeps the Dispi mode registers (the firmware's resume sets a VGA text mode) and sets them again on wake. */
+void bga_suspend(void);
+void bga_resume(void);

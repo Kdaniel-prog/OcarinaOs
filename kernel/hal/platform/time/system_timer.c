@@ -47,6 +47,8 @@ static uint64_t nanoseconds_to_local_apic_counts; /* 32.32 fixed point, for coun
 static volatile uint64_t clock_floor;            /* largest time handed out, survives a counter reset */
 static int64_t  realtime_offset;
 static volatile uint64_t calibration_pit_ticks;
+static int64_t  rtc_seconds_at_suspend;
+static uint64_t suspended_nanoseconds;          /* time spent in S3, which CLOCK_BOOTTIME counts and CLOCK_MONOTONIC does not */
 
 static inline uint64_t read_tsc(void) {
     uint32_t low, high;
@@ -91,6 +93,8 @@ int64_t system_timer_realtime_offset(void) {
     return realtime_offset;
 }
 
+uint64_t system_timer_suspended_nanoseconds(void) { return suspended_nanoseconds; }
+
 void system_timer_set_realtime_offset(int64_t offset) {
     realtime_offset = offset;
 }
@@ -107,6 +111,23 @@ void system_timer_resynchronize(void) {
     nanoseconds_at_base = clock_floor;
     tsc_at_base = read_tsc();
     counter_at_base = clock_source == CLOCK_SOURCE_TSC ? tsc_at_base : hpet_read_counter();
+}
+
+void system_timer_suspend(void) {
+    system_timer_update_ticks(system_timer_nanoseconds());
+    rtc_seconds_at_suspend = rtc_read_unix_seconds();
+}
+
+/* Linux timekeeping_resume: the counters restarted, monotonic time goes on where it stopped, the wall clock by the time asleep. */
+void system_timer_resume(void) {
+    hpet_resume();
+    system_timer_resynchronize();
+    int64_t seconds_asleep = rtc_read_unix_seconds() - rtc_seconds_at_suspend;
+    if (seconds_asleep > 0) {
+        realtime_offset += seconds_asleep * (int64_t)NANOSECONDS_PER_SECOND;
+        suspended_nanoseconds += (uint64_t)seconds_asleep * NANOSECONDS_PER_SECOND;
+    }
+    local_apic_timer_set_one_shot(IDT_VECTOR_LOCAL_APIC_TIMER, tsc_deadline_available);
 }
 
 void system_timer_set_event(uint64_t deadline) {

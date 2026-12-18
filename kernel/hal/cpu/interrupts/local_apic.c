@@ -29,6 +29,9 @@
 #define LOCAL_APIC_LVT_MASKED          0x10000
 #define LOCAL_APIC_LVT_DELIVERY_NMI    0x400
 #define LOCAL_APIC_COMMAND_DELIVERY_NMI 0x400   /* ICR delivery mode 100b; the vector field is ignored */
+#define LOCAL_APIC_COMMAND_DELIVERY_INIT 0x500
+#define LOCAL_APIC_COMMAND_DELIVERY_STARTUP 0x600   /* the vector field is the start page number */
+#define LOCAL_APIC_STARTUP_PAGE_SHIFT  12
 #define LOCAL_APIC_TIMER_TSC_DEADLINE  0x40000
 #define LOCAL_APIC_DELIVERY_PENDING    0x1000
 #define LOCAL_APIC_ICR_LEVEL_ASSERT    0x4000
@@ -79,6 +82,10 @@ void local_apic_initialize_application_processor(void) {
     per_cpu_current()->local_apic_id = local_apic_id();
 }
 
+void local_apic_resume(void) {
+    local_apic_enable_current();
+}
+
 uint32_t local_apic_id(void) {
     return local_apic_read(LOCAL_APIC_REGISTER_ID) >> LOCAL_APIC_ID_SHIFT;
 }
@@ -106,6 +113,14 @@ void local_apic_send_ipi(uint32_t destination_apic_id, uint8_t vector) {
 
 void local_apic_send_nmi(uint32_t destination_apic_id) {
     send_interrupt_command(destination_apic_id, LOCAL_APIC_COMMAND_DELIVERY_NMI);
+}
+
+void local_apic_send_init(uint32_t destination_apic_id) {
+    send_interrupt_command(destination_apic_id, LOCAL_APIC_COMMAND_DELIVERY_INIT | LOCAL_APIC_ICR_LEVEL_ASSERT);
+}
+
+void local_apic_send_startup(uint32_t destination_apic_id, uint64_t start_page) {
+    send_interrupt_command(destination_apic_id, LOCAL_APIC_COMMAND_DELIVERY_STARTUP | (uint32_t)(start_page >> LOCAL_APIC_STARTUP_PAGE_SHIFT));
 }
 
 void local_apic_timer_start_counting(void) {

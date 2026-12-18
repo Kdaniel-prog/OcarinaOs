@@ -341,7 +341,7 @@ static int pct_control(uacpi_namespace_node *processor, acpi_register_t *control
 static void ppc_apply(uacpi_namespace_node *processor, cpu_frequency_policy_t *policy) {
     uint64_t limit_index = 0;
     if (uacpi_eval_simple_integer(processor, "_PPC", &limit_index) != UACPI_STATUS_OK || limit_index >= policy->step_count) limit_index = 0;
-    policy->platform_maximum_khz = policy->steps[policy->step_count - 1 - limit_index].frequency_khz;
+    __atomic_store_n(&policy->platform_maximum_khz, policy->steps[policy->step_count - 1 - limit_index].frequency_khz, __ATOMIC_RELEASE);
 }
 
 /* Notify(processor, 0x80): _PPC changed (ACPI 6.5 section 8.4.7.3); runs in the ACPI work context. */

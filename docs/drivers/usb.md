@@ -179,6 +179,18 @@ qemu-system-x86_64 -machine q35 -m 1G -cdrom ocarina.iso -serial stdio -monitor 
 # then in the monitor: device_del keyboard, device_add usb-kbd,bus=xhci.0, sendkey a, mouse_move 10 10
 ```
 
+## System sleep
+Suspend parks the USB thread between jobs (`usb_bus` suspend: the thread finishes its current job, then waits; new hot-plug
+work queues up). For s2idle the controller keeps running with its PCI function in D0 (`wakeup_armed`), so a key press
+wakes the system. For S3 it is halted. Resume checks the controller: if it still runs with the same `DCBAAP` and
+without `CNR` or `HCE`, the thread just goes on. Otherwise (always after S3) it is reset and its command, event and
+scratchpad memory programmed again, every slot is freed, devices behind hubs are detached, and every root-port device
+is reset and checked against its saved device descriptor. A match gets `SET_CONFIGURATION` and each interface driver's
+`reset_resume` (HID: boot protocol, idle rate and the interrupt endpoint; hub: port power and a fresh look at every port;
+mass storage: bulk endpoints and `TEST UNIT READY`), keeping its `/dev` nodes. A mismatch or a failure detaches the
+device and enumerates the port as new, which also finds devices plugged in while asleep. Step 30 checks both
+([sleep.md](sleep.md)).
+
 ## Isochronous streams
 
 The xHCI streaming path queues periodic packets, delivers completions in order and

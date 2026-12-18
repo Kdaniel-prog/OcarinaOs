@@ -73,6 +73,7 @@ struct device {
     uint32_t               device_number; /* vfs_device_encode(major, minor), 0 = no device node */
     device_driver_t       *driver;
     void (*release)(device_t *device);    /* frees the containing object after the last device_release */
+    uint8_t                wakeup_armed;  /* set by the driver's suspend: the device stays powered to wake the system */
     /* Private to device.c */
     uint32_t               reference_count;
     uint8_t                registered;
@@ -104,8 +105,8 @@ void device_sysfs_path(const device_t *device, text_t *path);
 /* Shuts every bound device down, children before parents (Linux device_shutdown). */
 void device_shutdown_all(void);
 
-/* Debug suspend/resume of every device (children before parents, then the reverse); 0 or the first error. */
-int  device_power_debug_cycle(void);
+/* Suspends every device children first, runs platform (NULL for pm_test "devices"), resumes them; 0 or the first error. */
+int  device_power_transition(int (*platform)(void));
 /* Linux kobject actions, in enum kobject_action order. */
 typedef enum {
     DEVICE_ACTION_ADD, DEVICE_ACTION_REMOVE, DEVICE_ACTION_CHANGE, DEVICE_ACTION_MOVE,
@@ -121,5 +122,3 @@ int  device_uevent_store(void *object, const char *buffer, uint64_t length);
 void device_uevent_initialize(void);
 /* cpu.c: /sys/devices/system/cpu after smp_initialize(). */
 void cpu_devices_initialize(void);
-/* power.c: /sys/power/pm_test and /sys/power/state. */
-void device_power_initialize(void);

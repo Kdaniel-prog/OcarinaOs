@@ -257,6 +257,7 @@ static void fill_timespec(struct timespec *destination, int clock) {
     case CLOCK_REALTIME_COARSE:   nanoseconds_to_timespec((uint64_t)realtime_nanoseconds(), destination); return;
     case CLOCK_PROCESS_CPUTIME_ID: nanoseconds_to_timespec(process_runtime(sched_current()->process), destination); return;
     case CLOCK_THREAD_CPUTIME_ID:  nanoseconds_to_timespec(sched_thread_runtime(sched_current()), destination); return;
+    case CLOCK_BOOTTIME:           nanoseconds_to_timespec(system_timer_nanoseconds() + system_timer_suspended_nanoseconds(), destination); return;
     default:                       nanoseconds_to_timespec(system_timer_nanoseconds(), destination); return;
     }
 }
@@ -504,6 +505,13 @@ static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t requ
     if (!linux_timespec_valid(&request)) return -EINVAL;
     int absolute = (flags & TIMER_ABSTIME) != 0;
     return sleep_until(linux_deadline_nanoseconds(&request, (int)clock, absolute), absolute ? 0 : remaining_address);
+}
+
+void linux_time_resume(void) {
+    vdso_clock_publish();
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
+    realtime_publish();
+    spinlock_release_restore(&clock_lock, flags);
 }
 
 void linux_register_time_syscalls(syscall_fn_t *table) {

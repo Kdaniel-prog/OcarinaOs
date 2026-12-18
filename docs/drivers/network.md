@@ -56,6 +56,8 @@ again. An interface without an interrupt makes the thread wake once per tick. So
 raw and TCP object points to its socket's wait queue, and the stack wakes only that queue when the socket becomes
 readable, writable or fails (`network_socket_wakeup`). With nothing to do, the network costs no wakeups (see
 [../scheduler.md](../kernel/scheduler.md#measured-qemu-q35-4-cpus-tcg)).
+During system sleep the thread is frozen between jobs, so it never polls or sends through a suspended NIC
+([sleep.md](sleep.md#locking)).
 r8169 and igc have no QEMU model, so their interrupt paths are untested.
 
 ### Boot checks
@@ -68,8 +70,9 @@ e1000, e1000e, igc, r8169 and RTL8139 have `suspend`, `resume` and `shutdown` ([
 suspend and shutdown stop receive, transmit and interrupts (igc and r8169 reset the chip), resume resets the chip again
 (e1000e with its software flag and driver-loaded handshake), writes the station address back (a changed MAC survives)
 and programs the same descriptor memory again. Frames sent while suspended are lost; the NIC reads as absent
-(all-ones registers) until resume. virtio-net has no `resume` yet (its function keeps D0); shutdown stops its DMA
-through the PCI bus-master clear. QEMU runs e1000, e1000e and RTL8139 through the cycle (step 20); igc and r8169 are
+(all-ones registers) until resume. virtio-net resets on suspend and on resume restores the transport and its three
+queues on the same rings and posts every receive buffer again ([sleep.md](sleep.md#driver-resume)); shutdown stops its DMA
+through the PCI bus-master clear. Step 30 pings through virtio-net and e1000e after every S3 and s2idle cycle. QEMU runs e1000, e1000e and RTL8139 through the cycle (step 20); igc and r8169 are
 compiled and reviewed only (QEMU 11.1 has no `igc` or RTL8168 model here), so they stay NOT VERIFIED.
 
 ## Shared driver helpers (`kernel/drivers/network/network_driver.c`)
