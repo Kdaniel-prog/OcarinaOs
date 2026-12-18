@@ -65,7 +65,10 @@ input devices start at `event3`.
 
 The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` switch `SW_LID` (1 = closed). Like
 Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
-still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend, PWR-6) is the desktop's choice.
+still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend) is the desktop's choice.
+
+During sleep a button press or an opening lid ends s2idle and is the wake reason for S3; the `_PRW` wake GPEs of the
+buttons, the lid and the PS/2 keyboard and mouse are enabled for S3 ([sleep.md](sleep.md)).
 
 ### Batteries and AC adapters (`kernel/hal/platform/acpi/devices/acpi_power_supply.c`)
 Follows Linux `drivers/acpi/battery.c` and `ac.c`, with the same `/sys/class/power_supply` ABI that UPower reads:
@@ -185,6 +188,11 @@ timer (divide by 16) at each edge, then masks the PIT for good. The clock source
 one-shot LAPIC timer (TSC-deadline mode when available), the per-CPU timer queues, the CMOS RTC and ARAT are described
 in [../scheduler.md](../kernel/scheduler.md#tickless-time).
 
+The CMOS RTC alarm (`kernel/hal/platform/time/rtc.c`, Linux `rtc-cmos`) is `/sys/class/rtc/rtc0/wakealarm`: the alarm
+registers (seconds, minutes, hours; no day field, so at most a day ahead), AIE in register B and IRQ 8 through the
+IOAPIC; the interrupt reads register C and reports a wake event. For S3 the PM1 `RTC_EN` bit is set while an alarm is
+armed, so the RTC wakes the machine. All CMOS access is under `cmos_lock` (irqsave spinlock).
+
 ## PCI configuration access (`kernel/hal/bus/pci.c`)
 If the MCFG has a segment-0 region, configuration space goes through ECAM. Each bus's 1 MiB window is mapped with
 `vmm_map_mmio` on first use. Without an MCFG (QEMU `pc`), ports 0xCF8/0xCFC are the fallback. Offsets are 16-bit, so
@@ -259,6 +267,7 @@ then writes `goto_address = smp_application_processor_entry`. The AP switches to
 enables its LAPIC and one-shot timer, sets its bit in `per_cpu_online_mask`, sends the BSP a reschedule IPI and enters
 `sched_idle()`. The BSP sleeps in `hlt` until all APs are up (at most one second) and prints
 `[SMP] N CPUs online, threads run on all of them`. Threads run on every CPU; see [../scheduler.md](../kernel/scheduler.md).
+APs can go offline and come back through the real-mode trampoline (S3; [../scheduler.md](../kernel/scheduler.md#cpu-offline-and-online)).
 
 ## Spinlocks, wait queues
 `kernel/hal/cpu/spinlock.h` has `spinlock_acquire/release` and the interrupt-safe `spinlock_acquire_save` and
@@ -348,6 +357,9 @@ Intel laptop: `[CPUFREQ] intel_cpufreq` at boot, `scaling_cur_freq` near `cpuinf
 under `stress`, `IA32_HWP_REQUEST` (rdmsr 0x774) following it; on AMD Zen 2+: `[CPUFREQ] amd-pstate`; on an older
 machine without either: `acpi-cpufreq` with the firmware `_PSS`; and a real `thermal_zone0/temp` that rises under load.
 The throttle interrupt needs a CPU that reaches PROCHOT.
+
+Locking of the ACPI and power code (uACPI kernel API, EC, batteries, thermal zones, backlight, cpufreq, RTC alarm),
+without the kernel lock: [sleep.md](sleep.md#locking).
 
 ## Tests
 `make test` step 4 (q35, `-smp 4`) checks `[ACPI] MADT: 4 CPUs`, `[APIC] IOAPIC routing active`,

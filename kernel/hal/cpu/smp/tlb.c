@@ -67,6 +67,14 @@ static void shootdown(uint64_t pagemap, uint64_t start, uint64_t end) {
     spinlock_release(&shootdown_lock);
 }
 
+/* A shootdown holds the lock while it waits for its targets, so interrupts stay open while this CPU waits for the lock. */
+void tlb_leave_current_cpu(void) {
+    uint64_t bit = 1ULL << per_cpu_current()->index;
+    while (!spinlock_try_acquire(&shootdown_lock)) __asm__ volatile("sti; pause; cli");
+    __atomic_and_fetch(&per_cpu_online_mask, ~bit, __ATOMIC_SEQ_CST);
+    spinlock_release(&shootdown_lock);
+}
+
 void tlb_shootdown_range(uint64_t pagemap, uint64_t start, uint64_t end) { shootdown(pagemap, start, end); }
 void tlb_shootdown_all(uint64_t pagemap) { shootdown(pagemap, 0, UINT64_MAX); }
 void tlb_shootdown_kernel_range(uint64_t start, uint64_t end) { shootdown(EVERY_PAGEMAP, start, end); }

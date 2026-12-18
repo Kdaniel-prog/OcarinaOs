@@ -131,7 +131,7 @@ run: iso $(DISK_IMG)
 		-no-reboot \
 		-no-shutdown \
 		-net nic,model=e1000 -net user \
-		-display sdl,grab-on-hover=on
+		-display gtk,grab-on-hover=on
 
 # UEFI boot with VirtIO-GPU — GPU-backed compositing.
 # Requires: OVMF firmware installed (apt install ovmf / brew install qemu).

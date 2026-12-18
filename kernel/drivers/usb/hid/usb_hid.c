@@ -190,6 +190,23 @@ static int report_protocol_setup(usb_hid_device_t *hid, const usb_interface_t *i
     return 0;
 }
 
+/* A reset device starts in report protocol, so the boot protocol is asked for again after sleep. */
+static void requests_send(usb_hid_device_t *hid, uint8_t interface_number) {
+    uint8_t request_type = USB_REQUEST_TYPE_CLASS | USB_REQUEST_RECIPIENT_INTERFACE;
+    if (hid->protocol != HID_PROTOCOL_REPORT)
+        usb_control_transfer(hid->device, request_type, HID_REQUEST_SET_PROTOCOL, HID_BOOT_PROTOCOL, interface_number, 0);
+    usb_control_transfer(hid->device, request_type, HID_REQUEST_SET_IDLE, 0, interface_number, 0);   /* optional, may stall */
+}
+
+static int hid_reset_resume(void *driver_data, const usb_interface_t *interface) {
+    usb_hid_device_t *hid = driver_data;
+    requests_send(hid, interface->descriptor.interface_number);
+    hid->needs_restart = 0;
+    hid->restart_count = 0;
+    const usb_endpoint_descriptor_t *endpoint = usb_interface_find_endpoint(interface, USB_TRANSFER_TYPE_INTERRUPT, 1);
+    return usb_endpoint_open(hid->device, endpoint) == 0 && report_submit(hid) == 0 ? 0 : -1;
+}
+
 static void *hid_probe(usb_device_t *device, const usb_interface_t *interface) {
     const usb_interface_descriptor_t *descriptor = &interface->descriptor;
     int boot = descriptor->interface_subclass == HID_SUBCLASS_BOOT &&
@@ -210,13 +227,11 @@ static void *hid_probe(usb_device_t *device, const usb_interface_t *interface) {
     hid->report = xhci_dma_allocate(device->controller, 1, &hid->report_physical);
     if (!hid->report) { kfree(hid); return NULL; }
 
-    uint8_t request_type = USB_REQUEST_TYPE_CLASS | USB_REQUEST_RECIPIENT_INTERFACE;
-    if (boot) usb_control_transfer(device, request_type, HID_REQUEST_SET_PROTOCOL, HID_BOOT_PROTOCOL, descriptor->interface_number, 0);
-    else if (report_protocol_setup(hid, interface) != 0) {
+    if (!boot && report_protocol_setup(hid, interface) != 0) {
         hid_disconnect(hid);
         return NULL;
     }
-    usb_control_transfer(device, request_type, HID_REQUEST_SET_IDLE, 0, descriptor->interface_number, 0);   /* optional, may stall */
+    requests_send(hid, descriptor->interface_number);
     if (usb_endpoint_open(device, endpoint) != 0) {
         hid_disconnect(hid);
         return NULL;
@@ -240,4 +255,5 @@ const usb_class_driver_t usb_hid_driver = {
     .probe = hid_probe,
     .disconnect = hid_disconnect,
     .poll = hid_poll,
+    .reset_resume = hid_reset_resume,
 };

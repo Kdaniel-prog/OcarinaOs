@@ -17,6 +17,7 @@ typedef struct vdso_data {
     int64_t  realtime_rate;          /* NTP frequency: nanoseconds per nanosecond << 48, as kernel/.../system/time.c */
     int32_t  timezone_minutes_west;
     int32_t  timezone_daylight_saving;
+    uint64_t boottime_offset;        /* CLOCK_BOOTTIME = monotonic + time spent suspended */
 } vdso_data_t;
 
 _Static_assert(sizeof(vdso_data_t) <= VDSO_DATA_BYTES, "the clock data fits in one page");

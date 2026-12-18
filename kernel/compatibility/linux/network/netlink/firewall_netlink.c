@@ -3,6 +3,7 @@
 #include "generic_netlink.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "net/filter/firewall.h"
+#include "net/core/network_lock.h"
 #include "mm/heap/heap.h"
 
 #define FIREWALL_FAMILY_VERSION       1
@@ -98,7 +99,9 @@ static int new_rule(const netlink_request_view_t *view) {
     uint32_t position = FIREWALL_RULE_LIMIT;
     if (read_hook(view, &hook) < 0 || read_rule(view, &rule) < 0) return -EINVAL;
     if (read_u32(view, FIREWALL_ATTRIBUTE_POSITION, &position) < 0) return -EINVAL;
+    network_lock_acquire();
     int result = firewall_rule_insert(hook, &rule, position);
+    network_lock_release();
     return result < 0 ? result : 0;
 }
 
@@ -106,14 +109,19 @@ static int delete_rule(const netlink_request_view_t *view) {
     firewall_hook_t hook;
     uint32_t handle;
     if (read_hook(view, &hook) < 0 || read_u32(view, FIREWALL_ATTRIBUTE_HANDLE, &handle) != 1) return -EINVAL;
-    return firewall_rule_delete(hook, handle);
+    network_lock_acquire();
+    int result = firewall_rule_delete(hook, handle);
+    network_lock_release();
+    return result;
 }
 
 static int set_policy(const netlink_request_view_t *view) {
     firewall_hook_t hook;
     uint32_t verdict;
     if (read_hook(view, &hook) < 0 || read_u32(view, FIREWALL_ATTRIBUTE_POLICY, &verdict) != 1 || verdict > FIREWALL_ACCEPT) return -EINVAL;
+    network_lock_acquire();
     firewall_set_policy(hook, (uint8_t)verdict);
+    network_lock_release();
     return 0;
 }
 
@@ -159,8 +167,7 @@ static void put_rule(netlink_message_t *message, const firewall_rule_t *rule) {
     put_u64(message, FIREWALL_ATTRIBUTE_BYTES, rule->bytes);
 }
 
-/* One message: the chain's policy (index 0) or one of its rules; returns 0 past the last rule of the chain. */
-static int put_entry(netlink_message_t *message, const firewall_dump_t *dump) {
+static int entry_build(netlink_message_t *message, const firewall_dump_t *dump) {
     firewall_chain_view_t chain = firewall_chain((firewall_hook_t)dump->hook);
     if (dump->index > chain.count) return 0;
     struct nlmsghdr header = { 0, dump->family_id, NLM_F_MULTI, dump->sequence, dump->port_id };
@@ -177,6 +184,14 @@ static int put_entry(netlink_message_t *message, const firewall_dump_t *dump) {
     }
     netlink_message_finish(message);
     return 1;
+}
+
+/* One message: the chain's policy (index 0) or one of its rules; returns 0 past the last rule of the chain. */
+static int put_entry(netlink_message_t *message, const firewall_dump_t *dump) {
+    network_lock_acquire();
+    int built = entry_build(message, dump);
+    network_lock_release();
+    return built;
 }
 
 /* Appends the message built in scratch to the datagram; returns 0 when it does not fit. */

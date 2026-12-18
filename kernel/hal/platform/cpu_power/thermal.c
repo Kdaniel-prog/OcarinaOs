@@ -13,6 +13,7 @@
 #include "vfs/pseudo_filesystems/sysfs/sysfs.h"
 #include "core/kernel_services.h"
 #include "power/system_power.h"
+#include "lib/locks/sleep_lock.h"
 #include <uacpi/notify.h>
 #include <uacpi/uacpi.h>
 
@@ -70,6 +71,8 @@ static fan_t fans[MAXIMUM_FANS];
 static uint32_t fan_count;
 static trip_t trips[MAXIMUM_ZONES][TRIP_ACTIVE + ACTIVE_TRIP_COUNT];
 static timer_event_t poll_timer;
+/* Zones, fans and trips: the services thread (poll) and the ACPI thread (Notify) update them; sysfs reads single words. */
+static sleep_lock_t thermal_lock = SLEEP_LOCK_INITIALIZER;
 
 static int64_t evaluate_integer(uacpi_namespace_node *node, const char *name) {
     uint64_t value;
@@ -273,22 +276,26 @@ static void poll_timer_expired(timer_event_t *timer) {
 }
 
 void thermal_poll(void) {
+    sleep_lock_acquire(&thermal_lock);
     uint64_t now = system_timer_nanoseconds();
     for (uint32_t index = 0; index < zone_count; index++)
         if (zones[index].next_poll && zones[index].next_poll <= now) zone_update(&zones[index]);
     poll_timer_arm();
+    sleep_lock_release(&thermal_lock);
 }
 
 /* Runs in the ACPI work context (the kernel services thread), like the poll. */
 static uacpi_status zone_notify(uacpi_handle context, uacpi_namespace_node *node, uacpi_u64 value) {
     (void)node;
     thermal_zone_t *zone = context;
+    sleep_lock_acquire(&thermal_lock);
     if (value == NOTIFY_TRIP_POINTS_CHANGED || value == NOTIFY_DEVICE_LISTS_CHANGED) zone_read_trips(zone);
     zone_log(zone, "Notify 0x");
     serial_put_hex(value, 2);
     serial_puts("\n");
     zone_update(zone);
     poll_timer_arm();
+    sleep_lock_release(&thermal_lock);
     return UACPI_STATUS_OK;
 }
 
@@ -402,8 +409,10 @@ static void zone_report(const thermal_zone_t *zone) {
     serial_puts(" active trips\n");
 }
 
+/* Probes run one at a time (hot-plug lock); the lock keeps an earlier zone's Notify off the tables, sysfs comes after it. */
 static int zone_probe(device_t *model_device) {
-    if (zone_count == MAXIMUM_ZONES) return -ENOSPC;
+    sleep_lock_acquire(&thermal_lock);
+    if (zone_count == MAXIMUM_ZONES) { sleep_lock_release(&thermal_lock); return -ENOSPC; }
     uacpi_namespace_node *node = acpi_bus_node(model_device);
     thermal_zone_t *zone = &zones[zone_count];
     zone->node = node;
@@ -412,6 +421,7 @@ static int zone_probe(device_t *model_device) {
     zone_read_trips(zone);
     zone->temperature = evaluate_integer(node, "_TMP");
     zone_report(zone);
+    sleep_lock_release(&thermal_lock);
     zone_sysfs_add(zone);
     uacpi_install_notify_handler(node, zone_notify, zone);
     model_device->driver_data = zone;
@@ -427,6 +437,8 @@ void thermal_initialize(void) {
     driver_register(&zone_driver);
     if (!zone_count) { serial_puts("[THERMAL] no ACPI thermal zones\n"); return; }
     for (uint32_t fan = 0; fan < fan_count; fan++) fan_sysfs_add(fan);
+    sleep_lock_acquire(&thermal_lock);
     for (uint32_t index = 0; index < zone_count; index++) zone_update(&zones[index]);
     poll_timer_arm();
+    sleep_lock_release(&thermal_lock);
 }

@@ -12,3 +12,5 @@ void tlb_shootdown_all(uint64_t pagemap);
 /* Same for a kernel-half range [start, end) (iounmap). */
 void tlb_shootdown_kernel_range(uint64_t start, uint64_t end);
 void tlb_shootdown_kernel(void);
+/* A CPU going offline leaves per_cpu_online_mask, answering shootdowns already aimed at it; interrupts off. */
+void tlb_leave_current_cpu(void);

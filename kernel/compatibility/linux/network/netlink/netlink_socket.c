@@ -5,6 +5,8 @@
 #include "firewall_netlink.h"
 #include "net/core/network_interface.h"
 #include "net/ip/route.h"
+#include "net/core/network_lock.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
 
 /* Linux values (linux/netlink.h). */
@@ -124,16 +126,18 @@ static int deliver(netlink_socket_t *socket, const uint8_t *data, uint32_t lengt
     return 0;
 }
 
-/* Every member of the group except the sending port gets a copy; returns how many did. */
+/* Every group member but the sending port gets a copy (returns how many); netlink sockets still need the kernel lock. */
 static int broadcast(int protocol, const uint8_t *data, uint32_t length, const netlink_origin_t *origin) {
     uint64_t bit = 1ull << (origin->group - 1);
     int delivered = 0;
+    kernel_lock_acquire();
     for (netlink_socket_t *socket = listeners; socket; socket = socket->next_listener) {
         if (socket->common.protocol != protocol || !(socket->groups & bit)) continue;
         if (origin->excluded_port && socket->port_id == origin->excluded_port) continue;
         deliver(socket, data, length, origin);
         delivered++;
     }
+    kernel_lock_release();
     return delivered;
 }
 
@@ -662,7 +666,9 @@ static void kernel_receive(netlink_socket_t *socket, const uint8_t *data, uint32
         int result = 0;
         if ((request->nlmsg_flags & NLM_F_REQUEST) && request->nlmsg_type >= NLMSG_MIN_TYPE) {
             if (socket->common.protocol == NETLINK_ROUTE) {
+                network_lock_acquire();
                 result = route_request(&reply, request);
+                network_lock_release();
             } else if (socket->common.protocol == NETLINK_GENERIC) {
                 reply_flush(&reply);   // generic families answer straight into the queue: keep the order
                 netlink_sender_t sender = { socket->port_id, may_administer() };

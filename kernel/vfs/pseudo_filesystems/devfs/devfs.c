@@ -19,6 +19,7 @@
 #include "compatibility/linux/terminal/pseudoterminal/pseudoterminal.h"
 #include "device/device.h"
 #include "core/boot_parameters.h"
+#include "power/sleep/system_sleep.h"
 #include <stdint.h>
 
 
@@ -334,6 +335,7 @@ void devfs_kbd_push(uint16_t type, uint16_t code, int32_t value) {
     g_kbd_ring[g_kbd_tail].code      = code;
     g_kbd_ring[g_kbd_tail].value     = value;
     g_kbd_tail = next;
+    if (type == EV_KEY && value) system_sleep_wakeup_event();   // a key press ends s2idle
     linux_wait_queue_wake_deferred(&keyboard_queue, POLLIN);
 }
 
@@ -346,6 +348,7 @@ void devfs_mouse_push(uint16_t type, uint16_t code, int32_t value) {
     g_mouse_ring[g_mouse_tail].code      = code;
     g_mouse_ring[g_mouse_tail].value     = value;
     g_mouse_tail = next;
+    if (type == EV_KEY && value) system_sleep_wakeup_event();   // a button press, not motion, ends s2idle
     linux_wait_queue_wake_deferred(&mouse_queue, POLLIN);
 }
 

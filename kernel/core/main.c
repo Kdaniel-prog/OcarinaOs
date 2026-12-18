@@ -12,6 +12,8 @@
 #include "hal/platform/limine/limine_requests.h"
 #include "hal/platform/acpi/acpi.h"
 #include "hal/platform/acpi/interpreter/acpi_interpreter.h"
+#include "hal/platform/time/rtc.h"
+#include "power/sleep/system_sleep.h"
 #include "hal/cpu/power/cpu_idle.h"
 #include "hal/platform/cpu_power/cpu_frequency.h"
 #include "hal/platform/cpu_power/thermal.h"
@@ -272,7 +274,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     vfs_mount("/", ramfs_root());
     vnode_t *sys_dir  = ramfs_mkdir(ramfs_root(), "sys");  sysfs_initialize(sys_dir);
     pstore_initialize(sys_dir);
-    device_power_initialize();
+    system_sleep_sysfs_initialize();
     device_uevent_initialize();
     cpu_devices_initialize();
 
@@ -299,6 +301,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
 
     vnode_t *dev_dir  = ramfs_mkdir(ramfs_root(), "dev");  devfs_init(dev_dir);
     acpi_events_initialize();   /* the buttons are evdev nodes */
+    rtc_device_initialize();    /* after the ACPI events: its alarm is a wake event */
     i2c_initialize();           /* after the acpi bus: clients come from I2cSerialBus resources */
     intel_lpss_initialize();
     vnode_t *proc_dir = ramfs_mkdir(ramfs_root(), "proc"); procfs_init(proc_dir);

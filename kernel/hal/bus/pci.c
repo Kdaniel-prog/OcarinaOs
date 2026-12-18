@@ -239,6 +239,66 @@ const pci_device_t *pci_device_at(int index) {
     return (index >= 0 && index < pci_devices_found) ? &pci_devices[index] : NULL;
 }
 
+/* ── Chipset registers the firmware must restore after S3 (see docs/drivers/sleep.md) ── */
+
+#define CHIPSET_REGISTERS_MAXIMUM 3
+#define PCI_VENDOR_INTEL          0x8086
+
+/* Q35 MCH: PCIEXBAR, high dword first so the enable bit comes last; ICH9 LPC: PMBASE, ACPI_CNTL, RCBA. */
+typedef struct {
+    uint16_t device_id;
+    uint8_t  offsets[CHIPSET_REGISTERS_MAXIMUM];
+} chipset_registers_t;
+
+static const chipset_registers_t chipset_registers[] = {
+    { 0x29C0, { 0x64, 0x60, 0 } },
+    { 0x2918, { 0x40, 0x44, 0xF0 } },
+};
+
+#define CHIPSET_DEVICES (sizeof(chipset_registers) / sizeof(chipset_registers[0]))
+
+static uint32_t chipset_saved[CHIPSET_DEVICES][CHIPSET_REGISTERS_MAXIMUM];
+static const pci_device_t *chipset_devices[CHIPSET_DEVICES];
+
+/* Port I/O: it reaches the registers while ECAM is still switched off. */
+static uint32_t legacy_read32(const pci_device_t *device, uint8_t offset) {
+    port_write32(PCI_CONFIGURATION_ADDRESS_PORT, pci_address(device->bus, device->device, device->function, offset));
+    return port_read32(PCI_CONFIGURATION_DATA_PORT);
+}
+
+static const pci_device_t *chipset_device_find(uint16_t device_id) {
+    for (int index = 0; index < pci_devices_found; index++)
+        if (pci_devices[index].vendor_id == PCI_VENDOR_INTEL && pci_devices[index].device_id == device_id) return &pci_devices[index];
+    return NULL;
+}
+
+void pci_chipset_suspend(void) {
+    for (uint32_t chipset = 0; chipset < CHIPSET_DEVICES; chipset++) {
+        const pci_device_t *device = chipset_devices[chipset] = chipset_device_find(chipset_registers[chipset].device_id);
+        for (int slot = 0; device && slot < CHIPSET_REGISTERS_MAXIMUM && chipset_registers[chipset].offsets[slot]; slot++)
+            chipset_saved[chipset][slot] = legacy_read32(device, chipset_registers[chipset].offsets[slot]);
+    }
+}
+
+/* SeaBIOS 1.17 writes them through the ECAM window it has not switched on yet, so they stay at their reset values. */
+void pci_chipset_resume(void) {
+    uint32_t restored = 0;
+    for (uint32_t chipset = 0; chipset < CHIPSET_DEVICES; chipset++) {
+        const pci_device_t *device = chipset_devices[chipset];
+        for (int slot = 0; device && slot < CHIPSET_REGISTERS_MAXIMUM && chipset_registers[chipset].offsets[slot]; slot++) {
+            uint8_t offset = chipset_registers[chipset].offsets[slot];
+            if (legacy_read32(device, offset) == chipset_saved[chipset][slot]) continue;
+            port_write32(PCI_CONFIGURATION_ADDRESS_PORT, pci_address(device->bus, device->device, device->function, offset));
+            port_write32(PCI_CONFIGURATION_DATA_PORT, chipset_saved[chipset][slot]);
+            restored++;
+        }
+    }
+    if (!restored) return;
+    serial_puts("[PCI] firmware left ");
+    serial_put_decimal(restored);
+    serial_puts(" chipset registers at reset values after S3, restored\n");
+}
+
 static int pci_index_after(const pci_device_t *previous) {
     return previous ? (int)(previous - pci_devices) + 1 : 0;
 }

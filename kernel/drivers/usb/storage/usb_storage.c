@@ -281,6 +281,16 @@ static void storage_disconnect(void *driver_data) {
     kfree(storage);
 }
 
+static int storage_start(usb_storage_device_t *storage, const usb_interface_t *interface) {
+    if (usb_endpoint_open(storage->device, usb_interface_find_endpoint(interface, USB_TRANSFER_TYPE_BULK, 1)) != 0
+        || usb_endpoint_open(storage->device, usb_interface_find_endpoint(interface, USB_TRANSFER_TYPE_BULK, 0)) != 0) return -1;
+    return unit_wait_ready(storage);
+}
+
+static int storage_reset_resume(void *driver_data, const usb_interface_t *interface) {
+    return storage_start(driver_data, interface);
+}
+
 static void *storage_probe(usb_device_t *device, const usb_interface_t *interface) {
     if (interface->descriptor.interface_subclass != STORAGE_SUBCLASS_SCSI
         || interface->descriptor.interface_protocol != STORAGE_PROTOCOL_BULK_ONLY) return NULL;
@@ -299,8 +309,7 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
     storage->bulk_in = bulk_in->endpoint_address;
     storage->bulk_out = bulk_out->endpoint_address;
     storage->command_page = xhci_dma_allocate(device->controller, 1, &storage->command_page_physical);
-    if (!storage->command_page || usb_endpoint_open(device, bulk_in) != 0 || usb_endpoint_open(device, bulk_out) != 0
-        || unit_wait_ready(storage) != 0 || capacity_read(storage) != 0) {
+    if (!storage->command_page || storage_start(storage, interface) != 0 || capacity_read(storage) != 0) {
         serial_puts("[USB] mass storage setup failed\n");
         storage_disconnect(storage);
         return NULL;
@@ -333,4 +342,5 @@ const usb_class_driver_t usb_storage_driver = {
     .probe = storage_probe,
     .disconnect = storage_disconnect,
     .poll = NULL,
+    .reset_resume = storage_reset_resume,
 };

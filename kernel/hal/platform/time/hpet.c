@@ -43,6 +43,10 @@ int hpet_initialize(void) {
     return 1;
 }
 
+void hpet_resume(void) {
+    if (counter_period_femtoseconds) hpet_write(HPET_REGISTER_CONFIGURATION, hpet_read(HPET_REGISTER_CONFIGURATION) | HPET_CONFIGURATION_ENABLE);
+}
+
 uint64_t hpet_read_counter(void) {
     return hpet_read(HPET_REGISTER_MAIN_COUNTER);
 }

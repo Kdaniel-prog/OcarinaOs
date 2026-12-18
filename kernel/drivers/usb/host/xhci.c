@@ -58,6 +58,7 @@ extern volatile uint64_t tick_count;
 #define XHCI_USBSTS_PORT_CHANGE      (1u << 4)
 #define XHCI_USBSTS_HALTED           (1u << 0)
 #define XHCI_USBSTS_NOT_READY        (1u << 11)
+#define XHCI_USBSTS_HOST_ERROR       (1u << 12)
 
 /* PORTSC bits; the change bits are write-1-to-clear and writing 1 to ENABLED disables the port. */
 #define XHCI_PORTSC_CONNECTED        (1u << 0)
@@ -204,6 +205,8 @@ struct xhci_controller {
     uint32_t context_size;
     uint64_t dma_limit;                 /* DMA_LIMIT_64_BIT with HCCPARAMS1.AC64, else DMA_LIMIT_32_BIT */
     uint64_t *device_context_base_array;
+    uint64_t device_context_base_array_physical;
+    uint64_t segment_table_physical;
     xhci_ring_t command_ring;
     volatile xhci_trb_t *event_ring;
     uint64_t event_ring_physical;
@@ -249,6 +252,10 @@ static inline void register_write32(volatile uint8_t *base, uint32_t offset, uin
 static inline void register_write64(volatile uint8_t *base, uint32_t offset, uint64_t value) {
     register_write32(base, offset, (uint32_t)value);
     register_write32(base, offset + 4, (uint32_t)(value >> 32));
+}
+
+static inline uint64_t register_read64(volatile uint8_t *base, uint32_t offset) {
+    return register_read32(base, offset) | (uint64_t)register_read32(base, offset + 4) << 32;
 }
 
 static void memory_zero(void *destination, size_t length) {
@@ -447,6 +454,11 @@ void xhci_wait_for_work(void) {
     events_handled = 0;
 }
 
+void xhci_work_signal(void) {
+    events_handled = 1;
+    wait_queue_wake_all(&event_wait_queue);
+}
+
 /* ── Commands ─────────────────────────────────────────────────────────────── */
 
 static int command_ring_free(void *context) {
@@ -578,6 +590,20 @@ static int scratchpad_create(xhci_controller_t *controller) {
     return 0;
 }
 
+/* Points a reset controller at the command ring, the event ring and the device contexts. */
+static void rings_program(xhci_controller_t *controller) {
+    volatile uint8_t *operational = controller->operational_registers;
+    register_write32(operational, XHCI_OPERATIONAL_CONFIG, controller->slot_count);
+    register_write64(operational, XHCI_OPERATIONAL_DCBAAP, controller->device_context_base_array_physical);
+    register_write64(operational, XHCI_OPERATIONAL_CRCR, controller->command_ring.physical_address | TRB_CYCLE);
+    controller->event_dequeue_index = 0;
+    controller->event_cycle_state = TRB_CYCLE;
+    volatile uint8_t *interrupter = controller->interrupter_registers;
+    register_write32(interrupter, XHCI_INTERRUPTER_TABLE_SIZE, 1);
+    register_write64(interrupter, XHCI_INTERRUPTER_DEQUEUE, controller->event_ring_physical);
+    register_write64(interrupter, XHCI_INTERRUPTER_TABLE_BASE, controller->segment_table_physical);
+}
+
 static int rings_create(xhci_controller_t *controller) {
     uint64_t base_array_physical = 0, segment_table_physical = 0;
     controller->device_context_base_array = xhci_dma_allocate(controller, 1, &base_array_physical);
@@ -595,20 +621,11 @@ static int rings_create(xhci_controller_t *controller) {
         controller->event_ring = NULL;
         return -1;
     }
-
-    volatile uint8_t *operational = controller->operational_registers;
-    register_write32(operational, XHCI_OPERATIONAL_CONFIG, controller->slot_count);
-    register_write64(operational, XHCI_OPERATIONAL_DCBAAP, base_array_physical);
-    register_write64(operational, XHCI_OPERATIONAL_CRCR, controller->command_ring.physical_address | TRB_CYCLE);
-
     segment_table[0].segment_base = controller->event_ring_physical;
     segment_table[0].segment_size = XHCI_RING_TRB_COUNT;
-    controller->event_dequeue_index = 0;
-    controller->event_cycle_state = TRB_CYCLE;
-    volatile uint8_t *interrupter = controller->interrupter_registers;
-    register_write32(interrupter, XHCI_INTERRUPTER_TABLE_SIZE, 1);
-    register_write64(interrupter, XHCI_INTERRUPTER_DEQUEUE, controller->event_ring_physical);
-    register_write64(interrupter, XHCI_INTERRUPTER_TABLE_BASE, segment_table_physical);
+    controller->device_context_base_array_physical = base_array_physical;
+    controller->segment_table_physical = segment_table_physical;
+    rings_program(controller);
     return 0;
 }
 
@@ -629,6 +646,17 @@ static void ports_power_on(xhci_controller_t *controller) {
             register_write32(controller->operational_registers, port_register(port), port_status_neutral(status) | XHCI_PORTSC_POWER);
         controller->port_changes[port / 32] |= 1u << (port % 32);   /* first poll looks at every port */
     }
+}
+
+static int controller_run(xhci_controller_t *controller) {
+    uint32_t command = XHCI_USBCMD_RUN;
+    if (controller->interrupt_mode != PCI_INTERRUPT_NONE) {
+        register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MODERATION, XHCI_MODERATION_ONE_MILLISECOND);
+        register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MANAGEMENT, XHCI_INTERRUPTER_ENABLE | XHCI_INTERRUPTER_PENDING);
+        command |= XHCI_USBCMD_INTERRUPT_ENABLE;
+    }
+    register_write32(controller->operational_registers, XHCI_OPERATIONAL_USBCMD, command);
+    return wait_for_register(controller->operational_registers, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_HALTED, 0);
 }
 
 static int controller_start(xhci_controller_t *controller, const pci_device_t *device) {
@@ -655,16 +683,8 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     if (rings_create(controller) != 0) { serial_puts("[xHCI] out of memory\n"); return -1; }
 
     controller->interrupt_mode = pci_attach_interrupt(device, xhci_interrupt, controller);
-    uint32_t command = XHCI_USBCMD_RUN;
-    if (controller->interrupt_mode != PCI_INTERRUPT_NONE) {
-        register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MODERATION, XHCI_MODERATION_ONE_MILLISECOND);
-        register_write32(controller->interrupter_registers, XHCI_INTERRUPTER_MANAGEMENT, XHCI_INTERRUPTER_ENABLE | XHCI_INTERRUPTER_PENDING);
-        command |= XHCI_USBCMD_INTERRUPT_ENABLE;
-    } else {
-        polling_needed = 1;
-    }
-    register_write32(controller->operational_registers, XHCI_OPERATIONAL_USBCMD, command);
-    if (wait_for_register(controller->operational_registers, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_HALTED, 0) != 0) return -1;
+    if (controller->interrupt_mode == PCI_INTERRUPT_NONE) polling_needed = 1;
+    if (controller_run(controller) != 0) return -1;
     ports_power_on(controller);
 
     serial_puts("[xHCI] controller ready: ");
@@ -698,7 +718,8 @@ static device_driver_t xhci_driver = {
     .name = "xhci_hcd", .bus = &pci_bus_type, .identifiers = xhci_identifiers, .probe = xhci_probe, .shutdown = xhci_shutdown,
 };
 
-int xhci_initialize(void) {
+int xhci_initialize(const device_power_operations_t *power) {
+    xhci_driver.power = power;
     driver_register(&xhci_driver);
     return controllers_ready;
 }
@@ -841,6 +862,40 @@ void xhci_device_destroy(xhci_controller_t *controller, uint8_t slot_id) {
     slot->disabling = 1;
     int stopped = command_run(controller, 0, TRB_TYPE(TRB_DISABLE_SLOT) | TRB_SLOT(slot_id)) != 0;   /* any completion: the slot no longer runs */
     slot_free(controller, slot_id, stopped);
+}
+
+/* ── Power (xHCI 1.2 section 4.23.2) ──────────────────────────────────────── */
+
+int xhci_controller_suspend(xhci_controller_t *controller) {
+    volatile uint8_t *operational = controller->operational_registers;
+    register_write32(operational, XHCI_OPERATIONAL_USBCMD, register_read32(operational, XHCI_OPERATIONAL_USBCMD) & ~XHCI_USBCMD_RUN);
+    return wait_for_register(operational, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_HALTED, XHCI_USBSTS_HALTED);
+}
+
+/* A reset controller no longer reads the old contexts and rings, so the slots are freed without commands. */
+static int controller_reinitialize(xhci_controller_t *controller) {
+    take_ownership_from_firmware(controller);
+    if (controller_reset(controller) != 0) return -1;
+    for (uint8_t slot_id = 1; slot_id <= controller->slot_count; slot_id++) slot_free(controller, slot_id, 1);
+    memory_zero((void *)controller->command_ring.trbs, XHCI_PAGE_SIZE);
+    memory_zero((void *)controller->event_ring, XHCI_PAGE_SIZE);
+    controller->command_ring.enqueue_index = 0;
+    controller->command_ring.cycle_state = TRB_CYCLE;
+    controller->command_busy = 0;
+    rings_program(controller);
+    if (controller_run(controller) != 0) return -1;
+    ports_power_on(controller);
+    return 1;
+}
+
+int xhci_controller_resume(xhci_controller_t *controller) {
+    volatile uint8_t *operational = controller->operational_registers;
+    uint32_t status = register_read32(operational, XHCI_OPERATIONAL_USBSTS);
+    int state_kept = !(status & (XHCI_USBSTS_NOT_READY | XHCI_USBSTS_HOST_ERROR))
+                  && register_read64(operational, XHCI_OPERATIONAL_DCBAAP) == controller->device_context_base_array_physical;
+    if (state_kept) return controller_run(controller);
+    serial_puts("[xHCI] controller lost its state in sleep, reinitializing\n");
+    return controller_reinitialize(controller);
 }
 
 int xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id, uint16_t max_packet_size) {
