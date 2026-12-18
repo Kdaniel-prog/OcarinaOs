@@ -38,6 +38,7 @@ typedef struct open_file {
 typedef struct fd_table {
     spinlock_t    lock;                 /* every slot and bitmap change; growing also holds the kernel lock */
     int           reference_count;      /* atomic; the last one is dropped under the kernel lock */
+    int           posix_locks_used;     /* set before this table's first POSIX record lock; close then takes the kernel lock */
     uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */
     open_file_t **files;
     uint64_t     *open_bits;            /* bit n: descriptor n is in use */

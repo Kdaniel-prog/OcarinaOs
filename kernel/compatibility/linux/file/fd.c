@@ -199,7 +199,7 @@ int open_file_path(const open_file_t *file, char *buffer, uint64_t size) {
 /* Every close drops the process's POSIX locks on that inode; the fence pairs with F_SETLK's check that fd is open. */
 static void descriptor_release(fd_table_t *table, open_file_t *file) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (file_lock_in_use()) {
+    if (__atomic_load_n(&table->posix_locks_used, __ATOMIC_SEQ_CST)) {
         kernel_lock_acquire();
         file_lock_release_process_locks(file, table);
         kernel_lock_release();
@@ -353,6 +353,7 @@ static fd_table_t *fd_table_allocate(uint32_t capacity) {
     if (!table) return NULL;
     table->lock            = (spinlock_t)SPINLOCK_INITIALIZER;
     table->reference_count = 1;
+    table->posix_locks_used = 0;
     if (storage_allocate(table, capacity) < 0) { kfree(table); return NULL; }
     return table;
 }

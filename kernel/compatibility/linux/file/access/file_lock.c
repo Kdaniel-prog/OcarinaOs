@@ -37,7 +37,6 @@ typedef struct posix_waiter {
 } posix_waiter_t;
 
 static lock_context_t *lock_table[LOCK_TABLE_BUCKETS];
-static int             lock_contexts_live;
 static posix_waiter_t *posix_waiters;
 
 /* Pipes and sockets have no vnode: the object both ends share stands in for the inode. */
@@ -66,7 +65,6 @@ static lock_context_t *context_find_or_create(const void *inode) {
     lock_context_t **bucket = bucket_of(inode);
     context->next = *bucket;
     *bucket = context;
-    __atomic_add_fetch(&lock_contexts_live, 1, __ATOMIC_SEQ_CST);
     return context;
 }
 
@@ -75,7 +73,6 @@ static void context_release_if_unused(lock_context_t *context) {
     lock_context_t **link = bucket_of(context->inode);
     while (*link != context) link = &(*link)->next;
     *link = context->next;
-    __atomic_sub_fetch(&lock_contexts_live, 1, __ATOMIC_SEQ_CST);
     kfree(context);
 }
 
@@ -307,6 +304,7 @@ int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argumen
     }
     if (!access_allows(file, request.type)) return -EBADF;
     open_file_retain(file);   /* keeps the description and its vnode alive while F_SETLKW sleeps */
+    if (!description_lock) __atomic_store_n(&table->posix_locks_used, 1, __ATOMIC_SEQ_CST);
     result = range_lock_set(inode_of(file), &request, command == F_SETLKW || command == F_OFD_SETLKW,
                             !description_lock);
     /* A close() during the wait dropped the process's locks; as on Linux, this one goes too. */
@@ -370,8 +368,6 @@ int64_t file_lock_flock(fd_table_t *table, int fd, int operation) {
 }
 
 /* ── Release on close and exit ───────────────────────────────────────── */
-
-int file_lock_in_use(void) { return __atomic_load_n(&lock_contexts_live, __ATOMIC_SEQ_CST) != 0; }
 
 void file_lock_release_process_locks(open_file_t *file, fd_table_t *table) {
     lock_context_t *context = context_find(inode_of(file));

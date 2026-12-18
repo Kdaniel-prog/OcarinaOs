@@ -90,7 +90,9 @@ Rules for a lock-free call:
 - **Descriptor tables**: every slot and bitmap change runs under the table's spinlock; growing swaps the block while
   also holding the kernel lock, so code under the kernel lock still reads the table with `fd_get` and no reference.
   `close` and `dup` reference the table itself (`fd_table_current_reference`); `close` takes the kernel lock for POSIX
-  record locks only while any lock exists (a fence pairs with `F_SETLK`'s check that the descriptor is still open).
+  record locks only in a table that ever held one (`posix_locks_used`, set before the first lock like Linux's per-inode
+  `i_flctx` test; a fence pairs with `F_SETLK`'s check that the descriptor is still open), so a compositor's `flock`
+  on its socket lock file does not slow every other process's `close`.
 - **Open files and tables**: the reference counts are atomic, and the last reference is dropped only under the kernel
   lock (Linux `refcount_dec_and_lock`). Code under the kernel lock that finds a file in a table may therefore still
   retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
