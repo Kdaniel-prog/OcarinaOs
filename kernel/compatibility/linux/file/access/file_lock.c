@@ -316,9 +316,17 @@ static int access_allows(const open_file_t *file, int type) {
     return 1;
 }
 
-int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argument) {
-    open_file_t *file = fd_get(table, fd);
-    if (!file || (file->status_flags & O_PATH)) return -EBADF;
+/* Whether fd of table still names file: a close during an F_SETLKW wait replaced it. */
+static int descriptor_names(fd_table_t *table, int fd, const open_file_t *file) {
+    open_file_t *current = fd_get_reference(table, fd);
+    if (current) open_file_release(current);
+    return current == file;
+}
+
+static int64_t record_lock_control(open_file_t *file, fd_table_t *table, const record_lock_call_t *call) {
+    int fd = call->fd, command = call->command;
+    uint64_t argument = call->argument;
+    if (file->status_flags & O_PATH) return -EBADF;
     struct flock user_lock;
     if (copy_from_user(&user_lock, argument, sizeof(user_lock)) < 0) return -EFAULT;
     int description_lock = command == F_OFD_GETLK || command == F_OFD_SETLK || command == F_OFD_SETLKW;
@@ -338,17 +346,24 @@ int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argumen
         return copy_to_user(argument, &user_lock, sizeof(user_lock));
     }
     if (!access_allows(file, request.type)) return -EBADF;
-    open_file_retain(file);   /* keeps the description and its vnode alive while F_SETLKW sleeps */
     if (!description_lock) __atomic_store_n(&table->posix_locks_used, 1, __ATOMIC_SEQ_CST);
     result = range_lock_set(inode_of(file), &request, command == F_SETLKW || command == F_OFD_SETLKW,
                             !description_lock);
     /* A close() during the wait dropped the process's locks; as on Linux, this one goes too. */
-    if (result == 0 && !description_lock && request.type != F_UNLCK && fd_get(table, fd) != file) {
+    if (result == 0 && !description_lock && request.type != F_UNLCK && !descriptor_names(table, fd, file)) {
         request.type = F_UNLCK;
         range_lock_set(inode_of(file), &request, 0, 1);
         result = -EBADF;
     }
-    open_file_release(file);
+    return result;
+}
+
+/* The table is held by a reference: F_SETLKW sleeps, and another thread may unshare it meanwhile. */
+int64_t file_lock_fcntl(open_file_t *file, const record_lock_call_t *call) {
+    fd_table_t *table = fd_table_current_reference();
+    if (!table) return -EBADF;
+    int64_t result = record_lock_control(file, table, call);
+    fd_table_release(table);
     return result;
 }
 

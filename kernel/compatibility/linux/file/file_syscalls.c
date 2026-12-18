@@ -408,10 +408,9 @@ static int64_t sys_dup2(int64_t old_fd, int64_t new_fd) {
     return new_fd;
 }
 
-static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
+/* file is held by the caller's reference: a close in another thread may free it without the kernel lock. */
+static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uint64_t argument) {
     fd_table_t *table = current_files();
-    open_file_t *file = fd_get(table, (int)fd);
-    if (!file) return -EBADF;
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
@@ -427,7 +426,7 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
         return 0;
     case F_GETLK: case F_SETLK: case F_SETLKW:
     case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
-        return file_lock_fcntl(table, (int)fd, (int)command, argument);
+        return file_lock_fcntl(file, &(record_lock_call_t){ (int)fd, (int)command, argument });
     case F_ADD_SEALS: return memfd_add_seals(file, (uint32_t)argument);
     case F_GET_SEALS: return memfd_get_seals(file);
     default:
@@ -435,10 +434,16 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     }
 }
 
-static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
-    fd_table_t *table = current_files();
-    open_file_t *file = fd_get(table, (int)fd);
+static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
+    open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
+    int64_t result = file_control(file, fd, command, argument);
+    open_file_release(file);
+    return result;
+}
+
+static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
+    fd_table_t *table = current_files();
     switch (request) {
     case FIOCLEX:  fd_close_on_exec_set(table, (int)fd, 1); return 0;
     case FIONCLEX: fd_close_on_exec_set(table, (int)fd, 0); return 0;
@@ -449,14 +454,17 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
         else file->status_flags &= ~(uint32_t)O_NONBLOCK;
         return 0;
     }
-    default: {
-        if (!file->operations->ioctl) return -ENOTTY;
-        open_file_retain(file);
-        int64_t result = file->operations->ioctl(file, request, argument);
-        open_file_release(file);
-        return result;
+    default:
+        return file->operations->ioctl ? file->operations->ioctl(file, request, argument) : -ENOTTY;
     }
-    }
+}
+
+static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    int64_t result = file_ioctl(file, fd, request, argument);
+    open_file_release(file);
+    return result;
 }
 
 /* Both ends go into table; Linux reports EFAULT and leaves no descriptors behind. */

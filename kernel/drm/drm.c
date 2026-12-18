@@ -47,9 +47,18 @@ int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags) {
 }
 
 vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {
-    fd_table_t *table = fd_table_current();
-    open_file_t *file = table ? fd_get(table, file_descriptor) : NULL;
-    return file ? file->vnode : NULL;
+    open_file_t *file = fd_get_current_reference(file_descriptor);
+    vnode_t *vnode = file ? file->vnode : NULL;
+    if (vnode) vnode_retain(vnode);
+    if (file) open_file_release(file);
+    return vnode;
+}
+
+int drm_file_descriptor_has_operations(int32_t file_descriptor, const vnode_ops_t *operations) {
+    vnode_t *vnode = drm_file_descriptor_vnode(file_descriptor);
+    int matches = vnode && vnode->ops == operations;
+    vnode_release(vnode);
+    return matches;
 }
 
 /* ── Open files (Linux drm_file) ────────────────────────────────────────── */

@@ -19,6 +19,7 @@ typedef struct file_operations {
     int64_t  (*ioctl)(struct open_file *file, uint64_t request, uint64_t argument);
     void     (*release)(struct open_file *file);
     int        lock_free;   /* read, write and poll take their own locks, not the kernel lock (docs/kernel/scheduler.md, KLOCK-1) */
+    int        release_lock_free;   /* release takes its own locks: the last reference goes without the kernel lock */
 } file_operations_t;
 
 typedef struct open_file {
@@ -40,7 +41,7 @@ typedef struct open_file {
 typedef struct fd_table {
     spinlock_t    lock;                 /* every slot and bitmap change; growing also holds the kernel lock */
     int           reference_count;      /* atomic; the last one is dropped under the kernel lock */
-    int           posix_locks_used;     /* set before this table's first POSIX record lock; close then takes the kernel lock */
+    int           posix_locks_used;     /* set before this table's first POSIX record lock; close then drops the table's locks on the file */
     uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */
     open_file_t **files;
     uint64_t     *open_bits;            /* bit n: descriptor n is in use */
@@ -77,8 +78,7 @@ void         fd_table_close_on_exec(fd_table_t *table);
 int          fd_install(fd_table_t *table, open_file_t *file, int minimum_fd, int close_on_exec);
 /* Installs file at exactly fd, closing what was there; takes a new reference. */
 int          fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exec);
-open_file_t *fd_get(fd_table_t *table, int fd);
-/* fd_get plus a reference, for calls that may sleep while another thread closes fd (Linux fdget). */
+/* The file at fd with a reference (Linux fdget): the only lookup, since a close in another thread may free files without the kernel lock. */
 open_file_t *fd_get_reference(fd_table_t *table, int fd);
 /* The caller's fd with a reference; also takes the kernel lock (until return) for a file that is not lock-free. */
 open_file_t *fd_get_call_reference(int fd);

@@ -103,7 +103,7 @@ static void eventfd_release(open_file_t *file) {
 }
 
 static const file_operations_t eventfd_operations = {
-    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = eventfd_release, .lock_free = 1,
+    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = eventfd_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 int open_file_is_eventfd(const open_file_t *file) { return file->operations == &eventfd_operations; }
@@ -204,7 +204,7 @@ static int64_t timerfd_read(open_file_t *file, void *buffer, uint64_t count) {
 }
 
 static const file_operations_t timerfd_operations = {
-    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release, .lock_free = 1,
+    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {

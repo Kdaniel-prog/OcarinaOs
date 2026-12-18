@@ -128,7 +128,7 @@ static void signalfd_release(open_file_t *file) {
 }
 
 static const file_operations_t signalfd_operations = {
-    .read = signalfd_read, .poll = signalfd_poll, .release = signalfd_release, .lock_free = 1,
+    .read = signalfd_read, .poll = signalfd_poll, .release = signalfd_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 /* A signalfd's descriptor gets the new mask, which senders read under the process lock. */

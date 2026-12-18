@@ -235,7 +235,7 @@ static void inotify_release(open_file_t *file) {
 }
 
 static const file_operations_t inotify_operations = {
-    .read = inotify_read, .poll = inotify_poll, .ioctl = inotify_ioctl, .release = inotify_release, .lock_free = 1,
+    .read = inotify_read, .poll = inotify_poll, .ioctl = inotify_ioctl, .release = inotify_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 /* ── System calls ────────────────────────────────────────────────────── */

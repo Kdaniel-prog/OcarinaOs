@@ -13,6 +13,7 @@ typedef struct pipe {
     uint64_t  count;       /* bytes stored */
     int       readers;
     int       writers;
+    int       ends;                     /* open ends; the release that drops the last frees the pipe */
     linux_wait_queue_t readers_queue;   /* data arrived or the last writer left */
     linux_wait_queue_t writers_queue;   /* room freed or the last reader left */
 } pipe_t;
@@ -112,8 +113,9 @@ static int64_t pipe_ioctl(open_file_t *file, uint64_t request, uint64_t argument
 }
 
 /* Releases run under the kernel lock (open_file_release), so the two ends never free the pipe twice. */
+/* The two ends' releases may run at once on two CPUs; only the second one frees. */
 static void pipe_free_if_unused(pipe_t *pipe) {
-    if (pipe_readers(pipe) || pipe_writers(pipe)) return;
+    if (__atomic_sub_fetch(&pipe->ends, 1, __ATOMIC_ACQ_REL)) return;
     linux_wait_queue_destroy(&pipe->readers_queue);
     linux_wait_queue_destroy(&pipe->writers_queue);
     kfree(pipe->buffer);
@@ -133,10 +135,10 @@ static void pipe_write_release(open_file_t *file) {
 }
 
 static const file_operations_t pipe_read_operations = {
-    .read = pipe_read, .poll = pipe_read_poll, .ioctl = pipe_ioctl, .release = pipe_read_release, .lock_free = 1,
+    .read = pipe_read, .poll = pipe_read_poll, .ioctl = pipe_ioctl, .release = pipe_read_release, .lock_free = 1, .release_lock_free = 1,
 };
 static const file_operations_t pipe_write_operations = {
-    .write = pipe_write, .poll = pipe_write_poll, .ioctl = pipe_ioctl, .release = pipe_write_release, .lock_free = 1,
+    .write = pipe_write, .poll = pipe_write_poll, .ioctl = pipe_ioctl, .release = pipe_write_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 int pipe_create(open_file_t **read_end, open_file_t **write_end) {
@@ -148,7 +150,7 @@ int pipe_create(open_file_t **read_end, open_file_t **write_end) {
         kfree(pipe); kfree(buffer); kfree(reader); kfree(writer);
         return -ENOMEM;
     }
-    *pipe = (pipe_t){ .mutex = SLEEP_LOCK_INITIALIZER, .buffer = buffer, .readers = 1, .writers = 1 };
+    *pipe = (pipe_t){ .mutex = SLEEP_LOCK_INITIALIZER, .buffer = buffer, .readers = 1, .writers = 1, .ends = 2 };
     reader->private_data = pipe;
     writer->private_data = pipe;
     *read_end  = reader;

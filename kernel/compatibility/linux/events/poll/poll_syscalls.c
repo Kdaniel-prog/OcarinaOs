@@ -424,7 +424,7 @@ static void epoll_file_release(open_file_t *file) {
     instance_release(instance);
 }
 
-static const file_operations_t epoll_operations = { .poll = epoll_file_poll, .release = epoll_file_release, .lock_free = 1 };
+static const file_operations_t epoll_operations = { .poll = epoll_file_poll, .release = epoll_file_release, .lock_free = 1, .release_lock_free = 1 };
 
 static int64_t sys_epoll_create1(uint64_t flags) {
     if (flags & ~(uint64_t)EPOLL_CLOEXEC) return -EINVAL;

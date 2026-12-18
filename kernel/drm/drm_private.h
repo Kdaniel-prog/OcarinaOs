@@ -144,7 +144,10 @@ extern drm_device_t drm_device;
 void drm_copy(void *destination, const void *source, uint64_t length);
 void drm_zero(void *destination, uint64_t length);
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags);
+/* The vnode behind a descriptor of the caller, with a reference the caller drops; NULL without one. */
 vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor);
+/* Whether the caller's descriptor is a node with these operations (a sync file, a dma-buf). */
+int      drm_file_descriptor_has_operations(int32_t file_descriptor, const vnode_ops_t *operations);
 void drm_file_put(drm_file_t *file);
 int  drm_event_space_available(const drm_file_t *file, uint32_t count);   /* room for count more events */
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event);
