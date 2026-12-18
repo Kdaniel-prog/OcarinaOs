@@ -88,8 +88,9 @@ typedef struct {
     setup_pill_style_t style;
 } setup_pill_t;
 
-/* Returns the pill's width. */
-float setup_pill_draw(toolkit_canvas_t *canvas, const setup_pill_t *pill);
+/* A small rounded label ("Free · recommended") with its top left at x, y. */
+void setup_pill_draw(toolkit_canvas_t *canvas, const setup_pill_t *pill);
+float setup_pill_width(toolkit_canvas_t *canvas, const char *text);
 float setup_pill_height(toolkit_canvas_t *canvas);
 /* A secondary line with a 16 px icon in front ("Change it later in Settings"); returns its height. */
 float setup_hint_draw(toolkit_canvas_t *canvas, const char *icon, const char *text, const toolkit_rectangle_t *area);

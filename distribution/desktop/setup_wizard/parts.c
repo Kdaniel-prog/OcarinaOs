@@ -23,13 +23,21 @@ float setup_pill_height(toolkit_canvas_t *canvas) {
     return toolkit_text_line_height(canvas, PILL_TEXT_SIZE) + 2 * PILL_PADDING_Y;
 }
 
-float setup_pill_draw(toolkit_canvas_t *canvas, const setup_pill_t *pill) {
+static toolkit_text_t pill_text(const char *text, float x, float y, toolkit_color_t color) {
+    return (toolkit_text_t){ text, x + PILL_PADDING_X, y + PILL_PADDING_Y, PILL_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, color, 0 };
+}
+
+float setup_pill_width(toolkit_canvas_t *canvas, const char *text) {
+    toolkit_text_t measured = pill_text(text, 0, 0, 0);
+    return toolkit_text_width(canvas, &measured) + 2 * PILL_PADDING_X;
+}
+
+void setup_pill_draw(toolkit_canvas_t *canvas, const setup_pill_t *pill) {
     const pill_colors_t *colors = &pill_colors[pill->style];
-    toolkit_text_t text = { pill->text, pill->x + PILL_PADDING_X, pill->y + PILL_PADDING_Y, PILL_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, colors->text, 0 };
-    float width = toolkit_text_width(canvas, &text) + 2 * PILL_PADDING_X;
-    toolkit_draw_box(canvas, &(toolkit_box_t){ { pill->x, pill->y, width, setup_pill_height(canvas) }, PILL_RADIUS, colors->fill, NULL, 0, 0 });
+    toolkit_draw_box(canvas, &(toolkit_box_t){ { pill->x, pill->y, setup_pill_width(canvas, pill->text), setup_pill_height(canvas) }, PILL_RADIUS, colors->fill,
+                                               NULL, 0, 0 });
+    toolkit_text_t text = pill_text(pill->text, pill->x, pill->y, colors->text);
     toolkit_draw_text(canvas, &text);
-    return width;
 }
 
 float setup_hint_draw(toolkit_canvas_t *canvas, const char *icon, const char *text, const toolkit_rectangle_t *area) {

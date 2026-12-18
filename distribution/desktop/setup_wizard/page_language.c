@@ -26,6 +26,7 @@
 #define ROW_CHECK_SIZE        20.0f
 #define ROW_END_GAP           12.0f
 #define LOGO_SIZE             148.0f
+#define LOGO_MINIMUM_SIZE     72.0f     /* smaller than this and the logo is left out */
 #define LOGO_GLOW             0x594C78FFu   /* box-shadow rgba(76, 120, 255, 0.35) */
 #define LOGO_GLOW_SPREAD      48.0f
 #define LOGO_GLOW_DROP        18.0f
@@ -168,14 +169,20 @@ static void list_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const to
     rows_draw(canvas, wizard, &(toolkit_rectangle_t){ list->x + LIST_PADDING, rows_top, list->width - 2 * LIST_PADDING, list->y + list->height - LIST_PADDING - rows_top });
 }
 
-static float greetings_draw(toolkit_canvas_t *canvas, float x, float y) {
+/* The greetings in a row that wraps at the area's width; returns the height of their rows. */
+static float greetings_flow(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, int draw) {
+    float line = toolkit_text_line_height(canvas, GREETING_SIZE), x = area->x, y = area->y;
     for (size_t index = 0; index < sizeof(greetings) / sizeof(greetings[0]); index++) {
-        toolkit_text_t text = { greetings[index], x, y, GREETING_SIZE, index == 0 ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR,
+        toolkit_text_t text = { greetings[index], 0, 0, GREETING_SIZE, index == 0 ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR,
                                 index == 0 ? TOOLKIT_COLOR_ACCENT : TOOLKIT_COLOR_TEXT_SECONDARY, 0 };
-        toolkit_draw_text(canvas, &text);
-        x += toolkit_text_width(canvas, &text) + GREETING_GAP;
+        float width = toolkit_text_width(canvas, &text);
+        if (x > area->x && x + width > area->x + area->width) { x = area->x; y += line; }
+        text.x = x;
+        text.y = y;
+        if (draw) toolkit_draw_text(canvas, &text);
+        x += width + GREETING_GAP;
     }
-    return toolkit_text_line_height(canvas, GREETING_SIZE);
+    return y + line - area->y;
 }
 
 static toolkit_text_t card_text(float x, float y, float width) {
@@ -208,30 +215,48 @@ static void card_draw(toolkit_canvas_t *canvas, const toolkit_rectangle_t *card)
     toolkit_draw_text_with_keys(canvas, &keys);
 }
 
-static void logo_draw(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, float x, float y) {
+static void logo_draw(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, const toolkit_rectangle_t *logo) {
     toolkit_gradient_stop_t glow_stops[] = { { 0, LOGO_GLOW }, { 1, LOGO_GLOW & 0x00FFFFFFu } };
-    float glow_size = LOGO_SIZE + 2 * LOGO_GLOW_SPREAD;
-    toolkit_gradient_t glow = { { x - LOGO_GLOW_SPREAD, y + LOGO_GLOW_DROP - LOGO_GLOW_SPREAD, glow_size, glow_size }, 1, 0.5f, 0.5f, 0, 0, 0.5f, 0.5f, glow_stops, 2 };
+    float scale = logo->width / LOGO_SIZE, spread = LOGO_GLOW_SPREAD * scale, glow_size = logo->width + 2 * spread;
+    toolkit_gradient_t glow = { { logo->x - spread, logo->y + LOGO_GLOW_DROP * scale - spread, glow_size, glow_size }, 1, 0.5f, 0.5f, 0, 0, 0.5f, 0.5f, glow_stops, 2 };
     toolkit_draw_gradient(canvas, &glow);
-    toolkit_draw_image(canvas, wizard->logo, &(toolkit_rectangle_t){ x, y, LOGO_SIZE, LOGO_SIZE });
+    toolkit_draw_image(canvas, wizard->logo, logo);
+}
+
+typedef struct {
+    toolkit_text_t title, lead;
+    float          card_width, card_height, logo_size;
+} hero_layout_t;
+
+/* Measures every hero part at the hero's width; the logo shrinks, then goes, when the hero is short. Returns the total height. */
+static float hero_measure(toolkit_canvas_t *canvas, const toolkit_rectangle_t *hero, hero_layout_t *layout) {
+    layout->title = (toolkit_text_t){ "Welcome to OcarinaOs", hero->x, 0, TITLE_SIZE, TOOLKIT_WEIGHT_BOLD, TOOLKIT_COLOR_TEXT_PRIMARY, hero->width };
+    layout->lead = (toolkit_text_t){ "Let's set up your computer. First, choose the language you want to use. You can change it later in Settings.",
+                                     hero->x, 0, LEAD_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, hero->width < LEAD_WIDTH ? hero->width : LEAD_WIDTH };
+    layout->card_width = hero->width < CARD_WIDTH ? hero->width : CARD_WIDTH;
+    layout->card_height = card_height(canvas, layout->card_width);
+    float text = toolkit_text_height(canvas, &layout->title) + GREETING_TOP + greetings_flow(canvas, &(toolkit_rectangle_t){ hero->x, 0, hero->width, 0 }, 0) +
+                 GREETING_BOTTOM + toolkit_text_height(canvas, &layout->lead) + CARD_TOP + layout->card_height;
+    float room = hero->height - text - LOGO_BOTTOM;
+    layout->logo_size = room < LOGO_SIZE ? room : LOGO_SIZE;
+    if (layout->logo_size < LOGO_MINIMUM_SIZE) layout->logo_size = 0;
+    return text + (layout->logo_size > 0 ? layout->logo_size + LOGO_BOTTOM : 0);
 }
 
 static void hero_draw(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, const toolkit_rectangle_t *hero) {
-    toolkit_text_t lead = { "Let's set up your computer. First, choose the language you want to use. You can change it later in Settings.",
-                            hero->x, 0, LEAD_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, hero->width < LEAD_WIDTH ? hero->width : LEAD_WIDTH };
-    float card_width = hero->width < CARD_WIDTH ? hero->width : CARD_WIDTH, card = card_height(canvas, card_width);
-    float title_height = toolkit_text_line_height(canvas, TITLE_SIZE);
-    float total = LOGO_SIZE + LOGO_BOTTOM + title_height + GREETING_TOP + toolkit_text_line_height(canvas, GREETING_SIZE) + GREETING_BOTTOM +
-                  toolkit_text_height(canvas, &lead) + CARD_TOP + card;
-    float y = hero->y + (hero->height - total) / 2;
-    logo_draw(canvas, wizard, hero->x, y);
-    y += LOGO_SIZE + LOGO_BOTTOM;
-    toolkit_draw_text(canvas, &(toolkit_text_t){ "Welcome to OcarinaOs", hero->x, y, TITLE_SIZE, TOOLKIT_WEIGHT_BOLD, TOOLKIT_COLOR_TEXT_PRIMARY, hero->width });
-    y += title_height + GREETING_TOP;
-    y += greetings_draw(canvas, hero->x, y) + GREETING_BOTTOM;
-    lead.y = y;
-    y += toolkit_draw_text(canvas, &lead) + CARD_TOP;
-    card_draw(canvas, &(toolkit_rectangle_t){ hero->x, y, card_width, card });
+    hero_layout_t layout;
+    float total = hero_measure(canvas, hero, &layout);
+    float y = hero->y + (total < hero->height ? (hero->height - total) / 2 : 0);
+    if (layout.logo_size > 0) {
+        logo_draw(canvas, wizard, &(toolkit_rectangle_t){ hero->x, y, layout.logo_size, layout.logo_size });
+        y += layout.logo_size + LOGO_BOTTOM;
+    }
+    layout.title.y = y;
+    y += toolkit_draw_text(canvas, &layout.title) + GREETING_TOP;
+    y += greetings_flow(canvas, &(toolkit_rectangle_t){ hero->x, y, hero->width, 0 }, 1) + GREETING_BOTTOM;
+    layout.lead.y = y;
+    y += toolkit_draw_text(canvas, &layout.lead) + CARD_TOP;
+    card_draw(canvas, &(toolkit_rectangle_t){ hero->x, y, layout.card_width, layout.card_height });
 }
 
 static void language_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {

@@ -136,11 +136,35 @@ static void step_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, int inde
     if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, row, STEP_RADIUS);
 }
 
-static void hint_row(toolkit_canvas_t *canvas, const char *icon, const char *text, const toolkit_rectangle_t *row) {
-    toolkit_draw_icon(canvas, &(toolkit_icon_t){ icon, { row->x, row->y + (HINT_ROW_HEIGHT - HINT_ICON_SIZE) / 2, HINT_ICON_SIZE, HINT_ICON_SIZE },
+typedef struct {
+    const char *icon, *text;
+} hint_t;
+
+static const hint_t sidebar_hints[] = {
+    { "ic_fluent_read_aloud_24_regular", "[Ctrl+Alt+R] reads any page aloud" },
+    { "ic_fluent_keyboard_24_regular", "Move with [Tab] and [Enter]" },
+};
+
+#define SIDEBAR_HINT_COUNT ((int)(sizeof(sidebar_hints) / sizeof(sidebar_hints[0])))
+
+static toolkit_text_t hint_text(const hint_t *hint, float x, float y, float width) {
+    return (toolkit_text_t){ hint->text, x + HINT_ICON_SIZE + HINT_ICON_GAP, y, SMALL_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY,
+                             width - HINT_ICON_SIZE - HINT_ICON_GAP };
+}
+
+/* The hint's text wraps at the width, so a row is as tall as its lines. */
+static float hint_height(toolkit_canvas_t *canvas, const hint_t *hint, float width) {
+    toolkit_text_t text = hint_text(hint, 0, 0, width);
+    float height = toolkit_text_with_keys_height(canvas, &text);
+    return height > HINT_ROW_HEIGHT ? height : HINT_ROW_HEIGHT;
+}
+
+static float hint_row(toolkit_canvas_t *canvas, const hint_t *hint, const toolkit_rectangle_t *row) {
+    toolkit_draw_icon(canvas, &(toolkit_icon_t){ hint->icon, { row->x, row->y + (HINT_ROW_HEIGHT - HINT_ICON_SIZE) / 2, HINT_ICON_SIZE, HINT_ICON_SIZE },
                                                  TOOLKIT_COLOR_TEXT_SECONDARY });
-    toolkit_draw_text_with_keys(canvas, &(toolkit_text_t){ text, row->x + HINT_ICON_SIZE + HINT_ICON_GAP, row->y, SMALL_TEXT_SIZE,
-                                                           TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, row->width - HINT_ICON_SIZE - HINT_ICON_GAP });
+    toolkit_text_t text = hint_text(hint, row->x, row->y, row->width);
+    float height = toolkit_draw_text_with_keys(canvas, &text);
+    return height > HINT_ROW_HEIGHT ? height : HINT_ROW_HEIGHT;
 }
 
 static toolkit_rectangle_t window_area(const toolkit_canvas_t *canvas) {
@@ -160,12 +184,13 @@ static void sidebar_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const
     sidebar_background(canvas, window);
     float left = window->x + SIDEBAR_PADDING_X, width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X;
     brand_draw(canvas, wizard, left + BRAND_INSET, window->y + SIDEBAR_PADDING_TOP);
-    float hints_top = window->y + window->height - SIDEBAR_PADDING_BOTTOM - HINT_PADDING_TOP - 2 * HINT_ROW_HEIGHT - HINT_ROW_GAP;
+    float rows_width = width - 2 * HINT_INSET, rows_height = (SIDEBAR_HINT_COUNT - 1) * HINT_ROW_GAP;
+    for (int index = 0; index < SIDEBAR_HINT_COUNT; index++) rows_height += hint_height(canvas, &sidebar_hints[index], rows_width);
+    float hints_top = window->y + window->height - SIDEBAR_PADDING_BOTTOM - HINT_PADDING_TOP - rows_height;
     line_draw(canvas, &(toolkit_rectangle_t){ left, hints_top, width, 1 });
-    toolkit_rectangle_t row = { left + HINT_INSET, hints_top + HINT_PADDING_TOP, width - 2 * HINT_INSET, HINT_ROW_HEIGHT };
-    hint_row(canvas, "ic_fluent_read_aloud_24_regular", "[Ctrl+Alt+R] reads any page aloud", &row);
-    row.y += HINT_ROW_HEIGHT + HINT_ROW_GAP;
-    hint_row(canvas, "ic_fluent_keyboard_24_regular", "Move with [Tab] and [Enter]", &row);
+    float y = hints_top + HINT_PADDING_TOP;
+    for (int index = 0; index < SIDEBAR_HINT_COUNT; index++)
+        y += hint_row(canvas, &sidebar_hints[index], &(toolkit_rectangle_t){ left + HINT_INSET, y, rows_width, 0 }) + HINT_ROW_GAP;
 }
 
 static void read_aloud_button(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *area) {
@@ -228,8 +253,10 @@ void setup_footer_note(toolkit_canvas_t *canvas, const setup_layout_t *layout, c
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ icon, { left, middle - FOOTER_ICON_SIZE / 2, FOOTER_ICON_SIZE, FOOTER_ICON_SIZE }, TOOLKIT_COLOR_TEXT_SECONDARY });
     float note_x = left + FOOTER_ICON_SIZE + FOOTER_ICON_GAP;
     float buttons = 2 * BUTTON_WIDTH + BUTTON_GAP + MAIN_PADDING_X;
-    toolkit_draw_text(canvas, &(toolkit_text_t){ text, note_x, middle - toolkit_text_line_height(canvas, FOOTER_TEXT_SIZE) / 2, FOOTER_TEXT_SIZE,
-                                                 TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, footer->x + footer->width - MAIN_PADDING_X - buttons - note_x });
+    toolkit_text_t note = { text, note_x, 0, FOOTER_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY,
+                            footer->x + footer->width - MAIN_PADDING_X - buttons - note_x };
+    note.y = middle - toolkit_text_height(canvas, &note) / 2;
+    toolkit_draw_text(canvas, &note);
 }
 
 static int footer_button(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, int next, int disabled) {
