@@ -8,6 +8,8 @@ Bluetooth.
 |------|------|
 | `kernel/drivers/usb/host/xhci.c/h` | xHCI host controller: rings, slots, root ports, transfers |
 | `kernel/drivers/usb/usb.c/h` | USB core: enumeration, configuration, class driver dispatch, hotplug, the USB thread |
+| `kernel/drivers/usb/usb_descriptors.c` | descriptor walking for the core and class drivers: alternate settings, endpoints, SuperSpeed companions (untrusted input, fuzzed) |
+| `kernel/drivers/usb/stream/usb_stream.c/h` | isochronous streams (below); used by USB audio and UVC cameras |
 | `kernel/drivers/usb/hid/usb_hid.c/h` | HID: boot protocol keyboards and mice, report protocol devices (gamepads, tablets) |
 | `kernel/drivers/usb/hid/hid_report.c/h` | HID report descriptor parser and evdev mapping ([input.md](input.md)) |
 | `kernel/drivers/usb/usb_hub.c/h` | USB 2 and USB 3 hubs |
@@ -27,6 +29,21 @@ same queue with its timeout as the deadline. Transfer callbacks run from event p
 controller without any interrupt sets `polling_needed`, and then every waiter wakes once per tick instead.
 
 An idle bus causes no wakeups: a HID device that sends nothing completes no transfer, so the controller stays quiet.
+
+## Locking
+The xHCI driver does not rely on the kernel lock (KLOCK-1, [../kernel/scheduler.md](../kernel/scheduler.md)). One
+**xHCI lock** (`xhci_lock_acquire`, a recursive sleeping lock) guards every controller, slot, ring and endpoint: each
+public `xhci_*` call takes it, and event processing runs under it, so transfer and isochronous callbacks run under it
+too and may call `xhci_transfer_submit` and `usb_stream_start` (recursion). Every sleep inside the driver (command and
+transfer waits, port reset delays, `xhci_sleep_ticks`, the USB thread's idle wait) drops it at its depth and takes it
+back, like the kernel lock across `schedule()`, so state must be read again after a sleep (as the code already does
+for slots an unplug may free). The interrupt handler takes no lock; it only acknowledges and wakes `event_wait_queue`.
+
+Endpoint 0 of each device takes one request at a time under the device's `control_lock` (a sleeping lock taken
+before the xHCI lock); `usb_control_transfer` uses the shared control buffer under it, and
+`usb_control_transfer_buffer` the caller's own DMA buffer, so class drivers may send class requests from several
+threads (an ALSA ioctl and the USB thread). Lock order: a class driver's own lock (ALSA card lock, V4L2 device lock),
+then the device's control lock, then the xHCI lock. Callbacks never take a class driver's sleeping lock.
 
 ## xHCI driver
 
@@ -185,4 +202,6 @@ The xHCI streaming path queues periodic packets, delivers completions in order a
 cancels outstanding transfers on stop or disconnect. Run `make iso` followed by
 `bash tools/test/hardware/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
 ring twice, checks stop, a short packet and underrun, and unplugs the device under load.
-It does not validate IN streams on real devices, a USB audio class driver or a webcam.
+USB audio (`kernel/drivers/audio/usb/`, [audio.md](audio.md#usb-audio-usb-ticket-h05)) streams OUT, IN and feedback
+endpoints on it, and smoke step 30 checks IN streams through a usbredir device. `usb_stream_close` drops the endpoint
+under the xHCI lock, which also detaches its event handler, so no callback runs after the stream is freed.

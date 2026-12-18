@@ -23,6 +23,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/input/ps2/mouse.c \
             kernel/drivers/usb/host/xhci.c \
             kernel/drivers/usb/usb.c \
+            kernel/drivers/usb/usb_descriptors.c \
             kernel/drivers/usb/usb_bus.c \
             kernel/drivers/usb/hid/usb_hid.c \
             kernel/drivers/usb/usb_hub.c \

@@ -55,6 +55,10 @@ typedef struct {
     uint8_t  multiple_transaction_translators;
 } xhci_device_location_t;
 
+/* Every xHCI call takes the xHCI lock; callbacks run under it. Recursive, and dropped while its holder sleeps (docs/drivers/usb.md "Locking"). */
+void xhci_lock_acquire(void);
+void xhci_lock_release(void);
+
 int  xhci_initialize(void);
 /* The controller's PCI device and its USB bus number (1 for the first controller). */
 struct device;
@@ -99,6 +103,7 @@ int xhci_endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_
 
 /* Waits for *flag to become non-zero while processing events; returns 0, or -1 after timeout_ticks (100 Hz). */
 int xhci_wait_for_flag(volatile int *flag, uint64_t timeout_ticks);
+/* Sleeps without the xHCI lock, then takes it back at the depth the caller held it. */
 void xhci_sleep_ticks(uint64_t ticks);
 /* USB thread: sleeps until an xHCI interrupt arrives or some waiter processed events. */
 void xhci_wait_for_work(void);
