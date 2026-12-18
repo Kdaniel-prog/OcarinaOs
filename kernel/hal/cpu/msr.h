@@ -10,6 +10,7 @@
 #define MSR_FS_BASE         0xC0000100
 #define MSR_GS_BASE         0xC0000101
 #define MSR_KERNEL_GS_BASE  0xC0000102
+#define MSR_TSC_AUX         0xC0000103
 
 static inline uint64_t msr_read(uint32_t msr) {
     uint32_t low, high;

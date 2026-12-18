@@ -8,7 +8,7 @@
 #define PROGRAM_HEADER_LIMIT   64
 #define STACK_INITIAL_SIZE     (160ULL * 1024)
 _Static_assert(ELF_STACK_STRING_LIMIT + LAYOUT_STACK_GAP_LIMIT <= STACK_INITIAL_SIZE / 2, "the strings must leave room for the pointers");
-#define AUXV_ENTRY_COUNT       18
+#define AUXV_ENTRY_COUNT       19
 #define RANDOM_BYTES           16
 #define CPUID_FEATURES_LEAF    1
 
@@ -30,6 +30,7 @@ _Static_assert(ELF_STACK_STRING_LIMIT + LAYOUT_STACK_GAP_LIMIT <= STACK_INITIAL_
 #define AT_SECURE   23
 #define AT_RANDOM   25
 #define AT_EXECFN   31
+#define AT_SYSINFO_EHDR 33
 #define CLOCK_TICKS_PER_SECOND 100
 
 static uint64_t page_down(uint64_t value) { return value & ~(USER_PAGE_SIZE - 1); }
@@ -234,6 +235,7 @@ int64_t elf_build_stack(address_space_t *space, const elf_stack_request_t *stack
         AT_SECURE, (uint64_t)stack_request->secure,
         AT_RANDOM, random_address,
         AT_EXECFN, execfn_address,
+        AT_SYSINFO_EHDR, stack_request->vdso_image,
         AT_NULL,   0,
     };
     memory_copy(&words[position], auxiliary, sizeof(auxiliary));

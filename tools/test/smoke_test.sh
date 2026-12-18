@@ -241,6 +241,7 @@ scheduler_checks=(
     "[SCHED] self-test: interrupt flag kept per thread|no interrupt-flag leak across context switches"
     "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
     "OCARINA-SCHED-SYSCALL-SCALING-OK|lock-free system calls: 4 threads make at least 2.5 times the gettid calls of one"
+    "OCARINA-SCHED-VDSO-OK|vDSO: clock_gettime and getcpu in user mode agree with the system calls, monotonic on 4 CPUs"
     "OCARINA-SCHED-FUTEX-SCALING-OK|futex without the kernel lock: 4 threads make at least 2.5 times the futex wakes of one"
     "OCARINA-SCHED-FAULT-SCALING-OK|page faults without the kernel lock: 4 threads fault at least 2 times the pages per second of one"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
@@ -542,6 +543,7 @@ echo "== 1. Build"
 make clean >/dev/null 2>&1
 if make -j"$(nproc)" >"$work_directory/build.log" 2>&1 && make iso >>"$work_directory/build.log" 2>&1 \
     && make iso-test >>"$work_directory/build.log" 2>&1 \
+    && make iso-tsc-test >>"$work_directory/build.log" 2>&1 \
     && make boot-entry-iso ENTRY=$SAFE_MODE_ENTRY OUTPUT="$work_directory/safe.iso" >>"$work_directory/build.log" 2>&1 \
     && make boot-entry-iso ENTRY=$RECOVERY_ENTRY OUTPUT="$work_directory/recovery.iso" >>"$work_directory/build.log" 2>&1; then
     report PASS "kernel + userspace + ISO build"
@@ -637,7 +639,7 @@ fi
 write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]}"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
-        -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -cdrom ocarina-test.iso -m 512M "${thermal_table[@]}" \
+        -machine q35 -cpu "$PROTECTED_CPU,+rdtscp" -smp 4 -cdrom ocarina-tsc-test.iso -m 512M "${thermal_table[@]}" \
         -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
     wait "$!"
 fi

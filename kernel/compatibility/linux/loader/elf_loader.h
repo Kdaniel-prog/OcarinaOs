@@ -25,6 +25,7 @@ typedef struct elf_stack_request {
     const char *const *envp;
     const elf_image_t *main_image;
     uint64_t           interpreter_base;
+    uint64_t           vdso_image;         /* AT_SYSINFO_EHDR, 0 without a vDSO */
     const char        *executable_path;
     uint32_t           uid, euid, gid, egid;
     int                secure;             /* AT_SECURE: the exec changed IDs or raised capabilities */
