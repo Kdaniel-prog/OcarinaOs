@@ -89,7 +89,7 @@ SMEP, SMAP and UMIP are on wherever the CPU has them, and every return to user m
 personalities: Linux raises SIGSEGV, NT and Mach end the process).
 Kernel page tables are W^X with no user bit, user address spaces are randomized per exec, and kernel stacks have guard
 pages, IST stacks for #DF/NMI/#MC and a stack-protector canary seeded from the ChaCha20 random generator.
-Details and rules for new syscalls: [security.md](security.md).
+Details and rules for new syscalls: [kernel-hardening.md](kernel-hardening.md).
 
 ### Scheduling, SMP and kernel locking
 Threads run on every CPU (per-CPU EEVDF run queues, idle stealing, reschedule and TLB shootdown IPIs). There is no
@@ -130,7 +130,7 @@ better than Wine. What it does give us:
 It does not change the plan: Windows apps go through the Game Layer, and Windows kernel drivers are not a goal
 (Linux drivers come through the shim). The native NT personality (and the low-priority Mach one) stays small and is
 only kept safe: per-process handle tables of `open_file_t`, unknown services fail, user pointers go through the copy
-helpers, and every personality shares one process teardown ([security.md](security.md#nt-and-mach-personalities-sec-4)).
+helpers, and every personality shares one process teardown ([kernel-hardening.md](kernel-hardening.md#nt-and-mach-personalities-sec-4)).
 
 ### Networking
 NIC drivers (`kernel/drivers/network/`) register with the network interface layer (`kernel/net/core/network_interface`); the stack

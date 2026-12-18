@@ -23,7 +23,7 @@ int       ramfs_remove(vnode_t *parent_dir, const char *name);
 vnode_t  *ramfs_create_node(vnode_t *parent_dir, const char *name,
                               uint16_t type, vnode_ops_t *ops, void *private_data);
 
-/* Fixed group IDs of device nodes, the same in every OcarinaOs install (docs/security.md, "Device nodes"). */
+/* Fixed group IDs of device nodes, the same in every OcarinaOs install (docs/kernel-hardening.md, "Device nodes"). */
 #define DEVICE_GROUP_AUDIO   29
 #define DEVICE_GROUP_VIDEO   44
 #define DEVICE_GROUP_TTY     5

@@ -287,7 +287,7 @@ void uts_namespace_register_syscalls(syscall_fn_t *table);
 typedef struct prctl_arguments { uint64_t option, argument2, argument3, argument4, argument5; } prctl_arguments_t;
 int64_t linux_credentials_prctl(const prctl_arguments_t *arguments);
 
-/* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/security.md). */
+/* User memory goes through copy_from_user/copy_to_user (kernel/mm/user_memory.h, see docs/kernel-hardening.md). */
 uint64_t string_length(const char *text);
 void string_copy(char *destination, const char *source, uint64_t capacity);
 int  string_equal(const char *left, const char *right);

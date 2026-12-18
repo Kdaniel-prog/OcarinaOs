@@ -1,4 +1,4 @@
-/* kernel/compatibility/windows/handle.h — per-process NT handle table: growable array with a free list, O(1) (see docs/security.md). */
+/* kernel/compatibility/windows/handle.h — per-process NT handle table: growable array with a free list, O(1) (see docs/kernel-hardening.md). */
 #pragma once
 #include <stdint.h>
 #include "compatibility/linux/file/fd.h"

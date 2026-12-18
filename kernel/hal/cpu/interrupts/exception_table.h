@@ -1,4 +1,4 @@
-/* kernel/hal/cpu/interrupts/exception_table.h — fault fixups for the user-memory helpers in user_copy.asm (see docs/security.md). */
+/* kernel/hal/cpu/interrupts/exception_table.h — fault fixups for the user-memory helpers in user_copy.asm (see docs/kernel-hardening.md). */
 #pragma once
 #include "hal/cpu/trap_frame.h"
 

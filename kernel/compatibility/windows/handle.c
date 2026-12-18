@@ -1,4 +1,4 @@
-/* kernel/compatibility/windows/handle.c — per-process NT handle table (see docs/security.md, "NT and Mach personalities"). */
+/* kernel/compatibility/windows/handle.c — per-process NT handle table (see docs/kernel-hardening.md, "NT and Mach personalities"). */
 #include "handle.h"
 #include "sched/sched.h"
 #include "mm/heap.h"

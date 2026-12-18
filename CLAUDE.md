@@ -63,7 +63,7 @@ and `[wayland] listening on wayland-0`.
 | `kernel/hal/` | `cpu/` (GDT, per-CPU data, SMP, TLB, idle; `interrupts/`: IDT, NMI, local APIC, machine check, exception table), `bus/` (PCI, virtio), `platform/` (firmware, IOAPIC, serial, Limine requests; `acpi/`, `time/`: HPET, PIT, RTC, system timer; `cpu_power/`: frequency and thermal) |
 | `kernel/drivers/` | `gpu/` (fb, BGA, virtio-gpu, GPU identification and self-test), `input/` (PS/2, evdev registry), `usb/` (xHCI, HID, hubs, mass storage), `storage/` (ATA PIO, AHCI, NVMe, virtio-blk), `audio/` (HDA, virtio-snd, ALSA `/dev/snd`), `network/` (Ethernet), `wifi/`, `bluetooth/`, `i2c/`. Support matrix: [docs/hardware.md](docs/hardware.md) |
 | `kernel/core/main.c` | `kmain` init sequence; `boot_parameters.c` (kernel command line), `log.c` (kernel log ring, [docs/logging.md](docs/logging.md)), `console.c` (system console), `panic.c` (`kernel_panic`), `stack_protector.c` (canary, stack self-test) |
-| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/security.md](docs/security.md)), `reclaim/` (reclaim, pressure, swap, zram, overcommit); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
+| `kernel/mm`, `kernel/sched` | PMM/VMM/heap, guarded kernel stacks, user-memory helpers ([docs/kernel-hardening.md](docs/kernel-hardening.md)), `reclaim/` (reclaim, pressure, swap, zram, overcommit); SMP EEVDF scheduler with per-CPU run queues, tickless timers, kernel lock ([docs/scheduler.md](docs/scheduler.md)) |
 | `kernel/compatibility/linux` | Linux personality: the syscall table (`syscall.c`, `linux_uapi.h`) and one folder per area: `loader/` (ELF, exec), `process/` (tasks, wait, credentials, accounting), `signal/`, `memory/` (address spaces, mmap, OOM), `file/` (fd table, pipes, locks, inotify), `synchronization/` (futex, ntsync), `events/` (eventfd, poll, epoll), `io_uring/`, `cgroup/`, `namespace/`, `network/` (AF_UNIX, AF_INET, packet and netlink sockets, interface ioctls), `terminal/` (tty, pty), `system/` (time, reboot, kmsg, statistics) ([docs/linux-abi.md](docs/linux-abi.md)) |
 | `kernel/compatibility/windows` | PE64 loader + NT syscalls, handles |
 | `kernel/compatibility/macos` | Mach-O loader + BSD/Mach traps |
@@ -82,7 +82,7 @@ GUI architecture: the kernel only exposes devices (`/dev/fb0`, evdev, shm, AF_UN
 (the Wayland compositor + client apps over `$XDG_RUNTIME_DIR/wayland-0`). Never add new GUI code to the kernel.
 
 ## Known pitfalls
-- User memory only through `kernel/mm/user_memory.h` (`copy_from_user`, `put_user`, …): SMAP faults on any other access ([docs/security.md](docs/security.md)).
+- User memory only through `kernel/mm/user_memory.h` (`copy_from_user`, `put_user`, …): SMAP faults on any other access ([docs/kernel-hardening.md](docs/kernel-hardening.md)).
 - Kernel stacks live outside the HHDM (guard pages, `kernel/mm/kernel_stack.c`): never `virt_to_phys` a stack buffer or DMA from it.
 - The kernel builds with `-fstack-protector-strong -mstack-protector-guard=global` and `-ftrivial-auto-var-init=zero`; code that runs before `stack_protector_initialize()` must not return through a protected frame.
 - Limine base revision 3: no lower-half identity map, the HHDM covers only RAM-like memory; map ACPI and firmware tables with `vmm_map_firmware_memory`.

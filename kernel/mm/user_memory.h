@@ -1,4 +1,4 @@
-/* kernel/mm/user_memory.h — the only way kernel code reads or writes user memory (see docs/security.md). */
+/* kernel/mm/user_memory.h — the only way kernel code reads or writes user memory (see docs/kernel-hardening.md). */
 #pragma once
 #include <stdint.h>
 

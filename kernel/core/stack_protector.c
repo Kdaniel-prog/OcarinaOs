@@ -1,4 +1,4 @@
-/* kernel/core/stack_protector.c — one canary for every CPU (threads migrate), seeded by SEC-5; see docs/security.md. */
+/* kernel/core/stack_protector.c — one canary for every CPU (threads migrate), seeded by SEC-5; see docs/kernel-hardening.md. */
 #include "stack_protector.h"
 #include "lib/crypto/random.h"
 #include "mm/kernel_stack.h"

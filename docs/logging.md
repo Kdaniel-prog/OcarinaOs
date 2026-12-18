@@ -118,13 +118,13 @@ personality turns faults into signals itself; a Windows or macOS process gets on
 
 `wintest.exe` writes to address 0 after its security checks to prove it in every boot. A kernel-mode fault is a
 panic unless it is demand paging inside a user-copy helper or the helper's exception-table fixup returns `-EFAULT`
-([security.md](security.md)).
+([kernel-hardening.md](kernel-hardening.md)).
 
 ## NMI
 Vector 2 has its own entry (`nmi_entry`): an NMI can arrive between `swapgs` and the stack switch of a kernel entry,
 so it reads `MSR_GS_BASE` to decide whether to `swapgs` (kernel per-CPU blocks are higher-half addresses), never takes
 the kernel lock and returns with `IRETQ`, not through `trap_return`. `nmi_dispatch()` parks the CPU when `smp_stop_requested()` (panic or kexec) and otherwise logs `[NMI] unknown NMI` with `log_store_from_nmi`. NMIs never become signals. NMI, `#DF`
-and `#MC` run on their own IST stacks ([security.md](security.md#kernel-stacks-sec-7)); `#DF` and `#MC` always panic.
+and `#MC` run on their own IST stacks ([kernel-hardening.md](kernel-hardening.md#kernel-stacks-sec-7)); `#DF` and `#MC` always panic.
 
 ## Machine check
 `machine_check_initialize()` (`kernel/hal/cpu/interrupts/machine_check.c`, called by `cpu_initialize_current` on every CPU) reads `MCG_CAP`,

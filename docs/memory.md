@@ -7,8 +7,8 @@ Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, 
 |------|------|
 | `pmm.c/h` | Physical page allocator: binary buddy system, page reference counts, per-tag page counters |
 | `heap.c/h` | Kernel heap: slab caches (`kmalloc`, `slab_allocate`, `kfree`), per-tag byte counters, debug red zones |
-| `vmm.c/h` | Page tables, HHDM helpers, page-table range walker, the MMIO window (`ioremap`/`iounmap`), firmware-table mappings, the W^X self-test ([security.md](security.md#kernel-page-tables-sec-3)) |
-| `kernel_stack.c/h` | 16 KiB kernel stacks (threads and IST) in their own range at `0xFFFFFE0000000000` (PML4 entry 508), each above 16 KiB of unmapped guard pages; next-fit slot bitmap, freed slots reused after one batched `tlb_shootdown_kernel` per 32 ([security.md](security.md#kernel-stacks-sec-7)) |
+| `vmm.c/h` | Page tables, HHDM helpers, page-table range walker, the MMIO window (`ioremap`/`iounmap`), firmware-table mappings, the W^X self-test ([kernel-hardening.md](kernel-hardening.md#kernel-page-tables-sec-3)) |
+| `kernel_stack.c/h` | 16 KiB kernel stacks (threads and IST) in their own range at `0xFFFFFE0000000000` (PML4 entry 508), each above 16 KiB of unmapped guard pages; next-fit slot bitmap, freed slots reused after one batched `tlb_shootdown_kernel` per 32 ([kernel-hardening.md](kernel-hardening.md#kernel-stacks-sec-7)) |
 | `dma.c/h` | Zeroed, physically contiguous DMA buffers under a device address limit, and the DMA self-test |
 | `page_runs.c/h` | Scatter-gather page runs for big device buffers (like a Linux `sg_table`): runs of up to 2 MiB that halve when memory is fragmented, kept in page-sized chunks (up to 64 runs in a small heap array instead, so a small buffer costs bytes, not a page), binary search by page; used for GEM objects and execbuffer staging ([drivers/graphics.md](drivers/graphics.md)) |
 | `memory_tag.h` | Subsystem tags used for accounting |
@@ -114,7 +114,7 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
 - Network packets do not use the heap: drivers receive into their DMA rings and the stack works on static frames.
 - **No fixed object pools** for AF_UNIX sockets (endpoint from the 1008-byte class + a one-page receive ring, on a list
   for path lookup) and `/dev/shm` objects: they are allocated per object. NT handle tables are per process, allocated
-  on the first open and grown by doubling (see [security.md](security.md#nt-and-mach-personalities-sec-4)).
+  on the first open and grown by doubling (see [kernel-hardening.md](kernel-hardening.md#nt-and-mach-personalities-sec-4)).
 
 ## User memory: copy-on-write and the page cache
 
@@ -381,7 +381,7 @@ cost stays low and the desktop never freezes under memory pressure.
 
 | Boundary | Rule |
 |----------|------|
-| Kernel / user | Kernel in the upper half, user space `0`–`0x7FFFFFFFF000`. SMEP/SMAP, user access only through the copy helpers ([security.md](security.md)); KPTI with SEC-10 |
+| Kernel / user | Kernel in the upper half, user space `0`–`0x7FFFFFFFF000`. SMEP/SMAP, user access only through the copy helpers ([kernel-hardening.md](kernel-hardening.md)); KPTI with SEC-10 |
 | Process / process | Own page tables per process. Pages are shared only on purpose: copy-on-write after `fork`, file mappings, `/dev/shm`, memfd, GEM buffers |
 | Pageable / pinned | Kernel memory (heap, page tables, kernel stacks, DMA buffers) is never swapped. User anonymous pages can be swapped; clean file pages are dropped and read again; `mlock` pins user pages (limited by `RLIMIT_MEMLOCK`) |
 | Executable / writable | W^X everywhere: stacks and heap are NX; code is read-only |

@@ -1,4 +1,4 @@
-/* kernel/lib/crypto/random.c — CSPRNG modelled on Linux drivers/char/random.c, see docs/security.md. */
+/* kernel/lib/crypto/random.c — CSPRNG modelled on Linux drivers/char/random.c, see docs/kernel-hardening.md. */
 #include "random.h"
 #include "chacha20.h"
 #include "blake2s.h"

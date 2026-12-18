@@ -1,7 +1,7 @@
 # Process management: accounting, `/proc`, job control, terminals, namespaces, limits
 
 Linux personality, `kernel/compatibility/linux`. Tickets: PROC-2, PROC-3, PROC-5, SEC-12 (partly). The syscall list is in
-[linux-abi.md](linux-abi.md); credentials and ptrace-style access checks in [security.md](security.md).
+[linux-abi.md](linux-abi.md); credentials and ptrace-style access checks in [kernel-hardening.md](kernel-hardening.md).
 
 ## Accounting (`accounting.c`)
 

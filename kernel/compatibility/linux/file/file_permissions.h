@@ -1,7 +1,7 @@
 #pragma once
 #include "compatibility/linux/process/credentials.h"
 #include "vfs/vfs.h"
-/* Linux file permission checks on top of the VFS hooks. See docs/security.md ("File permissions"). */
+/* Linux file permission checks on top of the VFS hooks. See docs/kernel-hardening.md ("File permissions"). */
 
 /* Installs the checks as the VFS access control. */
 void linux_file_permissions_initialize(void);

@@ -185,7 +185,7 @@ typedef struct mount {
     int             detached;          /* umount in progress: path walks no longer enter it */
 } mount_t;
 
-/* Permission policy of the calling personality (docs/security.md, "File permissions"); without one every check passes. */
+/* Permission policy of the calling personality (docs/kernel-hardening.md, "File permissions"); without one every check passes. */
 typedef struct vfs_access_control {
     int  (*permission)(const vnode_t *vnode, int mask);                      /* 0 or -EACCES */
     int  (*may_delete)(const vnode_t *directory, const vnode_t *victim);     /* write + search, sticky bit */

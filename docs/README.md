@@ -23,7 +23,7 @@ Review and update this folder after every task.
 | [drivers/gpu-testing.md](drivers/gpu-testing.md) | GPU test suite: QEMU profiles, synthetic devices, VFIO passthrough (RX 9070 steps), bare-metal test, AMD/NVIDIA/Intel compatibility matrix |
 | [drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md) | Linux driver compatibility layer (H7): shim architecture, API mapping, virtio-rng proof, DRM/Wi-Fi stage tickets, licensing |
 | [memory.md](memory.md) | Physical allocator, kernel heap, accounting tags, `/proc/meminfo`, heap debugging, leak test |
-| [security.md](security.md) | Kernel hardening: user-memory copy helpers and exception table, register-state checks, SMEP/SMAP/UMIP, their tests |
+| [kernel-hardening.md](kernel-hardening.md) | Kernel hardening: user-memory copy helpers and exception table, register-state checks, SMEP/SMAP/UMIP, their tests |
 | [init.md](init.md) | `/sbin/init` (PID 1): service files, restart policy, boot splash progress, shutdown; reparenting, subreapers, PID 1 protection, `reboot(2)` |
 | [process-management.md](process-management.md) | Accounting, `/proc/<pid>`, job control, pseudoterminals and sessions, namespaces (UTS, IPC, `setns`, nsfs), resource limits |
 | [linux-abi.md](linux-abi.md) | Linux personality: syscall coverage, threads, signals, memory, blocking primitive, known gaps |

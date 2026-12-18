@@ -8,7 +8,7 @@
 #define GDT_USER_CS    0x20   // ring 3, 64-bit code
 #define GDT_TSS        0x28   // 64-bit TSS descriptor (16 bytes)
 
-// Interrupt stack table slots: these exceptions always switch to a per-CPU stack of their own (docs/security.md).
+// Interrupt stack table slots: these exceptions always switch to a per-CPU stack of their own (docs/kernel-hardening.md).
 #define GDT_IST_DOUBLE_FAULT  1
 #define GDT_IST_NMI           2
 #define GDT_IST_MACHINE_CHECK 3

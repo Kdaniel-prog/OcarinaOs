@@ -11,7 +11,7 @@ idle flag and the active page map. `cpu_initialize_current(index)` (`kernel/hal/
 bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
 the syscall MSRs. It also has two empty hooks, one for a microcode update (backlog INST-2) and one for the
 machine-check banks (REL-3). `gdt_set_tss_rsp0(cpu, stack)` updates only that CPU's TSS. Each TSS also gets three
-interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [security.md](security.md#kernel-stacks-sec-7). The LAPIC LVTs of each CPU
+interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [kernel-hardening.md](kernel-hardening.md#kernel-stacks-sec-7). The LAPIC LVTs of each CPU
 are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
 `system_timer_initialize_application_processor()`.
 

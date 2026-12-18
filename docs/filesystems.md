@@ -48,7 +48,7 @@ page cache (`page_cache.c`) for ext4, FAT, exFAT and NTFS
 | Filesystem | Where | Contents |
 |------------|-------|----------|
 | ramfs (`ramfs.c`) | `/` | In-memory tree. Limine modules show up as read-only files without a copy, placed by their command line: `<name>` in `/boot`, `lib:<name>` in `/lib/x86_64-linux-gnu` (`ld:<name>` also in `/lib64`), `firmware:<name>` in `/lib/firmware`. Also anonymous files for `memfd_create` and shared anonymous mappings, and the `S_IFSOCK` files AF_UNIX `bind` creates. |
-| devfs (`devfs.c`) | `/dev` | `null`, `zero`, `random`, `urandom` ([security.md](security.md#random-numbers-sec-5)), `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
+| devfs (`devfs.c`) | `/dev` | `null`, `zero`, `random`, `urandom` ([kernel-hardening.md](kernel-hardening.md#random-numbers-sec-5)), `serial`, `clipboard`, `fb0`, `input/event{0,1}`, `shm`. Drivers add their own nodes: `input/event2+` per HID device ([drivers/input.md](drivers/input.md)), `snd/*` ([drivers/audio.md](drivers/audio.md)), `dri/*`, and block devices (below) |
 | procfs (`procfs.c`) | `/proc` | `version`, `cmdline`, `meminfo`, `memory_tags` ([memory.md](memory.md)), `sysrq-trigger` (key `c` only, [crash-capture.md](crash-capture.md)), `self/status`. The Linux personality answers `/proc/self/{exe,cwd,fd/N}` links itself. |
 | sysfs (`sysfs.c`) | `/sys` | Linux device tree subset for device discovery; see [sysfs](#sysfs). |
 | pstore (`pstore.c`, `pstore_efi.c`, `pstore_ram.c`) | `/sys/fs/pstore` | the console log saved by the last kernel panic, with Linux's file names; unlink erases the stored copy ([crash-capture.md](crash-capture.md)) |
@@ -239,7 +239,7 @@ Layouts follow the kernel's "ext4 Data Structures and Algorithms" documentation 
   the flag is cleared and both bitmap checksums are written. A fresh volume fills to the last block and inode.
 - Full blocks are written straight from the caller's buffer, a whole mapped run per request; a partial block in a run
   allocated by the same write is zero-filled, never read. Writes go in 128 KiB pieces, one operation each.
-- New nodes get the creator's fsuid and fsgid (or a set-group-ID parent's group) and `chmod`/`chown` write the inode at once through `set_attributes`; FAT, exFAT and NTFS files are root's with mode `0755` (`0555` read-only). See [security.md](security.md#file-permissions-sec-9).
+- New nodes get the creator's fsuid and fsgid (or a set-group-ID parent's group) and `chmod`/`chown` write the inode at once through `set_attributes`; FAT, exFAT and NTFS files are root's with mode `0755` (`0555` read-only). See [kernel-hardening.md](kernel-hardening.md#file-permissions-sec-9).
 
 ## FAT16, FAT32 (read and write)
 Layouts follow Microsoft's FAT specification (fatgen103). The FAT type comes from the cluster count, as the spec

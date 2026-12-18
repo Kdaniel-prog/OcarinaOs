@@ -19,7 +19,7 @@ Kernel code never dereferences a user pointer. Every read or write of user memor
 
 The NT and Mach personalities use the same helpers (see [NT and Mach personalities](#nt-and-mach-personalities-sec-4)).
 Linux syscall helpers built on top: `linux_copy_path_from_user` (`-EFAULT`, `-ENAMETOOLONG`, `-ENOENT` for an empty
-path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/compatibility/linux/task.c`.
+path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/compatibility/linux/process/task.c`.
 
 ### How a fault becomes `-EFAULT`
 1. `kernel/mm/user_memory.c` rejects ranges that wrap or reach `USER_SPACE_END` (`0x7FFFFFFFF000`, Linux's
@@ -28,12 +28,12 @@ path) and `linux_resolve_path(dirfd, user_path, out)` in `kernel/compatibility/l
 2. The copy itself runs in `kernel/arch/x86_64/user_copy.asm` (`rep movsb`, `rep stosb`, a byte loop for strings). Each
    instruction that may touch user memory has an entry in the `.exception_table` section: (faulting instruction,
    fixup address).
-3. A page fault in kernel mode first goes to the Linux exception hook (`kernel/compatibility/linux/signal.c`). For an address below
+3. A page fault in kernel mode first goes to the Linux exception hook (`kernel/compatibility/linux/signal/signal.c`). For an address below
    `USER_SPACE_END` it runs the normal demand-paging and copy-on-write handler, so a helper can touch pages that are not
    mapped yet. The hook refuses instruction fetches (SMEP) and, with SMAP on, any access while `RFLAGS.AC` is clear,
    which means outside a helper.
-4. If the hook cannot resolve the fault, `exception_dispatch` (`kernel/hal/cpu/idt.c`) looks the faulting RIP up in the
-   exception table (`kernel/hal/cpu/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
+4. If the hook cannot resolve the fault, `exception_dispatch` (`kernel/hal/cpu/interrupts/idt.c`) looks the faulting RIP up in the
+   exception table (`kernel/hal/cpu/interrupts/exception_table.c`) and resumes at the fixup, which returns the bytes not copied. The
    C wrapper turns that into `-EFAULT`. A kernel fault with no table entry is a kernel bug and panics.
 
 The table is sorted once at boot (insertion sort, four entries today) and searched with a binary search, so the lookup
@@ -121,14 +121,14 @@ The NT personality only runs small PE tools (Windows games use Wine on the Linux
   violation. There are no documented exceptions today: Limine maps the kernel text R-X, rodata R and data RW-NX.
 
 ## Random numbers (SEC-5)
-`kernel/lib/random.c` follows the design of Linux `drivers/char/random.c` (5.17+):
-- **Input pool**: a BLAKE2s-256 hash (`kernel/lib/blake2s.c`, RFC 7693) that absorbs every input with a credited
+`kernel/lib/crypto/random.c` follows the design of Linux `drivers/char/random.c` (5.17+):
+- **Input pool**: a BLAKE2s-256 hash (`kernel/lib/crypto/blake2s.c`, RFC 7693) that absorbs every input with a credited
   number of entropy bits. Sources: RDSEED (or RDRAND) at boot and at every reseed, 256 bits credited when the CPU
   gives four 64-bit words; every device interrupt (`interrupt_dispatch` mixes the cycle counter and vector into a
   per-CPU fast pool with one SipHash round and credits 1 bit per 64 interrupts); hardware RNGs (virtio-rng through
   the Linux driver shim, full credit like Linux hwrng quality 1000); timer jitter while a reader waits; writes to
   `/dev/random` or `/dev/urandom` (no credit).
-- **Generator**: a ChaCha20 key (`kernel/lib/chacha20.c`, RFC 8439). Once 256 bits are credited the key is derived
+- **Generator**: a ChaCha20 key (`kernel/lib/crypto/chacha20.c`, RFC 8439). Once 256 bits are credited the key is derived
   as BLAKE2s(old key, pool digest) and the generator counts as seeded (`[RANDOM] generator seeded with 256 bits of
   entropy`); after that it reseeds at most once a minute when used. Every request takes one ChaCha20 block: the first
   32 bytes replace the key (fast key erasure, so earlier output cannot be recovered from a later key), the other 32
@@ -181,7 +181,7 @@ brk start, with Linux's entropy. The table and the `ADDR_NO_RANDOMIZE` opt-out a
   `MSR_FMASK`, so no handler inherits an open window from user mode or from an interrupted helper. On CPUs without
   SMAP, `stac`/`clac` would raise `#UD`, so they run only when `user_access_smap_enabled` is set.
 - **UMIP** (CR4 bit 11): `sgdt`, `sidt`, `sldt`, `smsw` and `str` fault in user mode, so user programs cannot read
-  kernel table addresses. Like Linux 5.4+ (`arch/x86/kernel/umip.c`), `kernel/compatibility/linux/umip.c` emulates `sgdt`, `sidt`
+  kernel table addresses. Like Linux 5.4+ (`arch/x86/kernel/umip.c`), `kernel/compatibility/linux/system/umip.c` emulates `sgdt`, `sidt`
   and `smsw` for the faulting process: the table bases read `0xFFFFFFFFFFFE0000` (GDT) and `0xFFFFFFFFFFFF0000`
   (IDT) with limit 0, and `smsw` reads `0x80050033`. 64-bit Windows games under Wine execute these instructions and
   would crash otherwise. `sldt` and `str` are not emulated and raise SIGSEGV, as on Linux. The decoder handles
@@ -193,7 +193,7 @@ The bootstrap CPU prints what it enabled, for example `[CPU] SMEP SMAP UMIP on`,
 `[CPU] no SMEP, SMAP or UMIP on this CPU`.
 
 ## Credentials (SEC-8)
-`kernel/compatibility/linux/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
+`kernel/compatibility/linux/process/credentials.c` follows Linux `struct cred`: real, effective, saved and filesystem UID and GID, the
 supplementary groups (sorted with heap sort, searched with binary search, shared by reference count), the five
 capability sets (inheritable, permitted, effective, bounding, ambient; capabilities 0 to 40 like Linux 6.x) and the
 securebits. Credentials belong to a thread (`linux_thread_t.credentials`, Linux `task->cred`), are shared with
@@ -202,7 +202,7 @@ reference counts, and never change once installed: a change copies them, edits t
 threads with its `SIGSETXID` broadcast, as on Linux. init starts as root with every capability, and children inherit
 their creator's credentials.
 
-- **IDs** (`kernel/compatibility/linux/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
+- **IDs** (`kernel/compatibility/linux/process/credential_syscalls.c`, Linux `kernel/sys.c`): `setuid`, `setgid`, `setreuid`, `setregid`,
   `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`/`getgroups` with Linux's rules: without `CAP_SETUID`
   (`CAP_SETGID`) a process may only pick one of its current real, effective or saved IDs; `-1` keeps an ID;
   `setuid(-1)` is `EINVAL`; `setfsuid` returns the old value either way; `setgroups` needs `CAP_SETGID` (`EPERM`) and at
@@ -238,7 +238,7 @@ their creator's credentials.
 
 ## File permissions (SEC-9)
 The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the Linux personality installs
-`kernel/compatibility/linux/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
+`kernel/compatibility/linux/file/file_permissions.c`. Kernel threads have no Linux thread and pass every check.
 - **Checks (Linux `generic_permission`):** the owner, group or other bits by fsuid, fsgid and the supplementary groups;
   then `CAP_DAC_READ_SEARCH` (read files, read and search directories) and `CAP_DAC_OVERRIDE` (everything, but a file
   must have at least one execute bit to run). The path walk needs search (`x`) on every directory; `open` the access
@@ -258,7 +258,7 @@ The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the L
   carries `VNODE_FLAG_MODE_SET`. FAT, exFAT and NTFS have no owners: everything is root's, files `0755` (`0555`
   read-only or on NTFS), and `chmod`/`chown` give `EPERM`, like the Linux drivers with default mount options.
   AF_UNIX socket paths live in a kernel namespace, not in the filesystem, so `bind`/`connect` have no file checks.
-- **Device nodes:** fixed group IDs (`kernel/vfs/ramfs.h`): `audio` 29 and `video` 44 as in Debian, `input` 101,
+- **Device nodes:** fixed group IDs (`kernel/vfs/pseudo_filesystems/ramfs.h`): `audio` 29 and `video` 44 as in Debian, `input` 101,
   `render` 102. `/dev/input/event*` `0660 root:input`, `/dev/fb0` and `/dev/dri/card0` `0660 root:video`,
   `/dev/dri/renderD128` `0666 root:render`, `/dev/snd/*` `0660 root:audio`; `/dev/null`, `zero`, `random`, `urandom`
   stay `0666`. `/dev/shm` is `01777`; its objects belong to their creator with mode `0600`, and all of them together
