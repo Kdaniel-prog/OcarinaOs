@@ -31,7 +31,7 @@ script) and a FAT32 disk. `tools/test/linux_abi/linux_abi_test.c` is built with 
 | `filesystem_syscalls.c` | mount (block device nodes only, [installer.md](../desktop/installer.md#mountmount2)), statfs, fstatfs, fallocate, fadvise64, readahead, sync_file_range ([filesystems.md](filesystems.md#volume-statistics-and-space-calls)) |
 | `process_files.c` | `/proc` files of the Linux personality: `/proc/self/status`, `/proc/self/oom_score`, `/proc/self/oom_score_adj`, `/proc/pressure/memory` (PSI triggers), `/proc/sys/vm/{swappiness,overcommit_memory,overcommit_ratio}`, `/proc/swaps` |
 | `out_of_memory.c` | the OOM killer: badness, SIGKILL to the victim, the wait for its address space ([memory.md](memory.md#out-of-memory)) |
-| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS` (files tied to their message) and filesystem-bound names; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
+| `pipe.c/h`, `unix_socket.c/h`, `socket_syscalls.c`, `socket_family.c`, `socket.h` | 16 KiB pipes (writes up to `PIPE_BUF` = 4096 bytes are atomic; the write end polls writable with 4096 bytes free, as on Linux); AF_UNIX stream sockets with `SCM_RIGHTS` (files tied to their message) and filesystem-bound names; generic socket syscalls that dispatch to a socket family ([Sockets](#sockets)) |
 | `inet_socket.c/h`, `tcp_socket.c`, `network_ioctl.c`, `rtnetlink_ipv6.c` | AF_INET and AF_INET6 families (UDP and raw, TCP) over `kernel/net`, `SIOCGIF*`/`SIOCSIF*` ioctls ([network-stack.md](network-stack.md)) |
 | `poll_syscalls.c`, `event_syscalls.c` | poll/ppoll/select/pselect6/epoll; eventfd/eventfd2, timerfd, memfd_create and memfd seals ([memfd seals](#memfd-seals)) |
 | `signalfd.c/h` | signalfd/signalfd4 ([signalfd](#signalfd)) |
@@ -559,6 +559,11 @@ data before taking the mutex; each end's `receive_mutex` keeps one reader's peek
 passed with `SCM_RIGHTS` are collected under the mutex and installed or closed after it is dropped (installing takes
 the kernel lock), so passing a socket end over its own connection cannot deadlock. `MSG_DONTWAIT` is the calling
 thread's `call_nonblocking` flag, never the shared file's status flags.
+
+**AF_INET, AF_INET6 and AF_PACKET locking.** These families keep their state in `kernel/net`, so `socket_family.c`
+runs every family call under the network stack's own lock and drains looped-back frames before it drops it; their
+files are `lock_free`, and a socket that waits drops the network lock ([network-stack.md](network-stack.md#locking)).
+Netlink sockets still take the kernel lock.
 
 | Family | Notes |
 |--------|-------|

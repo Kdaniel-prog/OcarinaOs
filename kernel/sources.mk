@@ -144,6 +144,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/linux/signal/signal.c \
             kernel/compatibility/linux/system/umip.c \
             kernel/compatibility/linux/network/socket_syscalls.c \
+            kernel/compatibility/linux/network/socket_family.c \
             kernel/compatibility/linux/network/inet/inet_socket.c \
             kernel/compatibility/linux/network/netlink/netlink_socket.c kernel/compatibility/linux/network/netlink/rtnetlink_ipv6.c kernel/compatibility/linux/network/netlink/generic_netlink.c kernel/compatibility/linux/network/netlink/firewall_netlink.c kernel/compatibility/linux/network/packet/packet_socket.c \
             kernel/compatibility/linux/network/driver_socket/driver_socket.c \
@@ -190,6 +191,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/net/core/network_interface.c \
             kernel/net/core/network_device.c \
             kernel/net/core/network_random.c \
+            kernel/net/core/network_lock.c \
             kernel/net/core/network_timer.c \
             kernel/net/core/packet.c \
             kernel/net/core/neighbour/neighbour.c \

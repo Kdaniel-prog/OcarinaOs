@@ -4,7 +4,7 @@
 #include "mm/heap/heap.h"
 #include "socket.h"
 #include "compatibility/linux/network/driver_socket/driver_socket.h"
-#include "net/core/network_interface.h"
+#include "net/core/network_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "sched/kernel_lock.h"
 #include <stddef.h>
@@ -138,7 +138,7 @@ static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int
     }
 }
 
-static void unix_broken_pipe(void) {
+void socket_broken_pipe(void) {
     signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
     kernel_lock_acquire();
     signal_send_thread(linux_current_thread(), SIGPIPE, &information);
@@ -174,7 +174,7 @@ static int64_t unix_send(open_file_t *file, unix_send_request_t *request) {
         int64_t result = unix_send_broken(socket);
         if (result == 0) result = file_wait_ready(file, POLLOUT);
         if (result == 0) result = unix_send_chunk_locked(socket, request, sent);
-        if (result == -EPIPE && !request->no_signal) unix_broken_pipe();
+        if (result == -EPIPE && !request->no_signal) socket_broken_pipe();
         if (result < 0) return sent ? (int64_t)sent : result;
         sent += (uint64_t)result;
     }
@@ -242,18 +242,11 @@ static open_file_t *unix_file_create(unix_sock_t *socket, uint32_t status_flags)
 /* ── Socket families: shared helpers ─────────────────────────────────── */
 
 static int is_family_socket(const open_file_t *file) { return file->operations->read == socket_file_read; }
-static const socket_family_operations_t *family_of(open_file_t *file) { return ((socket_common_t *)file->private_data)->family; }
 
 /* A process tagged "no network" (PR_OCARINA_SET_NO_NETWORK) reaches no IP peer, loopback included. */
 static int network_denied(open_file_t *file) {
     int domain = ((socket_common_t *)file->private_data)->domain;
     return linux_current_process()->no_network && (domain == AF_INET || domain == AF_INET6);
-}
-
-/* Looped-back frames reach their receivers before the syscall returns, as Linux's softirq does. */
-static int64_t deliver_looped_back_frames(int64_t result) {
-    network_interface_process_deferred();
-    return result;
 }
 
 open_file_t *socket_file_create(const file_operations_t *operations, socket_common_t *socket, uint32_t status_flags) {
@@ -359,7 +352,10 @@ int64_t socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flag
         if (set.error) { result = set.error; break; }
         if (deadline && tick_count >= deadline) { result = -EAGAIN; break; }
         // Linux restarts only waits without a timeout (sock_intr_errno).
-        if (poll_set_sleep(&set, deadline) == WAIT_INTERRUPTED) { result = timeout ? -EINTR : -ERESTARTSYS; break; }
+        uint32_t network_depth = network_lock_release_all();
+        int interrupted = poll_set_sleep(&set, deadline) == WAIT_INTERRUPTED;
+        network_lock_reacquire(network_depth);
+        if (interrupted) { result = timeout ? -EINTR : -ERESTARTSYS; break; }
     }
     poll_set_finish(&set);
     return result;
@@ -369,13 +365,13 @@ int64_t socket_wait(open_file_t *file, int (*ready)(open_file_t *file), int flag
 int64_t socket_file_read(open_file_t *file, void *buffer, uint64_t count) {
     struct iovec vector = { (uint64_t)buffer, count };
     socket_message_t message = { .vectors = &vector, .vector_count = 1, .kernel_buffers = 1 };
-    return family_of(file)->receive(file, &message, 0);
+    return socket_family_receive(file, &message, 0);
 }
 
 int64_t socket_file_write(open_file_t *file, const void *buffer, uint64_t count) {
     struct iovec vector = { (uint64_t)buffer, count };
     socket_message_t message = { .vectors = &vector, .vector_count = 1, .kernel_buffers = 1 };
-    return deliver_looped_back_frames(family_of(file)->send(file, &message, 0));
+    return socket_family_send(file, &message, 0);
 }
 
 /* ── Syscalls ────────────────────────────────────────────────────────── */
@@ -494,7 +490,7 @@ static int socket_address_to_user(const socket_address_t *address, uint64_t user
 /* The socket's own address, or its peer's (Linux getname). */
 static int64_t socket_address_build(open_file_t *file, int peer, socket_address_t *address) {
     memory_set(address, 0, sizeof(*address));
-    if (is_family_socket(file)) return family_of(file)->name ? family_of(file)->name(file, address, peer) : -EOPNOTSUPP;
+    if (is_family_socket(file)) return socket_family_name(file, address, peer);
     unix_sock_t *socket = file->private_data;
     if (peer && !socket->peer) return -ENOTCONN;
     const char *path = peer ? socket->peer->path : socket->path;
@@ -560,7 +556,7 @@ static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
     socket_address_t address;
     int result = socket_address_from_user(&address, user_address, length);
     if (result < 0) return result;
-    if (is_family_socket(file)) return family_of(file)->bind ? family_of(file)->bind(file, &address) : -EOPNOTSUPP;
+    if (is_family_socket(file)) return socket_family_bind(file, &address);
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_UNBOUND || socket->path[0]) return -EINVAL;
     char path[UNIX_PATH_MAX + 1];
@@ -579,7 +575,7 @@ static int64_t sys_listen(int64_t fd, int64_t backlog) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    if (is_family_socket(file)) return family_of(file)->listen ? family_of(file)->listen(file, (int)backlog) : -EOPNOTSUPP;
+    if (is_family_socket(file)) return socket_family_listen(file, (int)backlog);
     unix_sock_t *socket = file->private_data;
     if (!socket->path[0] || (socket->state != SOCK_ST_UNBOUND && socket->state != SOCK_ST_LISTENING)) return -EINVAL;
     socket->state = SOCK_ST_LISTENING;
@@ -617,9 +613,8 @@ int64_t socket_connect(open_file_t *file, uint64_t user_address, uint64_t length
     int result = socket_address_from_user(&address, user_address, length);
     if (result < 0) return result;
     if (!is_family_socket(file)) return unix_connect(file, &address);
-    if (!family_of(file)->connect) return -EOPNOTSUPP;
     if (network_denied(file)) return -EACCES;
-    return deliver_looped_back_frames(family_of(file)->connect(file, &address));
+    return socket_family_connect(file, &address);
 }
 
 /* connect and accept may sleep: the reference keeps the socket alive if another thread closes fd. */
@@ -653,8 +648,7 @@ int64_t socket_accept(open_file_t *file, const socket_accept_t *request, open_fi
     uint32_t status = (uint32_t)request->flags & O_NONBLOCK;
     int64_t result;
     if (!is_family_socket(file)) result = unix_accept(file, status, accepted, &peer);
-    else if (family_of(file)->accept) result = family_of(file)->accept(file, status, accepted, &peer);
-    else result = -EOPNOTSUPP;
+    else result = socket_family_accept(file, status, accepted, &peer);
     if (result < 0 || !request->user_address) return result;
     result = socket_address_to_user(&peer, request->user_address, request->user_length_address);
     if (result < 0) open_file_release(*accepted);
@@ -912,7 +906,7 @@ static int64_t family_send(message_call_t *call, const socket_address_t *destina
     if (destination->length && network_denied(call->file)) return -EACCES;
     socket_message_t message = { .vectors = call->cursor.vectors, .vector_count = call->cursor.count, .address = *destination,
                                  .send_control = control, .send_control_length = control ? call->header.msg_controllen : 0 };
-    return deliver_looped_back_frames(family_of(call->file)->send(call->file, &message, (int)call->flags));
+    return socket_family_send(call->file, &message, (int)call->flags);
 }
 
 static int64_t send_message(message_call_t *call) {
@@ -944,7 +938,7 @@ static int64_t receive_payload(message_call_t *call, socket_message_t *message) 
     message->vector_count = call->cursor.count;
     message->control = call->header.msg_control;
     message->control_capacity = call->header.msg_control ? call->header.msg_controllen : 0;
-    return family_of(call->file)->receive(call->file, message, (int)call->flags);
+    return socket_family_receive(call->file, message, (int)call->flags);
 }
 
 /* Installs the received files as SCM_RIGHTS; closes them again if the message cannot be copied out. */
@@ -1178,10 +1172,7 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
     if (how > SHUT_RDWR) return -EINVAL;
-    if (is_family_socket(file)) {
-        if (!family_of(file)->shutdown) return -EOPNOTSUPP;
-        return deliver_looped_back_frames(family_of(file)->shutdown(file, (int)how));
-    }
+    if (is_family_socket(file)) return socket_family_shutdown(file, (int)how);
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
     unix_sock_lock(socket);
@@ -1233,7 +1224,7 @@ static int64_t family_set_option(open_file_t *file, const socket_option_t *optio
     }
     if (option->level == SOL_SOCKET && (option->name == SO_TYPE || option->name == SO_DOMAIN || option->name == SO_PROTOCOL ||
                                         option->name == SO_ERROR || option->name == SO_ACCEPTCONN)) return -ENOPROTOOPT;
-    return socket->family->set_option ? socket->family->set_option(file, option) : -ENOPROTOOPT;
+    return socket_family_set_option(file, option);
 }
 
 /* SO_PASSCRED takes effect; other AF_UNIX options are accepted and have no effect yet. */
@@ -1288,7 +1279,7 @@ static int64_t family_get_option(open_file_t *file, socket_option_t *option) {
     if (option->level == SOL_SOCKET && option->name == SO_TYPE) return socket_option_put_integer(option, socket->type);
     if (option->level == SOL_SOCKET && option->name == SO_DOMAIN) return socket_option_put_integer(option, socket->domain);
     if (option->level == SOL_SOCKET && option->name == SO_PROTOCOL) return socket_option_put_integer(option, socket->protocol);
-    return socket->family->get_option ? socket->family->get_option(file, option) : -ENOPROTOOPT;
+    return socket_family_get_option(file, option);
 }
 
 static int64_t sys_getsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length_address) {

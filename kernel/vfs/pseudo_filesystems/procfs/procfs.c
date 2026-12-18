@@ -8,6 +8,7 @@
 #include "net/tcp/tcp.h"
 #include "net/ip/route.h"
 #include "net/core/network_procfs.h"
+#include "net/core/network_lock.h"
 #include "core/panic/panic.h"
 #include "core/boot_parameters.h"
 
@@ -173,6 +174,7 @@ static void route_line(int number, char *text) {
 
 static int64_t route_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     (void)vnode;
+    network_lock_acquire();
     uint64_t total = (uint64_t)(route_count() + 1) * ROUTE_LINE_LENGTH, copied = 0;
     char text[ROUTE_LINE_LENGTH];
     while (copied < length && offset + copied < total) {
@@ -183,6 +185,7 @@ static int64_t route_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_
         for (uint64_t index = 0; index < piece; index++) ((char *)buffer)[copied + index] = text[start + index];
         copied += piece;
     }
+    network_lock_release();
     return (int64_t)copied;
 }
 

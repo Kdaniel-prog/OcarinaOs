@@ -250,6 +250,7 @@ scheduler_checks=(
     "OCARINA-SCHED-UNIX-SCALING-OK|AF_UNIX without the kernel lock: 4 threads make at least 2.5 times the send and recv pairs of one"
     "OCARINA-SCHED-DUP-SCALING-OK|dup and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (Linux: 2)"
     "OCARINA-SCHED-FILE-RACES-OK|lock-free files: pipe writes of at most PIPE_BUF stay whole, reads race close safely, epoll_wait wakes, AF_UNIX streams, hangups and SCM_RIGHTS work, concurrent dup never shares a descriptor"
+    "OCARINA-SCHED-INET-RACES-OK|AF_INET under the network lock: 4 threads keep loopback TCP streams and UDP datagrams intact, a TCP hangup wakes a blocked receiver"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"

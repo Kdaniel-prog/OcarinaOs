@@ -77,62 +77,103 @@ static const feature_t shared_features[] = {
 #define OPTION_COUNT ((int)(sizeof(options) / sizeof(options[0])))
 
 typedef struct {
-    toolkit_text_t text;              /* position, size and colour; the feature brings the words */
+    toolkit_text_t text;              /* position, size, colour and wrap width; the feature brings the words */
     float          icon_size, icon_gap;
 } feature_style_t;
 
-/* An icon in front of a line of text; returns the line's height. */
+static toolkit_text_t feature_text(const feature_t *feature, const feature_style_t *style) {
+    toolkit_text_t text = style->text;
+    text.text = feature->text;
+    text.x += style->icon_size + style->icon_gap;
+    if (text.maximum_width > 0) text.maximum_width -= style->icon_size + style->icon_gap;
+    return text;
+}
+
+static float feature_height(toolkit_canvas_t *canvas, const feature_t *feature, const feature_style_t *style) {
+    toolkit_text_t text = feature_text(feature, style);
+    float height = toolkit_text_height(canvas, &text);
+    return height > style->icon_size ? height : style->icon_size;
+}
+
+/* An icon in front of text that wraps at the style's width; returns the height they took. */
 static float feature_draw(toolkit_canvas_t *canvas, const feature_t *feature, const feature_style_t *style) {
     float line = toolkit_text_line_height(canvas, style->text.size), icon = style->icon_size;
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ feature->icon, { style->text.x, style->text.y + (line - icon) / 2, icon, icon }, style->text.color });
-    toolkit_text_t text = style->text;
-    text.text = feature->text;
-    text.x += icon + style->icon_gap;
-    toolkit_draw_text(canvas, &text);
-    return line > icon ? line : icon;
+    toolkit_text_t text = feature_text(feature, style);
+    float height = toolkit_draw_text(canvas, &text);
+    return height > icon ? height : icon;
+}
+
+static feature_style_t feature_style(float x, float y, float width) {
+    return (feature_style_t){ { NULL, x, y, TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, width }, FEATURE_ICON_SIZE, FEATURE_ICON_GAP };
+}
+
+static feature_style_t footer_style(float x, float y, float width) {
+    return (feature_style_t){ { NULL, x, y, FOOTER_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, width }, FOOTER_ICON_SIZE, FOOTER_ICON_GAP };
 }
 
 static toolkit_text_t description(const option_t *option, float x, float width) {
     return (toolkit_text_t){ option->text, x, 0, TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, width };
 }
 
+/* The pill sits beside the title, or on a line of its own when both do not fit. */
+static int pill_wraps(toolkit_canvas_t *canvas, const option_t *option, const toolkit_text_t *title) {
+    return toolkit_text_width(canvas, title) + PILL_GAP + setup_pill_width(canvas, option->pill) > title->maximum_width;
+}
+
+static toolkit_text_t title_text(const option_t *option, float x, float width) {
+    return (toolkit_text_t){ option->title, x, 0, TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, width };
+}
+
+static float title_height(toolkit_canvas_t *canvas, const option_t *option, float width) {
+    toolkit_text_t title = title_text(option, 0, width);
+    return toolkit_text_height(canvas, &title) + (pill_wraps(canvas, option, &title) ? PILL_GAP + setup_pill_height(canvas) : 0);
+}
+
+static float title_draw(toolkit_canvas_t *canvas, const option_t *option, const toolkit_rectangle_t *area) {
+    toolkit_text_t title = title_text(option, area->x, area->width);
+    title.y = area->y;
+    float height = toolkit_draw_text(canvas, &title), line = toolkit_text_line_height(canvas, TITLE_SIZE);
+    setup_pill_t pill = { option->pill, area->x + toolkit_text_width(canvas, &title) + PILL_GAP, area->y + (line - setup_pill_height(canvas)) / 2, option->pill_style };
+    if (pill_wraps(canvas, option, &title)) {
+        pill.x = area->x;
+        pill.y = area->y + height + PILL_GAP;
+        height += PILL_GAP + setup_pill_height(canvas);
+    }
+    setup_pill_draw(canvas, &pill);
+    return height;
+}
+
 /* Height of the icon, title, description and features, without the footer. */
 static float content_height(toolkit_canvas_t *canvas, const option_t *option, float width) {
     toolkit_text_t text = description(option, 0, width);
-    float feature = toolkit_text_line_height(canvas, TEXT_SIZE) > FEATURE_ICON_SIZE ? toolkit_text_line_height(canvas, TEXT_SIZE) : FEATURE_ICON_SIZE;
-    return ICON_SIZE + OPTION_SPACING + toolkit_text_line_height(canvas, TITLE_SIZE) + OPTION_SPACING + toolkit_text_height(canvas, &text) +
-           OPTION_SPACING + FEATURES_TOP + FEATURE_COUNT * feature + (FEATURE_COUNT - 1) * FEATURE_GAP;
+    float height = ICON_SIZE + OPTION_SPACING + title_height(canvas, option, width) + OPTION_SPACING + toolkit_text_height(canvas, &text) + OPTION_SPACING +
+                   FEATURES_TOP + (FEATURE_COUNT - 1) * FEATURE_GAP;
+    feature_style_t style = feature_style(0, 0, width);
+    for (int index = 0; index < FEATURE_COUNT; index++) height += feature_height(canvas, &option->features[index], &style);
+    return height;
 }
 
-static float footer_height(toolkit_canvas_t *canvas) {
-    return OPTION_SPACING + FOOTER_PADDING_TOP + toolkit_text_line_height(canvas, FOOTER_TEXT_SIZE);
-}
-
-static float title_draw(toolkit_canvas_t *canvas, const option_t *option, float x, float y) {
-    toolkit_text_t title = { option->title, x, y, TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, 0 };
-    float line = toolkit_text_line_height(canvas, TITLE_SIZE);
-    toolkit_draw_text(canvas, &title);
-    setup_pill_draw(canvas, &(setup_pill_t){ option->pill, x + toolkit_text_width(canvas, &title) + PILL_GAP, y + (line - setup_pill_height(canvas)) / 2,
-                                             option->pill_style });
-    return line;
+static float footer_height(toolkit_canvas_t *canvas, const option_t *option, float width) {
+    feature_style_t style = footer_style(0, 0, width);
+    return OPTION_SPACING + FOOTER_PADDING_TOP + feature_height(canvas, &option->footer, &style);
 }
 
 static void content_draw(toolkit_canvas_t *canvas, const option_t *option, const toolkit_rectangle_t *card) {
     float x = card->x + OPTION_PADDING_X, width = card->width - 2 * OPTION_PADDING_X, y = card->y + OPTION_PADDING_TOP;
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ option->icon, { x, y, ICON_SIZE, ICON_SIZE }, 0 });
     y += ICON_SIZE + OPTION_SPACING;
-    y += title_draw(canvas, option, x, y) + OPTION_SPACING;
+    y += title_draw(canvas, option, &(toolkit_rectangle_t){ x, y, width, 0 }) + OPTION_SPACING;
     toolkit_text_t text = description(option, x, width);
     text.y = y;
     y += toolkit_draw_text(canvas, &text) + OPTION_SPACING + FEATURES_TOP;
     for (int index = 0; index < FEATURE_COUNT; index++) {
-        feature_style_t style = { { NULL, x, y, TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, 0 }, FEATURE_ICON_SIZE, FEATURE_ICON_GAP };
+        feature_style_t style = feature_style(x, y, width);
         y += feature_draw(canvas, &option->features[index], &style) + FEATURE_GAP;
     }
-    float footer_top = card->y + card->height - OPTION_PADDING_BOTTOM - footer_height(canvas) + OPTION_SPACING;
+    float footer_top = card->y + card->height - OPTION_PADDING_BOTTOM - footer_height(canvas, option, width) + OPTION_SPACING;
     toolkit_draw_box(canvas, &(toolkit_box_t){ { x, footer_top, width, 1 }, 0, TOOLKIT_COLOR_STROKE_SUBTLE, NULL, 0, 0 });
-    feature_style_t footer = { { NULL, x, footer_top + FOOTER_PADDING_TOP, FOOTER_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, 0 },
-                               FOOTER_ICON_SIZE, FOOTER_ICON_GAP };
+    feature_style_t footer = footer_style(x, footer_top + FOOTER_PADDING_TOP, width);
     feature_draw(canvas, &option->footer, &footer);
 }
 
@@ -145,34 +186,48 @@ static void option_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const 
     content_draw(canvas, option, card);
 }
 
-static float shared_draw(toolkit_canvas_t *canvas, float x, float y, float width) {
-    float line = toolkit_text_line_height(canvas, TEXT_SIZE), chip = line + 2 * CHIP_PADDING_Y, height = chip + 2 * SHARED_PADDING_Y;
-    toolkit_draw_box(canvas, &(toolkit_box_t){ { x, y, width, height }, SHARED_RADIUS, TOOLKIT_COLOR_CARD, NULL, SHARED_STROKE, 1 });
-    toolkit_text_t title = { "Both include", x + SHARED_PADDING_X, y + SHARED_PADDING_Y + CHIP_PADDING_Y, TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD,
-                             TOOLKIT_COLOR_TEXT_SECONDARY, 0 };
-    toolkit_draw_text(canvas, &title);
-    float chip_x = title.x + toolkit_text_width(canvas, &title) + SHARED_GAP;
+static float chip_width(toolkit_canvas_t *canvas, const feature_t *feature) {
+    toolkit_text_t text = { feature->text, 0, 0, TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, 0 };
+    return 2 * CHIP_PADDING_X + CHIP_ICON_SIZE + CHIP_ICON_GAP + toolkit_text_width(canvas, &text);
+}
+
+/* The chips in rows that wrap at the area's width; returns the rows' height. */
+static float chips_flow(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, int draw) {
+    float chip = toolkit_text_line_height(canvas, TEXT_SIZE) + 2 * CHIP_PADDING_Y, x = area->x, y = area->y;
     for (size_t index = 0; index < sizeof(shared_features) / sizeof(shared_features[0]); index++) {
-        feature_style_t label = { { shared_features[index].text, 0, 0, TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, 0 },
-                                  CHIP_ICON_SIZE, CHIP_ICON_GAP };
-        float chip_width = 2 * CHIP_PADDING_X + CHIP_ICON_SIZE + CHIP_ICON_GAP + toolkit_text_width(canvas, &label.text);
-        toolkit_draw_box(canvas, &(toolkit_box_t){ { chip_x, y + SHARED_PADDING_Y, chip_width, chip }, CHIP_RADIUS, CHIP_FILL, NULL, 0, 0 });
-        label.text.x = chip_x + CHIP_PADDING_X;
-        label.text.y = y + SHARED_PADDING_Y + CHIP_PADDING_Y;
-        feature_draw(canvas, &shared_features[index], &label);
-        chip_x += chip_width + SHARED_GAP;
+        float width = chip_width(canvas, &shared_features[index]);
+        if (x > area->x && x + width > area->x + area->width) { x = area->x; y += chip + SHARED_GAP; }
+        if (draw) {
+            toolkit_draw_box(canvas, &(toolkit_box_t){ { x, y, width, chip }, CHIP_RADIUS, CHIP_FILL, NULL, 0, 0 });
+            feature_style_t label = { { NULL, x + CHIP_PADDING_X, y + CHIP_PADDING_Y, TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, 0 },
+                                      CHIP_ICON_SIZE, CHIP_ICON_GAP };
+            feature_draw(canvas, &shared_features[index], &label);
+        }
+        x += width + SHARED_GAP;
     }
+    return y + chip - area->y;
+}
+
+static float shared_draw(toolkit_canvas_t *canvas, float x, float y, float width) {
+    toolkit_text_t title = { "Both include", x + SHARED_PADDING_X, 0, TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_SECONDARY, 0 };
+    float chips_x = title.x + toolkit_text_width(canvas, &title) + SHARED_GAP;
+    toolkit_rectangle_t chips = { chips_x, y + SHARED_PADDING_Y, x + width - SHARED_PADDING_X - chips_x, 0 };
+    float height = chips_flow(canvas, &chips, 0) + 2 * SHARED_PADDING_Y;
+    toolkit_draw_box(canvas, &(toolkit_box_t){ { x, y, width, height }, SHARED_RADIUS, TOOLKIT_COLOR_CARD, NULL, SHARED_STROKE, 1 });
+    title.y = y + SHARED_PADDING_Y + CHIP_PADDING_Y;
+    toolkit_draw_text(canvas, &title);
+    chips_flow(canvas, &chips, 1);
     return height;
 }
 
 static void edition_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
     const toolkit_rectangle_t *body = &layout->body;
-    float width = (body->width - (OPTION_COUNT - 1) * OPTION_GAP) / OPTION_COUNT, tallest = 0;
+    float width = (body->width - (OPTION_COUNT - 1) * OPTION_GAP) / OPTION_COUNT, tallest = 0, inner = width - 2 * OPTION_PADDING_X;
     for (int index = 0; index < OPTION_COUNT; index++) {
-        float height = content_height(canvas, &options[index], width - 2 * OPTION_PADDING_X);
+        float height = content_height(canvas, &options[index], inner) + footer_height(canvas, &options[index], inner);
         if (height > tallest) tallest = height;
     }
-    float height = OPTION_PADDING_TOP + tallest + footer_height(canvas) + OPTION_PADDING_BOTTOM;
+    float height = OPTION_PADDING_TOP + tallest + OPTION_PADDING_BOTTOM;
     for (int index = 0; index < OPTION_COUNT; index++)
         option_draw(canvas, wizard, &options[index], &(toolkit_rectangle_t){ body->x + index * (width + OPTION_GAP), body->y, width, height });
     float y = body->y + height + SHARED_TOP;
