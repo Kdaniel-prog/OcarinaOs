@@ -37,6 +37,7 @@ static const uint16_t lock_free_syscalls[] = {
     20,  /* writev */
     21,  /* access */
     22,  /* pipe */
+    23,  /* select */
     24,  /* sched_yield */
     25,  /* mremap */
     28,  /* madvise */
@@ -45,6 +46,7 @@ static const uint16_t lock_free_syscalls[] = {
     34,  /* pause */
     35,  /* nanosleep */
     39,  /* getpid */
+    40,  /* sendfile */
     44,  /* sendto */
     45,  /* recvfrom */
     46,  /* sendmsg */
@@ -53,9 +55,26 @@ static const uint16_t lock_free_syscalls[] = {
     60,  /* exit */
     62,  /* kill */
     63,  /* uname */
+    73,  /* flock */
+    74,  /* fsync */
+    75,  /* fdatasync */
+    76,  /* truncate */
+    77,  /* ftruncate */
     79,  /* getcwd */
+    80,  /* chdir */
+    81,  /* fchdir */
+    82,  /* rename */
+    83,  /* mkdir */
+    84,  /* rmdir */
     85,  /* creat */
+    87,  /* unlink */
+    88,  /* symlink */
     89,  /* readlink */
+    90,  /* chmod */
+    91,  /* fchmod */
+    92,  /* chown */
+    93,  /* fchown */
+    94,  /* lchown */
     95,  /* umask */
     96,  /* gettimeofday */
     102, /* getuid */
@@ -71,42 +90,73 @@ static const uint16_t lock_free_syscalls[] = {
     129, /* rt_sigqueueinfo */
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
+    137, /* statfs */
+    138, /* fstatfs */
     158, /* arch_prctl */
+    162, /* sync */
     170, /* sethostname */
     171, /* setdomainname */
     186, /* gettid */
+    187, /* readahead */
     200, /* tkill */
     201, /* time */
     202, /* futex */
     213, /* epoll_create */
+    217, /* getdents64 */
     218, /* set_tid_address */
+    221, /* fadvise64 */
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
     232, /* epoll_wait */
+    233, /* epoll_ctl */
     234, /* tgkill */
+    253, /* inotify_init */
+    254, /* inotify_add_watch */
+    255, /* inotify_rm_watch */
     257, /* openat */
+    258, /* mkdirat */
+    260, /* fchownat */
     262, /* newfstatat */
+    263, /* unlinkat */
+    264, /* renameat */
+    266, /* symlinkat */
     267, /* readlinkat */
+    268, /* fchmodat */
     269, /* faccessat */
+    270, /* pselect6 */
     271, /* ppoll */
     273, /* set_robust_list */
+    277, /* sync_file_range */
+    280, /* utimensat */
     281, /* epoll_pwait */
     282, /* signalfd */
+    283, /* timerfd_create */
     284, /* eventfd */
+    285, /* fallocate */
+    286, /* timerfd_settime */
+    287, /* timerfd_gettime */
     289, /* signalfd4 */
     290, /* eventfd2 */
     291, /* epoll_create1 */
     292, /* dup3 */
     293, /* pipe2 */
+    294, /* inotify_init1 */
+    295, /* preadv */
+    296, /* pwritev */
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
+    306, /* syncfs */
     307, /* sendmmsg */
     308, /* setns */
     309, /* getcpu */
+    316, /* renameat2 */
     318, /* getrandom */
+    319, /* memfd_create */
+    326, /* copy_file_range */
     332, /* statx */
     435, /* clone3 */
+    436, /* close_range */
     439, /* faccessat2 */
     441, /* epoll_pwait2 */
     449, /* futex_waitv */

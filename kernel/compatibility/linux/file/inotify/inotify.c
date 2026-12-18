@@ -57,7 +57,7 @@ typedef struct inotify_watch {
 
 static const file_operations_t inotify_operations;
 static const notify_watch_operations_t watch_operations;
-static uint32_t instance_count;
+static uint32_t instance_count;   /* atomic: instances are created and closed without the kernel lock */
 
 /* ── Event queue ─────────────────────────────────────────────────────── */
 
@@ -231,43 +231,47 @@ static void inotify_release(open_file_t *file) {
     while (instance->first) kfree(event_take(instance));
     vfs_lock_release();
     kfree(instance);
-    instance_count--;
+    __atomic_sub_fetch(&instance_count, 1, __ATOMIC_RELAXED);
 }
 
 static const file_operations_t inotify_operations = {
-    .read = inotify_read, .poll = inotify_poll, .ioctl = inotify_ioctl, .release = inotify_release,
+    .read = inotify_read, .poll = inotify_poll, .ioctl = inotify_ioctl, .release = inotify_release, .lock_free = 1,
 };
 
 /* ── System calls ────────────────────────────────────────────────────── */
 
+/* The instance is counted before it is created, so racing callers cannot pass the limit together. */
 static int64_t sys_inotify_init1(uint64_t flags) {
     if (flags & ~(uint64_t)(IN_NONBLOCK | IN_CLOEXEC)) return -EINVAL;
-    if (instance_count >= INOTIFY_INSTANCES_MAXIMUM) return -EMFILE;
+    if (__atomic_add_fetch(&instance_count, 1, __ATOMIC_RELAXED) > INOTIFY_INSTANCES_MAXIMUM) {
+        __atomic_sub_fetch(&instance_count, 1, __ATOMIC_RELAXED);
+        return -EMFILE;
+    }
     inotify_instance_t *instance = kmalloc(sizeof(*instance));
     open_file_t *file = open_file_create(&inotify_operations, O_RDONLY | ((uint32_t)flags & IN_NONBLOCK), 0);
-    if (!instance || !file) { kfree(instance); kfree(file); return -ENOMEM; }
+    if (!instance || !file) {
+        kfree(instance);
+        kfree(file);
+        __atomic_sub_fetch(&instance_count, 1, __ATOMIC_RELAXED);
+        return -ENOMEM;
+    }
     memory_set(instance, 0, sizeof(*instance));
     instance->watches.less = watch_less;
     file->private_data = instance;
-    int descriptor = fd_install(linux_current_process()->files, file, 0, (flags & IN_CLOEXEC) != 0);
-    if (descriptor >= 0) instance_count++;
-    return descriptor;
+    return fd_install_current(file, (flags & IN_CLOEXEC) != 0);   /* a failed install releases the file, which uncounts it */
 }
 
 static int64_t sys_inotify_init(void) { return sys_inotify_init1(0); }
 
-static inotify_instance_t *instance_of(int64_t descriptor, int *error) {
-    open_file_t *file = fd_get(linux_current_process()->files, (int)descriptor);
+/* The instance's file with a reference, which keeps the instance alive while another thread closes the descriptor. */
+static open_file_t *instance_file(int64_t descriptor, int *error) {
+    open_file_t *file = fd_get_current_reference((int)descriptor);
     *error = !file ? -EBADF : file->operations != &inotify_operations ? -EINVAL : 0;
-    return *error ? NULL : file->private_data;
+    if (*error && file) open_file_release(file);
+    return *error ? NULL : file;
 }
 
-static int64_t sys_inotify_add_watch(int64_t descriptor, uint64_t path_address, uint64_t mask) {
-    int error;
-    inotify_instance_t *instance = instance_of(descriptor, &error);
-    if (!instance) return error;
-    uint32_t arguments = (uint32_t)mask;
-    if (!(arguments & IN_ALL_BITS) || ((arguments & IN_MASK_ADD) && (arguments & IN_MASK_CREATE))) return -EINVAL;
+static int watch_add_path(inotify_instance_t *instance, uint64_t path_address, uint32_t arguments) {
     char path[VFS_PATH_MAX];
     vnode_t *vnode;
     int result = linux_resolve_path(AT_FDCWD, path_address, path);
@@ -285,14 +289,26 @@ static int64_t sys_inotify_add_watch(int64_t descriptor, uint64_t path_address, 
     return result;
 }
 
+static int64_t sys_inotify_add_watch(int64_t descriptor, uint64_t path_address, uint64_t mask) {
+    uint32_t arguments = (uint32_t)mask;
+    int error;
+    open_file_t *file = instance_file(descriptor, &error);
+    if (!file) return error;
+    int result = !(arguments & IN_ALL_BITS) || ((arguments & IN_MASK_ADD) && (arguments & IN_MASK_CREATE)) ? -EINVAL
+               : watch_add_path(file->private_data, path_address, arguments);
+    open_file_release(file);
+    return result;
+}
+
 static int64_t sys_inotify_rm_watch(int64_t descriptor, int64_t watch_descriptor) {
     int error;
-    inotify_instance_t *instance = instance_of(descriptor, &error);
-    if (!instance) return error;
+    open_file_t *file = instance_file(descriptor, &error);
+    if (!file) return error;
     vfs_lock_acquire();
-    inotify_watch_t *watch = watch_by_descriptor(instance, (int32_t)watch_descriptor);
+    inotify_watch_t *watch = watch_by_descriptor(file->private_data, (int32_t)watch_descriptor);
     if (watch) watch_remove(watch);
     vfs_lock_release();
+    open_file_release(file);
     return watch ? 0 : -EINVAL;
 }
 

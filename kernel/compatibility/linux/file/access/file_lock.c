@@ -1,5 +1,6 @@
 #include "file_lock.h"
 #include "compatibility/linux/process/task.h"
+#include "lib/locks/sleep_lock.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
 
@@ -26,6 +27,8 @@ typedef struct lock_context {
     file_lock_t         *range_locks;   /* POSIX and OFD locks, which conflict with each other */
     file_lock_t         *flock_locks;
     linux_wait_queue_t   waiters;
+    uint32_t             sleepers;      /* threads waiting on waiters, which keep the context allocated */
+    uint64_t             generation;    /* counts lock changes, so a sleeper sees one made before it was queued */
     struct lock_context *next;
 } lock_context_t;
 
@@ -36,6 +39,8 @@ typedef struct posix_waiter {
     struct posix_waiter *next;
 } posix_waiter_t;
 
+/* Guards the table, every context and the wait-for graph (docs/kernel/scheduler.md, "Lock order"); never held across a user copy. */
+static sleep_lock_t    lock_table_lock = SLEEP_LOCK_INITIALIZER;
 static lock_context_t *lock_table[LOCK_TABLE_BUCKETS];
 static posix_waiter_t *posix_waiters;
 
@@ -69,14 +74,17 @@ static lock_context_t *context_find_or_create(const void *inode) {
 }
 
 static void context_release_if_unused(lock_context_t *context) {
-    if (context->range_locks || context->flock_locks || context->waiters.head) return;
+    if (context->range_locks || context->flock_locks || context->sleepers) return;
     lock_context_t **link = bucket_of(context->inode);
     while (*link != context) link = &(*link)->next;
     *link = context->next;
     kfree(context);
 }
 
-static void context_wake(lock_context_t *context) { linux_wait_queue_wake_all(&context->waiters); }
+static void context_wake(lock_context_t *context) {
+    __atomic_add_fetch(&context->generation, 1, __ATOMIC_RELEASE);
+    linux_wait_queue_wake_all(&context->waiters);
+}
 
 /* ── Ranges and conflicts ────────────────────────────────────────────── */
 
@@ -138,11 +146,26 @@ static void posix_waiter_remove(posix_waiter_t *waiter) {
     *link = waiter->next;
 }
 
-/* Sleeps until a lock of the context changes; a POSIX sleeper publishes its wait-for edge meanwhile. */
+typedef struct change_watch {
+    const lock_context_t *context;
+    uint64_t              generation;
+} change_watch_t;
+
+static int context_changed(void *argument) {
+    const change_watch_t *watch = argument;
+    return __atomic_load_n(&watch->context->generation, __ATOMIC_ACQUIRE) != watch->generation;
+}
+
+/* Sleeps without the table lock until a lock of the context changes; a POSIX sleeper publishes its wait-for edge meanwhile. */
 static int wait_for_change(lock_context_t *context, const file_lock_t *request, const void *holder, int posix) {
     posix_waiter_t waiter = { .owner = request->owner, .blocker_owner = holder, .next = posix_waiters };
     if (posix) posix_waiters = &waiter;
-    int result = linux_wait_queue_sleep(&context->waiters, 0);
+    change_watch_t watch = { context, context->generation };
+    context->sleepers++;
+    sleep_lock_release(&lock_table_lock);
+    int result = linux_wait_queue_sleep_unless(&context->waiters, 0, context_changed, &watch);
+    sleep_lock_acquire(&lock_table_lock);
+    context->sleepers--;
     if (posix) posix_waiter_remove(&waiter);
     return result;
 }
@@ -226,7 +249,7 @@ static int range_lock_apply(lock_context_t *context, const file_lock_t *request)
     return 0;
 }
 
-static int range_lock_set(const void *inode, const file_lock_t *request, int blocking, int posix) {
+static int range_lock_set_locked(const void *inode, const file_lock_t *request, int blocking, int posix) {
     int locking = request->type != F_UNLCK;
     lock_context_t *context = locking ? context_find_or_create(inode) : context_find(inode);
     if (!context) return locking ? -ENOLCK : 0;
@@ -236,15 +259,27 @@ static int range_lock_set(const void *inode, const file_lock_t *request, int blo
     return result;
 }
 
+static int range_lock_set(const void *inode, const file_lock_t *request, int blocking, int posix) {
+    sleep_lock_acquire(&lock_table_lock);
+    int result = range_lock_set_locked(inode, request, blocking, posix);
+    sleep_lock_release(&lock_table_lock);
+    return result;
+}
+
+/* Fills the kernel copy of the caller's struct flock; the caller copies it out after the table lock is dropped. */
 static void report_conflict(const void *inode, const file_lock_t *request, struct flock *user_lock) {
+    sleep_lock_acquire(&lock_table_lock);
     lock_context_t *context = context_find(inode);
     const file_lock_t *conflict = context ? find_conflict(context->range_locks, request) : NULL;
-    if (!conflict) { user_lock->l_type = F_UNLCK; return; }
-    user_lock->l_type   = conflict->type;
-    user_lock->l_whence = SEEK_SET;
-    user_lock->l_start  = (int64_t)conflict->start;
-    user_lock->l_len    = conflict->end == OFFSET_MAX ? 0 : (int64_t)(conflict->end - conflict->start + 1);
-    user_lock->l_pid    = conflict->pid;
+    if (!conflict) user_lock->l_type = F_UNLCK;
+    else {
+        user_lock->l_type   = conflict->type;
+        user_lock->l_whence = SEEK_SET;
+        user_lock->l_start  = (int64_t)conflict->start;
+        user_lock->l_len    = conflict->end == OFFSET_MAX ? 0 : (int64_t)(conflict->end - conflict->start + 1);
+        user_lock->l_pid    = conflict->pid;
+    }
+    sleep_lock_release(&lock_table_lock);
 }
 
 /* l_whence, l_start and l_len to an inclusive byte range, with the checks of Linux flock_to_posix_lock. */
@@ -320,7 +355,7 @@ int64_t file_lock_fcntl(fd_table_t *table, int fd, int command, uint64_t argumen
 /* ── flock ───────────────────────────────────────────────────────────── */
 
 /* As on Linux, a conversion drops the old lock before it waits for the new one, so it is not atomic. */
-static int flock_set(const void *inode, const file_lock_t *request, int blocking) {
+static int flock_set_locked(const void *inode, const file_lock_t *request, int blocking) {
     int locking = request->type != F_UNLCK;
     lock_context_t *context = locking ? context_find_or_create(inode) : context_find(inode);
     if (!context) return locking ? -ENOLCK : 0;
@@ -348,9 +383,15 @@ static int flock_set(const void *inode, const file_lock_t *request, int blocking
     return result;
 }
 
-int64_t file_lock_flock(fd_table_t *table, int fd, int operation) {
-    open_file_t *file = fd_get(table, fd);
-    if (!file || (file->status_flags & O_PATH)) return -EBADF;
+static int flock_set(const void *inode, const file_lock_t *request, int blocking) {
+    sleep_lock_acquire(&lock_table_lock);
+    int result = flock_set_locked(inode, request, blocking);
+    sleep_lock_release(&lock_table_lock);
+    return result;
+}
+
+int64_t file_lock_flock(open_file_t *file, int operation) {
+    if (file->status_flags & O_PATH) return -EBADF;
     int16_t type;
     switch (operation & ~LOCK_NB) {
     case LOCK_SH: type = F_RDLCK; break;
@@ -361,26 +402,25 @@ int64_t file_lock_flock(fd_table_t *table, int fd, int operation) {
     file_lock_t request = {
         .owner = file, .pid = linux_pid(linux_current_process()), .type = type, .start = 0, .end = OFFSET_MAX,
     };
-    open_file_retain(file);
-    int result = flock_set(inode_of(file), &request, !(operation & LOCK_NB));
-    open_file_release(file);
-    return result;
+    return flock_set(inode_of(file), &request, !(operation & LOCK_NB));
 }
 
 /* ── Release on close and exit ───────────────────────────────────────── */
 
 void file_lock_release_process_locks(open_file_t *file, fd_table_t *table) {
+    sleep_lock_acquire(&lock_table_lock);
     lock_context_t *context = context_find(inode_of(file));
-    if (!context) return;
-    if (remove_owner_locks(&context->range_locks, table)) context_wake(context);
-    context_release_if_unused(context);
+    if (context && remove_owner_locks(&context->range_locks, table)) context_wake(context);
+    if (context) context_release_if_unused(context);
+    sleep_lock_release(&lock_table_lock);
 }
 
 void file_lock_release_description_locks(open_file_t *file) {
+    sleep_lock_acquire(&lock_table_lock);
     lock_context_t *context = context_find(inode_of(file));
-    if (!context) return;
-    int removed = remove_owner_locks(&context->range_locks, file);
-    removed |= remove_owner_locks(&context->flock_locks, file);
+    int removed = context && remove_owner_locks(&context->range_locks, file);
+    removed |= context && remove_owner_locks(&context->flock_locks, file);
     if (removed) context_wake(context);
-    context_release_if_unused(context);
+    if (context) context_release_if_unused(context);
+    sleep_lock_release(&lock_table_lock);
 }

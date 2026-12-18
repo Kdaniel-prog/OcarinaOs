@@ -361,6 +361,13 @@ int fd_next_open(const fd_table_t *table, int fd) {
     return -1;
 }
 
+int fd_next_open_locked(fd_table_t *table, int fd) {
+    uint64_t flags = spinlock_acquire_save(&table->lock);
+    int next = fd_next_open(table, fd);
+    spinlock_release_restore(&table->lock, flags);
+    return next;
+}
+
 /* Lowest free descriptor >= minimum (Linux find_next_fd): full_words skips 64 full bitmap words per test. */
 static uint64_t next_free(const fd_table_t *table, uint64_t minimum) {
     uint32_t words = words_for(table->capacity), word = (uint32_t)(minimum / BITS_PER_WORD);

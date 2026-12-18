@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "vfs/vfs.h"
 #include "compatibility/linux/process/wait.h"
+#include "lib/locks/sleep_lock.h"
 /* Open file descriptions (shared by dup/fork) and per-process descriptor tables. */
 
 #define FD_TABLE_INITIAL_CAPACITY 64        /* one bitmap word; the table doubles on demand */
@@ -27,6 +28,7 @@ typedef struct open_file {
     uint32_t                 type;           /* VFS_TYPE_* reported by fstat */
     uint64_t                 position;
     uint64_t                 directory_cursor;
+    sleep_lock_t             position_lock;  /* getdents: holds directory_cursor across the user copies (Linux f_pos_lock) */
     vnode_t                 *vnode;          /* VFS-backed files and directories, referenced */
     struct dentry           *dentry;         /* name the file was opened by, referenced; NULL for anonymous files */
     char                    *anonymous_name; /* /proc/self/fd text of files without a dentry ("/dmabuf:", "/memfd:x") */
@@ -87,6 +89,8 @@ fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);
 /* The lowest open descriptor >= fd, or -1: walks the bitmap a word at a time. */
 int          fd_next_open(const fd_table_t *table, int fd);
+/* fd_next_open under the table lock, for calls without the kernel lock (close_range). */
+int          fd_next_open_locked(fd_table_t *table, int fd);
 int          fd_close_on_exec_get(const fd_table_t *table, int fd);
 void         fd_close_on_exec_set(fd_table_t *table, int fd, int close_on_exec);
 /* RLIMIT_NOFILE soft limit of the calling process: descriptors must stay below it (Linux rlimit(RLIMIT_NOFILE)). */
