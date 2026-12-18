@@ -65,6 +65,7 @@
 #define PASSIVE_STEP_NANOSECONDS 500000000L
 #define SCALING_NANOSECONDS      200000000L
 #define SCALING_MINIMUM_PERCENT  250
+#define SCALING_BATCH            4096
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-SCHED-%s-%s %s\n", area, passed ? "OK" : "FAIL", detail);
@@ -134,12 +135,12 @@ struct syscall_counter {
 static atomic_int counters_ready;
 static atomic_int counters_go;
 
-/* Raw clock_gettime system calls until the deadline, so a vDSO cannot hide the kernel entry. */
-static long count_clock_calls(void) {
-    struct timespec now;
+/* Raw gettid system calls until the deadline: no vDSO hides the kernel entry, and no emulated clock device (an HPET
+   read takes QEMU's global lock) limits it. The clock is read once per batch. */
+static long count_lock_free_calls(void) {
     long calls = 0, end = clock_nanoseconds(CLOCK_MONOTONIC) + SCALING_NANOSECONDS;
-    while (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now) == 0 && now.tv_sec * NANOSECONDS_PER_SECOND + now.tv_nsec < end)
-        calls++;
+    while (clock_nanoseconds(CLOCK_MONOTONIC) < end)
+        for (int index = 0; index < SCALING_BATCH; index++, calls++) syscall(SYS_gettid);
     return calls;
 }
 
@@ -147,13 +148,13 @@ static void *counting_worker(void *argument) {
     struct syscall_counter *counter = argument;
     atomic_fetch_add(&counters_ready, 1);
     while (!atomic_load(&counters_go)) {}
-    counter->calls = count_clock_calls();
+    counter->calls = count_lock_free_calls();
     return NULL;
 }
 
 /* Calls of WORKER_COUNT threads together, in percent of one thread alone: about 100 under one kernel lock. */
 static long syscall_scaling_percent(void) {
-    long alone = count_clock_calls(), together = 0;
+    long alone = count_lock_free_calls(), together = 0;
     struct syscall_counter counters[WORKER_COUNT] = { 0 };
     atomic_store(&counters_ready, 0);
     atomic_store(&counters_go, 0);
@@ -174,7 +175,7 @@ static void test_syscall_scaling(void) {
         if (again > percent) percent = again;
     }
     char detail[128];
-    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's clock_gettime calls (needs %d%%)",
+    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's gettid calls (needs %d%%)",
              WORKER_COUNT, percent, SCALING_MINIMUM_PERCENT);
     long slowdown = percent < SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
     if (slowdown >= HOST_BUSY_PERCENT) {

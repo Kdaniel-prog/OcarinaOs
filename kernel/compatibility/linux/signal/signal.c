@@ -189,8 +189,13 @@ int signal_fatal_pending(linux_thread_t *thread) {
     return thread->killed || thread->process->group_exiting || (pending & SIGNAL_BIT(SIGKILL));
 }
 
+void linux_thread_kick(thread_t *thread) {
+    if (thread->linux_thread->sleeping) sched_wake(thread);
+    else if (thread->on_cpu && thread != sched_current()) sched_request_reschedule(thread->cpu);
+}
+
 static void wake_for_signal(linux_thread_t *thread) {
-    if (thread->sleeping && signal_deliverable(thread)) sched_wake(thread->thread);
+    if (signal_deliverable(thread)) linux_thread_kick(thread->thread);
 }
 
 /* Tells the parent that process stopped or continued, unless it set SA_NOCLDSTOP; the waiting parent is woken either way. */
@@ -258,6 +263,22 @@ static linux_thread_t *leader_of(linux_process_t *process) {
     return any;
 }
 
+static int signal_wanted(const thread_t *thread, int signal) {
+    return thread->state != THREAD_DEAD && !(thread->linux_thread->blocked_signals & SIGNAL_BIT(signal));
+}
+
+/* Linux complete_signal: the calling thread takes it on its way out, else a sleeping thread, else a running one. */
+static thread_t *signal_receiver(linux_process_t *process, int signal) {
+    thread_t *running = NULL;
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        if (!signal_wanted(thread, signal)) continue;
+        if (thread == sched_current()) return NULL;
+        if (thread->linux_thread->sleeping) return thread;
+        if (!running) running = thread;
+    }
+    return running;
+}
+
 int signal_send_process(linux_process_t *process, int signal, const signal_information_t *information) {
     prepare_signal(process, signal);
     linux_thread_t *leader = leader_of(process);
@@ -265,11 +286,8 @@ int signal_send_process(linux_process_t *process, int signal, const signal_infor
     int result = pending_add(&process->shared_pending, process, signal, information);
     if (result < 0) return result;
     signalfd_notify(process, signal);
-    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-        linux_thread_t *linux = thread->linux_thread;
-        if (thread->state == THREAD_DEAD || (linux->blocked_signals & SIGNAL_BIT(signal))) continue;
-        if (linux->sleeping) { sched_wake(thread); break; }
-    }
+    thread_t *chosen = signal_receiver(process, signal);
+    if (chosen) linux_thread_kick(chosen);
     return 0;
 }
 
@@ -416,7 +434,7 @@ static void group_stop(linux_process_t *process, int signal) {
     process->continue_unreported = 0;
     stopped_process_count++;
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-        if (thread->state != THREAD_DEAD && thread->linux_thread->sleeping) sched_wake(thread);
+        if (thread->state != THREAD_DEAD) linux_thread_kick(thread);
     report_job_control(process, CLD_STOPPED, signal);
 }
 
