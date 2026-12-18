@@ -166,6 +166,29 @@ static int hub_describe(usb_hub_t *hub, const usb_interface_t *interface, uint8_
     return 0;
 }
 
+/* Tells the controller about the hub, starts the status endpoint and powers every port; the first poll looks at each. */
+static int hub_start(usb_hub_t *hub, const usb_interface_t *interface) {
+    uint8_t power_on_delay_ticks = 1;
+    if (hub_describe(hub, interface, &power_on_delay_ticks) != 0
+        || usb_endpoint_open(hub->device, usb_interface_find_endpoint(interface, USB_TRANSFER_TYPE_INTERRUPT, 1)) != 0
+        || status_submit(hub) != 0) return -1;
+    for (uint8_t port = 1; port <= hub->port_count; port++) {
+        port_request(hub, USB_REQUEST_SET_FEATURE, HUB_FEATURE_PORT_POWER, port);
+        hub->pending_ports |= 1u << port;
+    }
+    xhci_sleep_ticks(power_on_delay_ticks);
+    return 0;
+}
+
+/* The children were detached before; the hub finds them again as new connections. */
+static int hub_reset_resume(void *driver_data, const usb_interface_t *interface) {
+    usb_hub_t *hub = driver_data;
+    hub->pending_ports = 0;
+    hub->needs_restart = 0;
+    hub->restart_count = 0;
+    return hub_start(hub, interface);
+}
+
 static void *hub_probe(usb_device_t *device, const usb_interface_t *interface) {
     const usb_endpoint_descriptor_t *endpoint = usb_interface_find_endpoint(interface, USB_TRANSFER_TYPE_INTERRUPT, 1);
     int free_index = 0;
@@ -181,18 +204,11 @@ static void *hub_probe(usb_device_t *device, const usb_interface_t *interface) {
     hub->status_length = endpoint->max_packet_size & 0x7FF;
     hub->is_super_speed = device->location.speed == XHCI_SPEED_SUPER;
     hub->status_buffer = xhci_dma_allocate(device->controller, 1, &hub->status_physical);
-    uint8_t power_on_delay_ticks = 1;
-    if (!hub->status_buffer || hub_describe(hub, interface, &power_on_delay_ticks) != 0
-        || usb_endpoint_open(device, endpoint) != 0 || status_submit(hub) != 0) {
+    if (!hub->status_buffer || hub_start(hub, interface) != 0) {
         if (hub->status_buffer) hub_disconnect(hub); else kfree(hub);
         serial_puts("[USB] hub setup failed\n");
         return NULL;
     }
-    for (uint8_t port = 1; port <= hub->port_count; port++) {
-        port_request(hub, USB_REQUEST_SET_FEATURE, HUB_FEATURE_PORT_POWER, port);
-        hub->pending_ports |= 1u << port;   /* the first poll looks at every port */
-    }
-    xhci_sleep_ticks(power_on_delay_ticks);
     hubs[free_index] = hub;
     serial_puts("[USB] hub ready: ");
     serial_put_decimal(hub->port_count);
@@ -205,4 +221,5 @@ const usb_class_driver_t usb_hub_driver = {
     .probe = hub_probe,
     .disconnect = hub_disconnect,
     .poll = hub_poll,
+    .reset_resume = hub_reset_resume,
 };
