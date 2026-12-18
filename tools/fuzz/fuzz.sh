@@ -7,7 +7,7 @@ seconds=${2:-30}
 output=.tmp/fuzz
 crashes_saved=tools/fuzz/crashes
 targets="partition ext4 fat exfat ntfs"
-common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/partition.c kernel/lib/checksum/crc32.c kernel/lib/text/unicode.c kernel/lib/text/text.c kernel/vfs/cache/node_hash.c kernel/vfs/disk_filesystems/fat/cluster_cache.c"
+common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/queue/request_queue.c kernel/block/partition.c kernel/lib/checksum/crc32.c kernel/lib/text/unicode.c kernel/lib/text/text.c kernel/vfs/cache/node_hash.c kernel/vfs/disk_filesystems/fat/cluster_cache.c"
 
 target_arguments() {  # target_arguments <target>: the harness, the filesystem under test and the longest input
     case "$1" in

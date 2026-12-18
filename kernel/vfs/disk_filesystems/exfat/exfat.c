@@ -1511,7 +1511,7 @@ static int filesystem_read_geometry(exfat_filesystem_t *filesystem, block_device
         filesystem->cluster_heap_sector = little_endian_read32(region, BOOT_CLUSTER_HEAP_OFFSET);
         filesystem->cluster_count = little_endian_read32(region, BOOT_CLUSTER_COUNT);
         filesystem->volume_dirty = (flags & VOLUME_FLAG_DIRTY) != 0;
-        filesystem->read_only = found == 2 || (flags & (VOLUME_FLAG_DIRTY | VOLUME_FLAG_MEDIA_FAILURE)) || !device->write;
+        filesystem->read_only = found == 2 || (flags & (VOLUME_FLAG_DIRTY | VOLUME_FLAG_MEDIA_FAILURE)) || device->read_only;
     }
     kfree(region);
     return found;

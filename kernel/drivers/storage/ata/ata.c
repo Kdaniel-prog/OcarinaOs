@@ -3,6 +3,7 @@
 #include "block/block.h"
 #include "hal/cpu/poll.h"
 #include "hal/cpu/port_io.h"
+#include "lib/locks/sleep_lock.h"
 #include "mm/virtual/vmm.h"
 #include "hal/platform/serial.h"
 #include <stddef.h>
@@ -35,7 +36,12 @@
 
 #define ATA_IDENTIFY_DATA_SET_MANAGEMENT_WORD 169
 #define ATA_IDENTIFY_TRIM_SUPPORTED        0x0001
+#define ATA_IDENTIFY_SERIAL_FIRST_WORD     10
 #define ATA_IDENTIFY_MODEL_FIRST_WORD      27
+#define ATA_IDENTIFY_QUEUE_DEPTH_WORD      75
+#define ATA_IDENTIFY_QUEUE_DEPTH_MASK      0x1F
+#define ATA_IDENTIFY_SATA_CAPABILITIES_WORD 76
+#define ATA_IDENTIFY_SATA_NCQ              (1u << 8)
 #define ATA_IDENTIFY_LBA28_WORD            60
 #define ATA_IDENTIFY_FEATURES_WORD         83
 #define ATA_IDENTIFY_FEATURE_LBA48         (1u << 10)
@@ -52,15 +58,23 @@ typedef struct {
 
 static ata_drive_t ata_drives[ATA_DRIVES_PER_CHANNEL];
 
-void ata_identify_parse(const uint16_t *identify_words, ata_identity_t *identity) {
-    for (int character_pair = 0; character_pair < ATA_MODEL_LENGTH / 2; character_pair++) {
-        uint16_t word = identify_words[ATA_IDENTIFY_MODEL_FIRST_WORD + character_pair];
-        identity->model[character_pair * 2] = (char)(word >> 8);
-        identity->model[character_pair * 2 + 1] = (char)word;
+/* IDENTIFY strings hold two characters per word, high byte first, padded with spaces. */
+static void ata_identify_string(const uint16_t *identify_words, int first_word, int length, char *text) {
+    for (int character_pair = 0; character_pair < length / 2; character_pair++) {
+        uint16_t word = identify_words[first_word + character_pair];
+        text[character_pair * 2] = (char)(word >> 8);
+        text[character_pair * 2 + 1] = (char)word;
     }
-    identity->model[ATA_MODEL_LENGTH] = '\0';
+    text[length] = '\0';
+    for (int index = length - 1; index >= 0 && text[index] == ' '; index--) text[index] = '\0';
+}
+
+void ata_identify_parse(const uint16_t *identify_words, ata_identity_t *identity) {
+    ata_identify_string(identify_words, ATA_IDENTIFY_MODEL_FIRST_WORD, ATA_MODEL_LENGTH, identity->model);
+    ata_identify_string(identify_words, ATA_IDENTIFY_SERIAL_FIRST_WORD, ATA_SERIAL_LENGTH, identity->serial);
     identity->trim_supported = (identify_words[ATA_IDENTIFY_DATA_SET_MANAGEMENT_WORD] & ATA_IDENTIFY_TRIM_SUPPORTED) != 0;
-    for (int index = ATA_MODEL_LENGTH - 1; index >= 0 && identity->model[index] == ' '; index--) identity->model[index] = '\0';
+    identity->ncq_depth = (identify_words[ATA_IDENTIFY_SATA_CAPABILITIES_WORD] & ATA_IDENTIFY_SATA_NCQ)
+                              ? (identify_words[ATA_IDENTIFY_QUEUE_DEPTH_WORD] & ATA_IDENTIFY_QUEUE_DEPTH_MASK) + 1u : 0;
 
     identity->sector_count = ((uint32_t)identify_words[ATA_IDENTIFY_LBA28_WORD + 1] << 16) | identify_words[ATA_IDENTIFY_LBA28_WORD];
     if (identify_words[ATA_IDENTIFY_FEATURES_WORD] & ATA_IDENTIFY_FEATURE_LBA48) {
@@ -105,10 +119,10 @@ static void ata_select_sectors(const ata_drive_t *drive, uint64_t first_sector, 
     port_write8(ATA_PORT_LBA_HIGH, (uint8_t)(first_sector >> 16));
 }
 
-static int ata_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
+static int ata_read(const ata_drive_t *drive, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
     uint16_t *words = (uint16_t *)phys_to_virt(buffer_physical_address);
     if (!ata_wait_not_busy()) return -1;
-    ata_select_sectors((const ata_drive_t *)device->driver_data, first_sector, sector_count);
+    ata_select_sectors(drive, first_sector, sector_count);
     port_write8(ATA_PORT_COMMAND, ATA_COMMAND_READ_SECTORS);
     for (uint32_t sector = 0; sector < sector_count; sector++) {
         ata_settle();
@@ -118,10 +132,10 @@ static int ata_read(block_device_t *device, uint64_t first_sector, uint32_t sect
     return 0;
 }
 
-static int ata_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
+static int ata_write(const ata_drive_t *drive, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
     const uint16_t *words = (const uint16_t *)phys_to_virt(buffer_physical_address);
     if (!ata_wait_not_busy()) return -1;
-    ata_select_sectors((const ata_drive_t *)device->driver_data, first_sector, sector_count);
+    ata_select_sectors(drive, first_sector, sector_count);
     port_write8(ATA_PORT_COMMAND, ATA_COMMAND_WRITE_SECTORS);
     for (uint32_t sector = 0; sector < sector_count; sector++) {
         ata_settle();
@@ -132,14 +146,30 @@ static int ata_write(block_device_t *device, uint64_t first_sector, uint32_t sec
     return ata_wait_not_busy() ? 0 : -1;
 }
 
-static int ata_flush(block_device_t *device) {
+static int ata_flush(const ata_drive_t *drive) {
     if (!ata_wait_not_busy()) return -1;
-    port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_LBA | ((const ata_drive_t *)device->driver_data)->select_bits));
+    port_write8(ATA_PORT_DRIVE_SELECT, (uint8_t)(ATA_SELECT_LBA | drive->select_bits));
     ata_settle();
     port_write8(ATA_PORT_COMMAND, ATA_COMMAND_FLUSH_CACHE);
     ata_settle();
     int idle = SLEEP_UNTIL(!(ata_status() & ATA_STATUS_BUSY), ATA_FLUSH_TIMEOUT_MILLISECONDS);
     return idle && !(ata_status() & ATA_STATUS_ERROR) ? 0 : -1;
+}
+
+/* Master and slave share the channel's registers, so their disks' queues take turns (FLUSH CACHE sleeps). */
+static sleep_lock_t ata_channel_lock = SLEEP_LOCK_INITIALIZER;
+
+/* Synchronous: the request is complete when this returns. */
+static void ata_submit(block_device_t *disk, block_request_t *request) {
+    const ata_drive_t *drive = disk->driver_data;
+    uint32_t sector_count = (uint32_t)request->sector_count;
+    int result = -1;
+    sleep_lock_acquire(&ata_channel_lock);
+    if (request->operation == BLOCK_OPERATION_READ) result = ata_read(drive, request->first_sector, sector_count, request->buffer_physical_address);
+    else if (request->operation == BLOCK_OPERATION_WRITE) result = ata_write(drive, request->first_sector, sector_count, request->buffer_physical_address);
+    else if (request->operation == BLOCK_OPERATION_FLUSH) result = ata_flush(drive);
+    sleep_lock_release(&ata_channel_lock);
+    block_request_complete(request, result);
 }
 
 /* Returns 1 and fills identity when an ATA (not ATAPI) disk answers IDENTIFY. */
@@ -183,9 +213,8 @@ void ata_initialize(void) {
             .sector_size = ATA_SECTOR_SIZE,
             .sector_count = identity.sector_count < ATA_LBA28_LIMIT ? identity.sector_count : ATA_LBA28_LIMIT,
             .maximum_sectors_per_transfer = ATA_PIO_MAXIMUM_SECTORS,
-            .read = ata_read,
-            .write = ata_write,
-            .flush = ata_flush,
+            .submit = ata_submit,
+            .volatile_write_cache = 1,
             .driver_data = drive,
         };
         block_device_name_with_letter(description.name, "sd");

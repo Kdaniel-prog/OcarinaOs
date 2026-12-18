@@ -368,8 +368,8 @@ uint8_t pci_find_capability(const pci_device_t *device, uint8_t capability_id, u
 
 /* ── MSI / MSI-X (see docs/drivers/platform.md) ─────────────────────────────── */
 
-static uint32_t msi_message_address(void) {
-    return MSI_ADDRESS_BASE | (local_apic_bootstrap_id() << MSI_ADDRESS_DESTINATION_SHIFT);
+static uint32_t msi_message_address(uint32_t destination_apic_id) {
+    return MSI_ADDRESS_BASE | (destination_apic_id << MSI_ADDRESS_DESTINATION_SHIFT);
 }
 
 static void pci_disable_legacy_interrupt(const pci_device_t *device) {
@@ -381,7 +381,7 @@ int pci_enable_msi(const pci_device_t *device, uint8_t vector) {
     if (!capability) return -1;
     uint16_t control = pci_configuration_read16(device, (uint16_t)(capability + 2));
     uint16_t data_offset = (control & MSI_CONTROL_64_BIT) ? 12 : 8;
-    pci_configuration_write32(device, (uint16_t)(capability + 4), msi_message_address());
+    pci_configuration_write32(device, (uint16_t)(capability + 4), msi_message_address(local_apic_bootstrap_id()));
     if (control & MSI_CONTROL_64_BIT) pci_configuration_write32(device, (uint16_t)(capability + 8), 0);
     pci_configuration_write16(device, (uint16_t)(capability + data_offset), vector);
     if (control & MSI_CONTROL_PER_VECTOR_MASK) pci_configuration_write32(device, (uint16_t)(capability + data_offset + 4), 0);
@@ -424,6 +424,10 @@ volatile uint32_t *pci_msix_table_mapped(const pci_device_t *device) {
 }
 
 int pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector) {
+    return pci_enable_msix_on_cpu(device, entry_index, vector, local_apic_bootstrap_id());
+}
+
+int pci_enable_msix_on_cpu(const pci_device_t *device, uint16_t entry_index, uint8_t vector, uint32_t destination_apic_id) {
     uint8_t capability = pci_find_capability(device, PCI_CAPABILITY_MSIX, 0);
     uint16_t table_size = pci_msix_table_size(device);
     if (!capability || entry_index >= table_size) return -1;
@@ -434,7 +438,7 @@ int pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t ve
     pci_configuration_write16(device, (uint16_t)(capability + 2), (uint16_t)(control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK));
     volatile uint32_t *entry = table + entry_index * (MSIX_TABLE_ENTRY_SIZE / sizeof(uint32_t));
     entry[3] = MSIX_ENTRY_VECTOR_MASKED;
-    entry[0] = msi_message_address();
+    entry[0] = msi_message_address(destination_apic_id);
     entry[1] = 0;
     entry[2] = vector;
     entry[3] = 0;

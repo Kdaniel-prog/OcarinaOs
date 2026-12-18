@@ -1,5 +1,6 @@
-/* kernel/vfs/block_device_files.c — /dev/sdX, /dev/sdXN, /dev/nvme0n1pN nodes with the Linux block ioctls. */
+/* kernel/vfs/block_device/block_device_files.c — /dev/sdX, /dev/sdXN, /dev/nvme0n1pN nodes with the Linux block ioctls. */
 #include "block_device_files.h"
+#include "block_passthrough.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "compatibility/linux/process/task.h"
 #include "lib/memory.h"
@@ -14,8 +15,8 @@
 #define BLOCK_IOCTL_SIZE_IN_BYTES       0x80081272 /* BLKGETSIZE64 */
 #define BLOCK_IOCTL_DISCARD             0x1277   /* BLKDISCARD: {start, length} in bytes */
 #define LINUX_SECTOR_SIZE               512
+#define BLOCK_FILE_SPAN_SECTORS_MAXIMUM 0x10000   /* sectors per block_read or block_write of one file transfer */
 #define ERRNO_BUSY                      16
-#define ERRNO_NOT_TERMINAL              25
 #define DEVICE_DIRECTORY                "/dev/"
 #define BLOCK_FILE_PERMISSIONS          0660
 
@@ -30,33 +31,42 @@ typedef struct {
     int      writing;
 } block_file_request_t;
 
-/* Moves the bytes, reading whole sectors and writing back the partial ones; the caller holds the device. */
+/* A partial sector: read it, then copy into it and write it back, or copy out of it. */
+static int block_device_file_partial(block_device_t *device, const block_file_request_t *request, uint8_t *sector) {
+    uint64_t sector_number = request->offset / device->sector_size;
+    if (block_read(device, sector_number, 1, sector) < 0) return 0;
+    uint8_t *within = sector + request->offset % device->sector_size;
+    if (!request->writing) {
+        memory_copy(request->buffer, within, request->length);
+        return 1;
+    }
+    memory_copy(within, request->buffer, request->length);
+    return block_write(device, sector_number, 1, sector) == 0;
+}
+
+/* Aligned spans go to the block layer whole, so the disk sees several requests in flight; partial sectors go through one sector buffer. */
 static int64_t block_device_file_copy(block_device_t *device, const block_file_request_t *request) {
-    uint8_t *buffer = request->buffer;
-    uint64_t offset = request->offset, length = request->length;
-    int writing = request->writing;
-    uint64_t sector_size = device->sector_size;
-    uint64_t device_bytes = device->sector_count * sector_size;
-    if (offset >= device_bytes) return writing ? VFS_ERROR_NO_SPACE : 0;
-    if (length > device_bytes - offset) length = device_bytes - offset;
-    uint8_t *sector = kmalloc(sector_size);
-    if (!sector) return VFS_ERROR_NO_MEMORY;
-    uint64_t done = 0;
+    uint64_t sector_size = device->sector_size, device_bytes = device->sector_count * sector_size;
+    uint64_t length = request->length, done = 0;
+    if (request->offset >= device_bytes) return request->writing ? VFS_ERROR_NO_SPACE : 0;
+    if (length > device_bytes - request->offset) length = device_bytes - request->offset;
+    uint8_t *sector = NULL;
     int64_t result = 0;
     while (done < length) {
-        uint64_t position = offset + done;
-        uint64_t sector_number = position / sector_size;
-        uint64_t in_sector = position % sector_size;
-        uint64_t chunk = sector_size - in_sector;
-        if (chunk > length - done) chunk = length - done;
-        if ((!writing || chunk != sector_size) && block_read(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
-        if (writing) {
-            memory_copy(sector + in_sector, buffer + done, chunk);
-            if (block_write(device, sector_number, 1, sector) < 0) { result = VFS_ERROR_IO; break; }
-        } else {
-            memory_copy(buffer + done, sector + in_sector, chunk);
+        block_file_request_t part = { (uint8_t *)request->buffer + done, request->offset + done, 0, request->writing };
+        uint64_t in_sector = part.offset % sector_size, sectors = in_sector ? 0 : (length - done) / sector_size;
+        if (sectors > BLOCK_FILE_SPAN_SECTORS_MAXIMUM) sectors = BLOCK_FILE_SPAN_SECTORS_MAXIMUM;
+        if (sectors) {
+            int status = part.writing ? block_write(device, part.offset / sector_size, (uint32_t)sectors, part.buffer)
+                                      : block_read(device, part.offset / sector_size, (uint32_t)sectors, part.buffer);
+            if (status < 0) { result = VFS_ERROR_IO; break; }
+            done += sectors * sector_size;
+            continue;
         }
-        done += chunk;
+        part.length = sector_size - in_sector < length - done ? sector_size - in_sector : length - done;
+        if (!sector && !(sector = kmalloc(sector_size))) { result = VFS_ERROR_NO_MEMORY; break; }
+        if (!block_device_file_partial(device, &part, sector)) { result = VFS_ERROR_IO; break; }
+        done += part.length;
     }
     kfree(sector);
     return done ? (int64_t)done : result;
@@ -122,7 +132,7 @@ static int64_t block_device_request(block_device_t *device, uint64_t request, ui
     case BLOCK_IOCTL_REREAD_PARTITIONS:
         return reread_partitions(device);
     default:
-        return -ERRNO_NOT_TERMINAL;
+        return block_passthrough_ioctl(device, request, argument);
     }
 }
 

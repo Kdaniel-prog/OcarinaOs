@@ -124,7 +124,7 @@ static int parse_assignment(const char *name, const char *value) {
     else if (text_equal(name, "panic")) boot_parameters.panic_reboot_seconds = boot_parameters_integer("panic", 0);
     else if (text_equal(name, "init")) boot_parameters.init_path = init_path_copy(value);
     else if (text_equal(name, "root")) report_root_device(value);
-    else if (!text_equal(name, "ocarina.self_test") && !text_starts_with(name, RAMOOPS_PREFIX)) return 0;
+    else if (!text_equal(name, "ocarina.self_test") && !text_equal(name, "libata.force") && !text_starts_with(name, RAMOOPS_PREFIX)) return 0;
     return 1;
 }
 

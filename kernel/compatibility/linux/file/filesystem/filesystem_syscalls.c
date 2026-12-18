@@ -2,7 +2,7 @@
 #include "filesystem_information.h"
 
 #include "compatibility/linux/process/credentials/credentials.h"
-#include "vfs/block_device_files.h"
+#include "vfs/block_device/block_device_files.h"
 #include "vfs/mount/disk_mount.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>

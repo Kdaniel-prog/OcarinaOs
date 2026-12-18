@@ -252,23 +252,23 @@ static int storage_transfer(usb_storage_device_t *storage, uint64_t first_sector
     return scsi_command(storage, &request);
 }
 
-static int storage_read(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    scsi_request_t request = { .data_physical = buffer_physical_address, .data_in = 1 };
-    return storage_transfer(block_device->driver_data, first_sector, sector_count, &request);
-}
-
-static int storage_write(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    scsi_request_t request = { .data_physical = buffer_physical_address, .data_in = 0 };
-    return storage_transfer(block_device->driver_data, first_sector, sector_count, &request);
-}
-
 /* Writes the device's volatile cache to the medium; a device without a cache may reject it, which counts as done. */
-static int storage_flush(block_device_t *block_device) {
-    usb_storage_device_t *storage = block_device->driver_data;
+static int storage_flush(usb_storage_device_t *storage) {
     if (!storage) return -1;
     const uint8_t command[SCSI_COMMAND_LENGTH_10] = { SCSI_SYNCHRONIZE_CACHE_10 };
     scsi_command(storage, &(scsi_request_t){ .command = command, .command_length = sizeof(command) });
     return 0;
+}
+
+/* Synchronous: the block layer keeps one request in flight per disk, and it is complete when this returns. */
+static void storage_submit(block_device_t *block_device, block_request_t *request) {
+    usb_storage_device_t *storage = block_device->driver_data;
+    scsi_request_t data = { .data_physical = request->buffer_physical_address, .data_in = request->operation == BLOCK_OPERATION_READ };
+    int result = -1;
+    if (request->operation == BLOCK_OPERATION_FLUSH) result = storage_flush(storage);
+    else if (request->operation != BLOCK_OPERATION_DISCARD)
+        result = storage_transfer(storage, request->first_sector, (uint32_t)request->sector_count, &data);
+    block_request_complete(request, result);
 }
 
 /* Unregistering waits for the block request in flight, so nothing touches the device state after this. */
@@ -312,9 +312,8 @@ static void *storage_probe(usb_device_t *device, const usb_interface_t *interfac
         .sector_size = storage->sector_size,
         .sector_count = storage->sector_count,
         .maximum_sectors_per_transfer = STORAGE_MAXIMUM_SECTORS,
-        .read = storage_read,
-        .write = storage_write,
-        .flush = storage_flush,
+        .submit = storage_submit,
+        .volatile_write_cache = 1,
         .driver_data = storage,
     };
     block_device_name_with_letter(description.name, "sd");

@@ -92,6 +92,8 @@ int pci_function_reset(const pci_device_t *device);
 /* MSI/MSI-X target the bootstrap CPU with a vector from idt_allocate_vector(); both return 0 on success, -1 if unsupported. */
 int      pci_enable_msi(const pci_device_t *device, uint8_t vector);
 int      pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector);
+/* Per-queue interrupts: entry entry_index sends vector to the CPU with this local APIC ID; 0 or -1 as above. */
+int      pci_enable_msix_on_cpu(const pci_device_t *device, uint16_t entry_index, uint8_t vector, uint32_t destination_apic_id);
 uint16_t pci_msix_table_size(const pci_device_t *device);   /* 0 = no MSI-X capability */
 typedef enum {
     PCI_INTERRUPT_NONE,

@@ -1,5 +1,5 @@
 #pragma once
-#include "vfs.h"
+#include "vfs/vfs.h"
 #include "block/block.h"
 /* Block device nodes in /dev (see docs/kernel/filesystems.md). */
 
