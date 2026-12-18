@@ -78,6 +78,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `getpriority`, `setpriority`, `sched_setaffinity`, `sched_getaffinity`, `get_robust_list`, `sysinfo` | the process lock for the target thread lookup, its credentials and the process table; the nice value and CPU mask change under the run queue locks |
 | `adjtimex`, `clock_adjtime`, `clock_settime`, `settimeofday` | `clock_lock` |
 | `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
+| `reboot`, `kexec_load` | the shutdown claims itself atomically and each step locks for itself (network lock, VFS lock, block bounce-buffer lock, hot-plug lock); `kexec_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` share Linux's `kexec_trylock` (`kexec_busy`), so the image cannot change once a kexec reboot has started |
 | `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
 | `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown; the PI lock hands on the priority-inheritance futexes an exiting thread holds |
 

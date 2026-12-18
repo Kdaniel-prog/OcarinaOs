@@ -78,6 +78,7 @@ static const uint16_t lock_free_syscalls[] = {
     158, /* arch_prctl */
     159, /* adjtimex */
     164, /* settimeofday */
+    169, /* reboot */
     170, /* sethostname */
     171, /* setdomainname */
     186, /* gettid */
@@ -94,6 +95,7 @@ static const uint16_t lock_free_syscalls[] = {
     230, /* clock_nanosleep */
     232, /* epoll_wait */
     234, /* tgkill */
+    246, /* kexec_load */
     257, /* openat */
     262, /* newfstatat */
     267, /* readlinkat */
