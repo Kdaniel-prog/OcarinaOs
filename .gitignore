@@ -3,6 +3,7 @@
 *.d
 *.a
 *.elf
+/kernel/compatibility/linux/vdso/vdso.so
 /iso/
 /ocarina.iso
 /ocarina-*-self-test.iso
@@ -10,6 +11,8 @@
 /ocarina-crash-test.iso
 /iso-crash-test/
 /ocarina-test.iso
+/ocarina-tsc-test.iso
+/iso-tsc-test/
 /iso-test/
 /disk.img
 /distribution/userspace/hello

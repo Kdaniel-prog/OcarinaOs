@@ -77,7 +77,7 @@ Rules for a lock-free call:
 ### Removing the kernel lock (KLOCK-1)
 Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
 1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
-2. A vDSO: `clock_gettime`, `gettimeofday`, `time` and `getcpu` without entering the kernel.
+2. ✅ A vDSO: `clock_gettime`, `gettimeofday`, `time` and `getcpu` without entering the kernel ([linux-abi.md](linux-abi.md#vdso)); step 10 checks it (`OCARINA-SCHED-VDSO`).
 3. ✅ Sleeping without the lock (`nanosleep`, `clock_nanosleep`) and futex with hashed bucket spinlocks; a woken
    waiter's bucket pointer clears last, so it cannot exit while `sched_wake` still uses it (Linux `wake_q`).
 4. ✅ Memory: a sleeping reader-writer lock per address space (docs/kernel/memory.md, "Address-space lock"). Anonymous,

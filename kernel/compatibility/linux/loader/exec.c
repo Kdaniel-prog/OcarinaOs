@@ -1,5 +1,6 @@
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/io_uring/io_uring.h"
+#include "compatibility/linux/vdso/vdso.h"
 #include "hal/cpu/msr.h"
 #include "elf_loader.h"
 #include "hal/cpu/gdt.h"
@@ -250,10 +251,12 @@ static int exec_build(exec_plan_t *plan, vnode_t *file, const char *const *envp)
     address_space_choose_layout(plan->space, !(plan->execution_domain & ADDR_NO_RANDOMIZE));
     int result = image_load(plan->space, file, &plan->image);
     if (result < 0) return result;
+    int64_t vdso_image = vdso_map(plan->space);
+    if (vdso_image < 0) return (int)vdso_image;
     const credentials_t *ids = plan->credentials.credentials;
     elf_stack_request_t stack_request = {
         .argv = plan->request->argv, .envp = envp, .main_image = &plan->image.main,
-        .interpreter_base = plan->image.interpreter_base, .executable_path = plan->request->path,
+        .interpreter_base = plan->image.interpreter_base, .vdso_image = (uint64_t)vdso_image, .executable_path = plan->request->path,
         .uid = ids ? ids->uid : ROOT_UID, .euid = ids ? ids->euid : ROOT_UID,
         .gid = ids ? ids->gid : ROOT_UID, .egid = ids ? ids->egid : ROOT_UID, .secure = plan->credentials.secure,
     };

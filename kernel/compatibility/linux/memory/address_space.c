@@ -1289,6 +1289,7 @@ static address_space_t *clone_held(address_space_t *source, pagemap_t *target_pa
     if (!copy) return NULL;
     copy->brk_start = source->brk_start;
     copy->brk_end   = source->brk_end;
+    copy->vdso_image = source->vdso_image;
     copy->layout    = source->layout;
     copy->limits    = source->limits;
     for (memory_region_t *region = region_of(source->regions.first); region; region = region_next(region)) {

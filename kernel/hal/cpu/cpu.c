@@ -4,6 +4,7 @@
 #include "gdt.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "msr.h"
+#include "cpuid.h"
 #include "hal/cpu/interrupts/machine_check.h"
 #include "hal/platform/serial.h"
 
@@ -19,6 +20,8 @@
 #define CPUID_STRUCTURED_EBX_SMEP       (1U << 7)
 #define CPUID_STRUCTURED_EBX_SMAP       (1U << 20)
 #define CPUID_STRUCTURED_ECX_UMIP       (1U << 2)
+#define CPUID_EXTENDED_FEATURES         0x80000001
+#define CPUID_EDX_RDTSCP                (1U << 27)
 #define RFLAGS_TRAP            (1ULL << 8)
 #define RFLAGS_INTERRUPT       (1ULL << 9)
 #define RFLAGS_DIRECTION       (1ULL << 10)
@@ -81,6 +84,12 @@ static void cpu_syscall_initialize(void) {
     msr_write(MSR_FMASK, RFLAGS_TRAP | RFLAGS_INTERRUPT | RFLAGS_DIRECTION | RFLAGS_ALIGNMENT_CHECK);
 }
 
+/* RDTSCP returns IA32_TSC_AUX: the CPU number for the vDSO's getcpu (Linux setup_getcpu, node 0). */
+static void cpu_processor_number_initialize(uint32_t cpu_index) {
+    if (cpuid_maximum_leaf(CPUID_EXTENDED_FEATURES) < CPUID_EXTENDED_FEATURES) return;
+    if (cpuid_query(CPUID_EXTENDED_FEATURES, 0).edx & CPUID_EDX_RDTSCP) msr_write(MSR_TSC_AUX, cpu_index);
+}
+
 /* Hook for CPU microcode updates (backlog ticket INST-2); there is no microcode loader yet. */
 static void cpu_microcode_update(void) { }
 
@@ -91,5 +100,6 @@ void cpu_initialize_current(uint32_t cpu_index) {
     idt_load();
     per_cpu_install(cpu_index);
     cpu_syscall_initialize();
+    cpu_processor_number_initialize(cpu_index);
     machine_check_initialize();
 }

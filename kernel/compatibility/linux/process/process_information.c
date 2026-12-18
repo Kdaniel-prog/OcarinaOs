@@ -2,6 +2,7 @@
 #include "process_filesystem.h"
 #include "compatibility/linux/memory/out_of_memory.h"
 #include "compatibility/linux/terminal/terminal.h"
+#include "compatibility/linux/vdso/vdso_data.h"
 #include "sched/sched.h"
 #include "vfs/dentry.h"
 #include "hal/platform/time/system_timer.h"
@@ -18,6 +19,8 @@
 #define LIMIT_COLUMN_UNITS      10
 #define STACK_REGION_NAME       "[stack]"
 #define HEAP_REGION_NAME        "[heap]"
+#define VDSO_REGION_NAME        "[vdso]"
+#define VDSO_DATA_REGION_NAME   "[vvar]"
 #define OWN_COMMAND_LENGTH      15
 
 /* ── State, memory and signal values shared by stat and status ───────── */
@@ -426,6 +429,10 @@ static void maps_name(text_t *text, const address_space_t *space, const memory_r
         if (dentry_path(region->vnode->aliases, path, sizeof(path)) == 0) text_append(text, path);
     } else if (region->grows_down) {
         text_append(text, STACK_REGION_NAME);
+    } else if (space->vdso_image && region->range.start == space->vdso_image) {
+        text_append(text, VDSO_REGION_NAME);
+    } else if (space->vdso_image && region->range.start + VDSO_DATA_BYTES == space->vdso_image) {
+        text_append(text, VDSO_DATA_REGION_NAME);
     } else if (region->kind == REGION_ANONYMOUS && space->brk_end > space->brk_start &&
                region->range.start >= space->brk_start && region->range.start < space->brk_end) {
         text_append(text, HEAP_REGION_NAME);

@@ -38,7 +38,7 @@ include kernel/sources.mk
 
 include distribution/sources.mk
 
-.PHONY: all clean iso iso-test iso-wayland-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-tsc-test iso-wayland-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
 
 all: $(KERNEL) userspace
 
@@ -87,6 +87,19 @@ kernel/lib/ubsan.ubsan.o: UBSAN_FLAGS :=
 %.o: %.asm
 	$(NASM) $(NASMFLAGS) $< -o $@
 	@echo "[ASM] $<"
+
+# The vDSO is user code: its own flags, a shared object the kernel image includes (docs/kernel/linux-abi.md, "vDSO").
+VDSO_DIRECTORY := kernel/compatibility/linux/vdso
+VDSO_IMAGE     := $(VDSO_DIRECTORY)/vdso.so
+VDSO_FLAGS     := -std=c11 -O2 -Wall -Wextra -Werror -fPIC -fno-stack-protector -fno-asynchronous-unwind-tables \
+                  -fno-unwind-tables -fcf-protection=none -nostdlib -shared -Wl,-T,$(VDSO_DIRECTORY)/vdso.lds \
+                  -Wl,--hash-style=both -Wl,-soname,linux-vdso.so.1 -Wl,--no-undefined -Wl,--build-id=none -Wl,-Bsymbolic
+
+$(VDSO_IMAGE): $(VDSO_DIRECTORY)/vdso_functions.c $(VDSO_DIRECTORY)/vdso_data.h $(VDSO_DIRECTORY)/vdso.lds
+	$(CC) $(VDSO_FLAGS) $< -o $@
+	@echo "[VDSO] $@"
+
+$(VDSO_DIRECTORY)/vdso_image.o: $(VDSO_IMAGE)
 
 -include $(DEPENDENCY_FILES)
 
@@ -191,11 +204,11 @@ test-ext4: iso
 	bash tools/test/storage/ext4_stress.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(TSC_TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
 	      $(INSTALL_COMMAND_LINE_ISO) $(WAYLAND_TEST_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \
 	      $(INSTALL_TEST_OBJS) $(INSTALL_TEST_ELF) $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
 	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(SPLASH_OBJS) $(SPLASH_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
-	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES)
+	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES) $(VDSO_IMAGE)
 	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY) $(WAYLAND_BUILD)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \
 	      kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d

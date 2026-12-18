@@ -3,6 +3,7 @@
 #include "sched/sched.h"
 #include "sched/kernel_lock.h"
 #include "hal/platform/time/system_timer.h"
+#include "compatibility/linux/vdso/vdso.h"
 #include <stddef.h>
 
 #define NANOSECONDS_PER_SECOND      1000000000ULL
@@ -118,11 +119,16 @@ static int64_t phase_progress(uint64_t elapsed, int64_t *phase_left) {
     return clock_state.phase < 0 ? -applied : applied;
 }
 
+/* time_freq and the tick length as nanoseconds per nanosecond << RATE_SHIFT. */
+static int64_t clock_rate(void) {
+    return clock_state.frequency * FREQUENCY_TO_RATE_MULTIPLIER / FREQUENCY_TO_RATE_DIVISOR +
+           (clock_state.tick - TICK_MICROSECONDS) * (1LL << RATE_SHIFT) / TICK_MICROSECONDS;
+}
+
 /* Frequency (time_freq and the tick length), PLL phase and adjtime slew between epoch and now. */
 static void clock_progress(uint64_t now, clock_progress_t *progress) {
     uint64_t elapsed = now > clock_state.epoch ? now - clock_state.epoch : 0;
-    int64_t rate = clock_state.frequency * FREQUENCY_TO_RATE_MULTIPLIER / FREQUENCY_TO_RATE_DIVISOR +
-                   (clock_state.tick - TICK_MICROSECONDS) * (1LL << RATE_SHIFT) / TICK_MICROSECONDS;
+    int64_t rate = clock_rate();
     int64_t slew = (int64_t)(elapsed / SLEW_DIVISOR);
     if (slew > magnitude(clock_state.adjust)) slew = magnitude(clock_state.adjust);
     if (clock_state.adjust < 0) slew = -slew;
@@ -162,6 +168,17 @@ static void clock_rebase(void) {
     clock_state.folded_correction = 0;
     clock_state.epoch = now;
     maximum_error_grow(now);
+}
+
+/* Holds clock_lock: the vDSO computes CLOCK_REALTIME itself while no NTP phase or adjtime slew is left (a line). */
+static void realtime_publish(void) {
+    vdso_realtime_t realtime = {
+        .linear = clock_state.phase == 0 && clock_state.adjust == 0,
+        .offset = system_timer_realtime_offset() - clock_state.folded_correction,   /* unchanged by realtime_offset() */
+        .epoch = clock_state.epoch, .rate = clock_rate(),
+        .minutes_west = system_timezone.tz_minuteswest, .daylight_saving = system_timezone.tz_dsttime,
+    };
+    vdso_realtime_publish(&realtime);
 }
 
 /* The caller holds clock_lock. */
@@ -302,6 +319,7 @@ static int64_t sys_clock_settime(uint64_t clock, uint64_t time_address) {
     if (!may_set_time()) return -EPERM;
     uint64_t flags = spinlock_acquire_save(&clock_lock);
     set_realtime((int64_t)timespec_to_nanoseconds(&time));
+    realtime_publish();
     spinlock_release_restore(&clock_lock, flags);
     return 0;
 }
@@ -322,6 +340,7 @@ static int64_t sys_settimeofday(uint64_t time_address, uint64_t timezone_address
     uint64_t flags = spinlock_acquire_save(&clock_lock);
     if (timezone_address) system_timezone = zone;
     if (time_address) set_realtime(time.tv_sec * (int64_t)NANOSECONDS_PER_SECOND + time.tv_usec * (int64_t)NANOSECONDS_PER_MICROSECOND);
+    realtime_publish();
     spinlock_release_restore(&clock_lock, flags);
     return 0;
 }
@@ -439,6 +458,7 @@ static int64_t sys_clock_adjtime(uint64_t clock, uint64_t timex_address) {
     else timex_apply(&request);
     timex_report(&request);
     int32_t status = clock_state.status;
+    realtime_publish();
     spinlock_release_restore(&clock_lock, flags);
     if (copy_to_user(timex_address, &request, sizeof(request)) < 0) return -EFAULT;
     return (status & (STA_UNSYNC | STA_CLOCKERR)) ? TIME_ERROR : TIME_OK;
@@ -485,6 +505,9 @@ static int64_t sys_clock_nanosleep(uint64_t clock, uint64_t flags, uint64_t requ
 }
 
 void linux_register_time_syscalls(syscall_fn_t *table) {
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
+    realtime_publish();
+    spinlock_release_restore(&clock_lock, flags);
     SYSCALL(table, 35,  sys_nanosleep);
     SYSCALL(table, 96,  sys_gettimeofday);
     SYSCALL(table, 159, sys_adjtimex);

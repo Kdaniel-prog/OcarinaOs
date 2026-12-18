@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/auxv.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -64,6 +65,10 @@
 #define PASSIVE_WAIT_STEPS       30
 #define PASSIVE_STEP_NANOSECONDS 500000000L
 #define SCALING_NANOSECONDS      200000000L
+#define VDSO_READS_PER_THREAD    200000
+#define VDSO_TIMED_CALLS         100000
+#define VDSO_MINIMUM_SPEEDUP     3
+#define REALTIME_AGREEMENT       1000000L   /* nanoseconds between the vDSO's and the system call's CLOCK_REALTIME */
 #define SCALING_MINIMUM_PERCENT  250
 #define SCALING_BATCH            4096
 
@@ -661,6 +666,88 @@ static void test_futex(void) {
     report("FUTEX", wake_op_counter == (uint32_t)(WORKER_COUNT * FUTEX_ROUNDS) && encoding && comparison && requeue, detail);
 }
 
+/* ── vDSO: clock_gettime and getcpu in user mode (step 10 boots with tsc=reliable) ── */
+
+static atomic_long vdso_latest;
+static atomic_int  vdso_backwards;
+
+static long system_call_clock(clockid_t clock) {
+    struct timespec now;
+    syscall(SYS_clock_gettime, clock, &now);
+    return now.tv_sec * NANOSECONDS_PER_SECOND + now.tv_nsec;
+}
+
+/* Each read must not be older than the newest one any thread published before it: one clock on every CPU. */
+static void *vdso_reader(void *argument) {
+    (void)argument;
+    for (int read = 0; read < VDSO_READS_PER_THREAD; read++) {
+        long before = atomic_load(&vdso_latest), now = clock_nanoseconds(CLOCK_MONOTONIC);
+        if (now < before) atomic_fetch_add(&vdso_backwards, 1);
+        while (now > before && !atomic_compare_exchange_weak(&vdso_latest, &before, now)) {}
+    }
+    return NULL;
+}
+
+static int vdso_monotonic_on_every_cpu(void) {
+    pthread_t threads[WORKER_COUNT];
+    atomic_store(&vdso_latest, 0);
+    atomic_store(&vdso_backwards, 0);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&threads[index], NULL, vdso_reader, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(threads[index], NULL);
+    return atomic_load(&vdso_backwards) == 0;
+}
+
+static int vdso_agrees_with_system_calls(void) {
+    long first = clock_nanoseconds(CLOCK_MONOTONIC), kernel = system_call_clock(CLOCK_MONOTONIC);
+    long last = clock_nanoseconds(CLOCK_MONOTONIC);
+    long realtime_difference = clock_nanoseconds(CLOCK_REALTIME) - system_call_clock(CLOCK_REALTIME);
+    return first <= kernel && kernel <= last && labs(realtime_difference) < REALTIME_AGREEMENT;
+}
+
+/* clock_gettime through the vDSO against the system call: without the TSC path both enter the kernel. */
+static long vdso_speedup(void) {
+    long started = system_call_clock(CLOCK_MONOTONIC);
+    for (int call = 0; call < VDSO_TIMED_CALLS; call++) clock_nanoseconds(CLOCK_MONOTONIC);
+    long vdso = system_call_clock(CLOCK_MONOTONIC) - started;
+    started = system_call_clock(CLOCK_MONOTONIC);
+    for (int call = 0; call < VDSO_TIMED_CALLS; call++) system_call_clock(CLOCK_MONOTONIC);
+    long kernel = system_call_clock(CLOCK_MONOTONIC) - started;
+    return vdso > 0 ? kernel / vdso : 0;
+}
+
+/* getcpu (the vDSO's RDTSCP) on each CPU the thread is pinned to. */
+static int vdso_getcpu_right(void) {
+    cpu_set_t original, pinned;
+    sched_getaffinity(0, sizeof(original), &original);
+    int right = 1;
+    for (int cpu = 0; cpu < WORKER_COUNT; cpu++) {
+        CPU_ZERO(&pinned);
+        CPU_SET(cpu, &pinned);
+        if (sched_setaffinity(0, sizeof(pinned), &pinned) < 0) return 0;
+        unsigned vdso_cpu = UINT32_MAX, kernel_cpu = UINT32_MAX;
+        getcpu(&vdso_cpu, NULL);
+        syscall(SYS_getcpu, &kernel_cpu, NULL, NULL);
+        right &= vdso_cpu == (unsigned)cpu && kernel_cpu == (unsigned)cpu;
+    }
+    sched_setaffinity(0, sizeof(original), &original);
+    return right;
+}
+
+static void test_vdso(void) {
+    const unsigned char *image = (const unsigned char *)getauxval(AT_SYSINFO_EHDR);
+    char maps[TEXT_CAPACITY];
+    read_text("/proc/self/maps", maps, sizeof(maps));
+    int mapped = image && memcmp(image, "\177ELF", 4) == 0 && strstr(maps, "[vdso]") && strstr(maps, "[vvar]");
+    int monotonic = mapped && vdso_monotonic_on_every_cpu(), agrees = mapped && vdso_agrees_with_system_calls();
+    long speedup = mapped ? vdso_speedup() : 0;
+    int getcpu_right = mapped && vdso_getcpu_right();
+    char detail[160];
+    snprintf(detail, sizeof(detail), "mapped %s, monotonic %s, agrees %s, %ldx faster than the system call (needs %d), getcpu %s",
+             mapped ? "yes" : "no", monotonic ? "yes" : "no", agrees ? "yes" : "no", speedup, VDSO_MINIMUM_SPEEDUP,
+             getcpu_right ? "ok" : "wrong");
+    report("VDSO", mapped && monotonic && agrees && speedup >= VDSO_MINIMUM_SPEEDUP && getcpu_right, detail);
+}
+
 /* ── cpufreq and thermal sysfs with the THERMAL test SSDT (tools/test/acpi/acpi_test_tables.asl) ── */
 
 static int file_equals(const char *path, const char *expected) {
@@ -777,6 +864,7 @@ int main(int argc, char **argv) {
     test_parallel();
     test_syscall_scaling();
     test_fault_scaling();
+    test_vdso();
     test_affinity();
     test_nice();
     test_sleep();

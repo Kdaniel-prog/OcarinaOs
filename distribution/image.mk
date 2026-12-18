@@ -85,6 +85,17 @@ iso-test:
 	$(call iso_create,iso-test,$(TEST_ISO))
 	rm -rf iso-test
 
+# The test ISO booting with tsc=reliable: the TSC is the clock even without the invariant bit QEMU's TCG never sets, so
+# smoke step 10 measures the vDSO clock path real hardware takes (docs/testing.md).
+TSC_TEST_ISO := ocarina-tsc-test.iso
+
+iso-tsc-test:
+	rm -rf iso-tsc-test && cp -r iso iso-tsc-test
+	$(call iso_add_test_service,iso-tsc-test)
+	$(call iso_set_command_line,iso-tsc-test,tsc=reliable)
+	$(call iso_create,iso-tsc-test,$(TSC_TEST_ISO))
+	rm -rf iso-tsc-test
+
 # ISO with the UBSAN kernel: the staged files of `make iso` plus the sanitized kernel and the autostart service (run make iso first).
 ubsan-iso:
 	$(MAKE) UBSAN=1 $(UBSAN_ISO)

@@ -60,7 +60,7 @@ script) and a FAT32 disk. `tools/test/linux_abi/linux_abi_test.c` is built with 
 | io_uring | io_uring_setup, io_uring_enter (GETEVENTS, EXT_ARG), io_uring_register (files, buffers, eventfd, probe); 20 ops incl. linked SQEs, fixed files and buffers, provided buffers, multishot accept/poll/recv, cancel, link timeouts | done ([io_uring](#io_uring)); no SQPOLL, IOPOLL, ring-based buffers, `uring_cmd`, zero-copy send (those fail like an older kernel) |
 | Sockets | socket, socketpair, bind, listen, accept, accept4, connect, sendto, recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg (MSG_WAITFORONE), shutdown, getsockname, getpeername, setsockopt, getsockopt | AF_UNIX stream done; AF_INET and AF_INET6 `SOCK_STREAM` (TCP), `SOCK_DGRAM` (UDP), `SOCK_RAW` done ([Sockets](#sockets)); AF_NETLINK `NETLINK_ROUTE` and `NETLINK_GENERIC` (`nlctrl`, `nl80211` from the Linux driver shim) done, uevent sockets without a producer (COMPAT-2) ([Sockets](#sockets)) |
 | Kernel log | syslog (actions 0-10), `/dev/kmsg` read, write and poll | done; no `lseek` on `/dev/kmsg` ([logging.md](logging.md#devkmsg-and-syslog2)) |
-| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; no vDSO. Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_TICK` the second length, `ADJ_OFFSET_SINGLESHOT` slews at 500 ppm. `ADJ_OFFSET` with `STA_PLL` runs Linux's NTP discipline (`kernel/time/ntp.c`): the offset becomes a phase that decays by `phase >> (SHIFT_PLL + time_constant)` each second, the PLL adds `offset * interval` to the frequency, and the FLL (`STA_FLL`, or intervals over 2048 s) adds `offset / interval` (`STA_MODE`); `ADJ_TIMECONST` adds 4 unless `STA_NANO`, and `maxerror` grows 500 µs a second until `STA_UNSYNC`. Corrections are computed in closed form from the last adjtimex call (`kernel/compatibility/linux/system/time.c`), so reading the clock costs no per-tick work and loses no precision. A step clears the NTP state as Linux `ntp_clear` does. The CMOS clock is not written back |
+| Time | clock_gettime (MONOTONIC, REALTIME, BOOTTIME, *_RAW, *_COARSE, PROCESS/THREAD_CPUTIME_ID), clock_getres, clock_nanosleep (TIMER_ABSTIME), nanosleep, gettimeofday, time, clock_settime, settimeofday, adjtimex, clock_adjtime | done; nanosecond clocks, sleeps wake within about 0.3 ms; `clock_gettime`, `gettimeofday`, `time` and `getcpu` also in the [vDSO](#vdso). Setting the clock needs uid 0 (`EPERM` otherwise). adjtimex keeps the NTP fields (status, frequency, errors, time constant, TAI): `ADJ_SETOFFSET` and `clock_settime` step the clock, `ADJ_FREQUENCY` changes its rate (at most 500 ppm), `ADJ_TICK` the second length, `ADJ_OFFSET_SINGLESHOT` slews at 500 ppm. `ADJ_OFFSET` with `STA_PLL` runs Linux's NTP discipline (`kernel/time/ntp.c`): the offset becomes a phase that decays by `phase >> (SHIFT_PLL + time_constant)` each second, the PLL adds `offset * interval` to the frequency, and the FLL (`STA_FLL`, or intervals over 2048 s) adds `offset / interval` (`STA_MODE`); `ADJ_TIMECONST` adds 4 unless `STA_NANO`, and `maxerror` grows 500 µs a second until `STA_UNSYNC`. Corrections are computed in closed form from the last adjtimex call (`kernel/compatibility/linux/system/time.c`), so reading the clock costs no per-tick work and loses no precision. A step clears the NTP state as Linux `ntp_clear` does. The CMOS clock is not written back |
 | System | uname, sethostname, setdomainname, sysinfo, getrlimit, setrlimit, prlimit64, getrandom | done; limits are per process and inherited; `NOFILE` and the memory limits ([memory.md](memory.md#limits)), `NPROC`, `SIGPENDING`, `CPU`, `FSIZE` and `NICE` ([process-management.md](process-management.md#resource-limits)) are enforced, `RTPRIO` and `MSGQUEUE` are stored only; `sysinfo` loads are 0 |
 | Reboot | reboot (RESTART, RESTART2, HALT, POWER_OFF, CAD_ON/OFF, KEXEC), kexec_load (normal images) | done for `CAP_SYS_BOOT`; RESTART, HALT and POWER_OFF run the orderly shutdown ([drivers/platform.md](../drivers/platform.md#shutdown-and-reboot-kernelcoresystem_powerc-halplatformacpi_powerc)); CAD_ON/OFF are accepted but Ctrl+Alt+Del is not routed to init; `SW_SUSPEND` is `ENOSYS`; no `kexec_file_load` and crash kernels (see [crash-capture.md](crash-capture.md#what-is-left)) |
 | OcarinaOs | 400 `shm_create` | private extension for the compositor's shared buffers |
@@ -317,6 +317,25 @@ the call returned `-ERESTARTSYS` on the syscall path (`frame->vector` holds the 
 `rt_sigreturn` sets it to -1, so a restored `-ERESTARTSYS` is never restarted). CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
 SIGILL or SIGTRAP through `idt_set_exception_hook`.
 
+## vDSO
+Every Linux process gets `linux-vdso.so.1` (`kernel/compatibility/linux/vdso/`), like Linux: glibc and musl find it
+through `AT_SYSINFO_EHDR` and call `clock_gettime`, `gettimeofday`, `time` and `getcpu` there, without entering the
+kernel. Games read the clock many times per frame (Wine's `QueryPerformanceCounter` is `clock_gettime`).
+- **Image:** `vdso_functions.c` is built with its own flags (`-fPIC -shared`, no stack protector) and `vdso.lds`
+  (after Linux `vdso-layout.lds.S`) into a one-page shared object with `DT_HASH`, `DT_GNU_HASH` and the `LINUX_2.6`
+  symbol version, without relocations; `vdso_image.asm` includes it into the kernel image (`incbin`).
+- **Mapping:** `vdso_initialize` copies it into its own pages after a clock page (Linux vvar). `exec` maps both as one
+  read-only device region, then makes the image executable, so `/proc/<pid>/maps` shows `[vvar]` and `[vdso]`; fork
+  shares the pages, `mprotect` cannot add write access.
+- **Clock page** (`vdso_data.h`): a sequence count (odd while the kernel writes, Linux `vdso_write_begin`), the TSC
+  line of the monotonic clock (`system_timer_tsc_parameters`) and `CLOCK_REALTIME` as a line: the offset and NTP rate
+  `system/time.c` publishes under `clock_lock` after every `settimeofday`, `clock_settime` and `adjtimex`.
+- **Fallbacks:** with the HPET as clock source (no invariant TSC and no `tsc=reliable`), while an NTP phase or
+  `adjtime` slew runs (realtime is then no line), for the CPU-time clocks and for an unknown clock the vDSO makes the
+  system call, which is lock-free too.
+- **getcpu:** each CPU writes its number into `IA32_TSC_AUX` (`cpu_processor_number_initialize`, Linux
+  `setup_getcpu`), which `RDTSCP` returns; without RDTSCP the vDSO makes the system call.
+
 ## Memory
 `address_space_t` keeps its regions (start, end, protection, flags, backing vnode and offset) in a range tree with the
 largest free gap per subtree: lookup and free-range search are O(log n), compatible neighbours merge, and range
@@ -564,10 +583,11 @@ Linux 6.7. Checked by `OCARINA-ABI-MEMFD-SEALS`.
 
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
-  from the CMOS clock. There is no vDSO, so `clock_gettime` is a syscall and takes the kernel lock.
+  from the CMOS clock. The vDSO reads the clock only when the TSC is the clock source ([vDSO](#vdso)).
 - No FIFOs (`mknod`, `mkfifo`), no hard links, no ptrace, only cgroup, UTS and IPC namespaces ([process-management.md](process-management.md#namespaces-namespacec-uts_namespacec-ipc_namespacec)), no `/proc/loadavg`.
-- Threads run on all CPUs, but kernel code runs under one kernel lock, so syscalls are serialized
-  ([scheduler.md](scheduler.md)).
+- Threads run on all CPUs. Time, identity, futex and sleep calls and anonymous page faults run without the kernel
+  lock; the other system calls (files, sockets, `mmap`, processes) still take it, so they are serialized
+  ([scheduler.md](scheduler.md#removing-the-kernel-lock-klock-1)).
 
 ## Missing for Steam and Proton
 Audit of 2026-12-15 against the registered syscall numbers (`SYSCALL(table, n, ...)`). Ordered by what blocks most.

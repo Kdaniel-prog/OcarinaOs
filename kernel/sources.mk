@@ -154,6 +154,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/stack_pr
             kernel/compatibility/linux/system/reboot_syscalls.c \
             kernel/compatibility/linux/process/task.c \
             kernel/compatibility/linux/system/time.c \
+            kernel/compatibility/linux/vdso/vdso.c \
             kernel/compatibility/linux/process/scheduler_syscalls.c \
             kernel/compatibility/linux/process/wait.c \
             kernel/compatibility/linux/network/unix_socket.c \
@@ -230,7 +231,8 @@ ASM_SRCS := kernel/sched/context_switch.asm \
             kernel/arch/x86_64/irq.asm \
             kernel/arch/x86_64/smp_entry.asm \
             kernel/arch/x86_64/syscall.asm \
-            kernel/arch/x86_64/user_copy.asm
+            kernel/arch/x86_64/user_copy.asm \
+            kernel/compatibility/linux/vdso/vdso_image.asm
 
 # -- Linux driver compatibility layer (phase H7, see docs/drivers/linux-driver-compatibility.md) --
 

@@ -1,5 +1,6 @@
 /* kernel/hal/platform/time/system_timer.c — clock source, calibration and per-CPU one-shot timer events; see docs/kernel/scheduler.md. */
 #include "hal/cpu/cpuid.h"
+#include "core/boot_parameters.h"
 #include "system_timer.h"
 #include "pit.h"
 #include "hpet.h"
@@ -73,6 +74,13 @@ uint64_t system_timer_nanoseconds(void) {
 
 uint64_t system_timer_cpu_clock(void) {
     return nanoseconds_at_base + fixed_point_multiply(read_tsc() - tsc_at_base, tsc_to_nanoseconds);
+}
+
+int system_timer_tsc_parameters(system_timer_tsc_t *parameters) {
+    if (clock_source != CLOCK_SOURCE_TSC || !counter_to_nanoseconds) return 0;
+    *parameters = (system_timer_tsc_t){ .tsc_at_base = counter_at_base, .nanoseconds_at_base = nanoseconds_at_base,
+                                        .tsc_to_nanoseconds = counter_to_nanoseconds };
+    return 1;
 }
 
 int system_timer_ready(void) {
@@ -193,7 +201,8 @@ void system_timer_initialize(void) {
     int hpet_available = hpet_initialize();
     calibration_t calibration = calibrate(hpet_available);
 
-    clock_source = (invariant_tsc || !hpet_available) ? CLOCK_SOURCE_TSC : CLOCK_SOURCE_HPET;
+    int tsc_reliable = invariant_tsc || boot_parameters_has("tsc", "reliable");   /* Linux tsc=reliable: a VM's steady TSC */
+    clock_source = (tsc_reliable || !hpet_available) ? CLOCK_SOURCE_TSC : CLOCK_SOURCE_HPET;
     uint64_t counter_delta = clock_source == CLOCK_SOURCE_TSC ? calibration.tsc_delta : calibration.hpet_delta;
     counter_to_nanoseconds = (calibration.elapsed_nanoseconds << FIXED_POINT_SHIFT) / counter_delta;
     nanoseconds_to_tsc = (calibration.tsc_delta << FIXED_POINT_SHIFT) / calibration.elapsed_nanoseconds;

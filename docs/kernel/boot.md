@@ -49,6 +49,7 @@ Linux does with unknown parameters.
 
 | Parameter | Effect |
 |-----------|--------|
+| `tsc=reliable` | The TSC is the clock source even without the invariant-TSC bit (Linux `tsc=reliable`); for virtual machines whose TSC is steady but not reported invariant. Test step 10 boots with it so the vDSO reads the clock in user mode |
 | `nosmp` | The application processors are not started; prints `[SMP] disabled by command line` |
 | `nomodeset` | The virtio-gpu driver does not start, the firmware framebuffer stays; prints `[GPU] nomodeset: ...` |
 | `noshim` | The Linux driver compatibility layer does not start; prints `[linux] driver compatibility layer disabled by command line` |

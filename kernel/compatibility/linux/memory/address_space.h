@@ -66,6 +66,7 @@ typedef struct address_space {
     pagemap_t             *pagemap;
     range_tree_t           regions;       /* memory_region_t by address, largest free gap per subtree */
     uint64_t               brk_start, brk_end;
+    uint64_t               vdso_image;    /* AT_SYSINFO_EHDR; its clock page is the page below (/proc/<pid>/maps names) */
     address_space_layout_t layout;
     address_space_limits_t limits;
     uint64_t               total_bytes;   /* Linux total_vm */
