@@ -1,10 +1,10 @@
 #include "compatibility/linux/process/task.h"
-#include "pipe.h"
-#include "file_lock.h"
-#include "file_permissions.h"
-#include "vfs/dentry.h"
+#include "compatibility/linux/file/pipe/pipe.h"
+#include "compatibility/linux/file/access/file_lock.h"
+#include "compatibility/linux/file/access/file_permissions.h"
+#include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define ANONYMOUS_FILE_PERMISSIONS    0600

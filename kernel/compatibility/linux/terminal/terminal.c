@@ -1,7 +1,7 @@
 #include "terminal.h"
 #include "compatibility/linux/process/task.h"
-#include "compatibility/linux/process/credentials.h"
-#include "mm/heap.h"
+#include "compatibility/linux/process/credentials/credentials.h"
+#include "mm/heap/heap.h"
 #include "vfs/vfs.h"
 
 #define BUFFER_MASK        (TERMINAL_BUFFER_SIZE - 1)

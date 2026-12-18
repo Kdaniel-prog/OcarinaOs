@@ -1,11 +1,11 @@
 /* kernel/hal/platform/cpu_power/cpu_frequency_drivers.c — Intel HWP, AMD CPPC MSRs, ACPI _CPC and _PSS backends (Intel SDM vol. 3 section 15.4, ACPI 6.5 section 8.4.6-8.4.7). */
 #include "cpu_frequency.h"
-#include "hal/platform/acpi/acpi_interpreter.h"
-#include "hal/platform/acpi/acpi_processor.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
+#include "hal/platform/acpi/devices/acpi_processor.h"
 #include "hal/cpu/msr.h"
-#include "hal/cpu/per_cpu.h"
+#include "hal/cpu/smp/per_cpu.h"
 #include "hal/cpu/port_io.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include <uacpi/acpi.h>
 #include <uacpi/notify.h>
 #include <uacpi/uacpi.h>

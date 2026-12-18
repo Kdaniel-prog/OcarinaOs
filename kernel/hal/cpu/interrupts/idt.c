@@ -3,12 +3,12 @@
 #include "hal/cpu/spinlock.h"
 #include "exception_table.h"
 #include "hal/cpu/gdt.h"
-#include "hal/cpu/smp.h"
-#include "core/panic.h"
-#include "mm/kernel_stack.h"
+#include "hal/cpu/smp/smp.h"
+#include "core/panic/panic.h"
+#include "mm/virtual/kernel_stack.h"
 #include "lib/crypto/random.h"
 #include "hal/platform/serial.h"
-#include "core/panic.h"
+#include "core/panic/panic.h"
 #include <stdint.h>
 #include <stddef.h>
 

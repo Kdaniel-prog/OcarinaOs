@@ -1,7 +1,7 @@
 /* kernel/hal/platform/acpi/acpi_events.c — ACPI fixed events, GPEs, the power and sleep buttons and the lid as evdev devices (see docs/drivers/platform.md). */
-#include "acpi_interpreter.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 #include "hal/platform/serial.h"
-#include "drivers/input/evdev.h"
+#include "drivers/input/evdev/evdev.h"
 #include "power/system_power.h"
 #include <uacpi/acpi.h>
 #include <uacpi/event.h>

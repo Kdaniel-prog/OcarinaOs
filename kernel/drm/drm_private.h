@@ -3,9 +3,9 @@
 #include <stdint.h>
 #include "vfs/vfs.h"
 #include "lib/data_structures/id_table.h"
-#include "lib/sleep_lock.h"
+#include "lib/locks/sleep_lock.h"
 #include "drm_uapi.h"
-#include "mm/page_runs.h"
+#include "mm/physical/page_runs.h"
 #include "device/device.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "compatibility/linux/process/wait.h"

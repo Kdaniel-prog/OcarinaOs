@@ -1,7 +1,7 @@
 /* kernel/lib/ubsan.c — runtime of GCC -fsanitize=undefined: one "[UBSAN] <kind> at <file>:<line>" line per site, then execution continues (docs/testing.md). */
 #include <stdint.h>
 #include "hal/platform/serial.h"
-#include "core/panic.h"
+#include "core/panic/panic.h"
 
 #define REPORTED_BIT 0x80000000u   /* set in the site's column once it is printed, like Linux lib/ubsan.c */
 

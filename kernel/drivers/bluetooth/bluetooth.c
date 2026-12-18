@@ -3,7 +3,7 @@
 #include "hal/bus/pci.h"
 #include "drivers/usb/usb.h"
 #include "hal/platform/serial.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define USB_CLASS_WIRELESS_CONTROLLER    0xE0
 #define USB_SUBCLASS_RADIO_FREQUENCY     0x01

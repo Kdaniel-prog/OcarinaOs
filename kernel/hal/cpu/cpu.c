@@ -1,6 +1,6 @@
 /* kernel/hal/cpu/cpu.c — per-CPU setup shared by the bootstrap CPU and every application processor (see docs/kernel/scheduler.md). */
 #include "cpu.h"
-#include "per_cpu.h"
+#include "hal/cpu/smp/per_cpu.h"
 #include "gdt.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "msr.h"

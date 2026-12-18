@@ -5,14 +5,14 @@
 #include "utilization.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"
-#include "hal/cpu/per_cpu.h"
+#include "hal/cpu/smp/per_cpu.h"
 #include "hal/cpu/gdt.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/interrupts/local_apic.h"
 #include "hal/cpu/msr.h"
-#include "hal/cpu/cpu_idle.h"
-#include "mm/vmm.h"
-#include "mm/heap.h"
+#include "hal/cpu/power/cpu_idle.h"
+#include "mm/virtual/vmm.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define NICE_0_WEIGHT                  1024

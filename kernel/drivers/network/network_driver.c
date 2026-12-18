@@ -2,7 +2,7 @@
 #include "network_driver.h"
 #include "net/core/network_interface.h"
 #include "hal/platform/serial.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include <stddef.h>
 
 #define PAGE_SIZE       4096

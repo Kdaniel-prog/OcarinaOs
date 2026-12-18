@@ -1,7 +1,7 @@
 /* kernel/drivers/usb/usb_hub.c — USB 2 and USB 3 hubs: port power, status changes, reset and child enumeration (see docs/drivers/usb.md). */
 #include "usb_hub.h"
 #include "hal/platform/serial.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define USB_CLASS_HUB                9
 #define HUB_PROTOCOL_MULTIPLE_TT     2

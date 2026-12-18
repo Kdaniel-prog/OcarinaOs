@@ -2,7 +2,7 @@
 #include "timer.h"
 #include "sched.h"
 #include "hal/cpu/interrupts/idt.h"
-#include "hal/cpu/per_cpu.h"
+#include "hal/cpu/smp/per_cpu.h"
 #include "hal/cpu/spinlock.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>

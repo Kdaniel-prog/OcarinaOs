@@ -1,7 +1,7 @@
 /* kernel/net/tcp/tcp_ranges.c — sorted sets of disjoint sequence ranges, binary searched (see docs/kernel/network-stack.md, "TCP"). */
 #include "tcp_ranges.h"
 #include "net/core/net.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 static int before(uint32_t first, uint32_t second) { return (int32_t)(first - second) < 0; }
 

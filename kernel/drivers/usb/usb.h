@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#include "xhci.h"
+#include "drivers/usb/host/xhci.h"
 #include "device/device.h"
 
 #define USB_DESCRIPTOR_DEVICE          1

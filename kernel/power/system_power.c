@@ -1,19 +1,19 @@
 /* kernel/power/system_power.c — orderly power-off, restart and halt, the kernel half of reboot(2) (see docs/drivers/platform.md, "Shutdown and reboot"). */
 #include "system_power.h"
 #include "core/kernel_services.h"
-#include "core/log.h"
+#include "core/log/log.h"
 #include "sched/sched.h"
 #include "vfs/vfs.h"
 #include "block/block.h"
 #include "device/device.h"
 #include "compatibility/linux/process/task.h"
 #include "net/core/net.h"
-#include "hal/platform/acpi/acpi_interpreter.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 #include "hal/platform/firmware.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"
 #include "hal/cpu/port_io.h"
-#include "hal/cpu/smp.h"
+#include "hal/cpu/smp/smp.h"
 
 #define REBOOT_CPU_MASK                  1ull     /* Linux reboot_cpu: the bootstrap CPU */
 #define KEYBOARD_CONTROLLER_STATUS_PORT  0x64

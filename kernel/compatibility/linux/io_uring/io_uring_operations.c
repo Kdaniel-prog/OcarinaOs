@@ -1,8 +1,8 @@
 /* kernel/compatibility/linux/io_uring/io_uring_operations.c — the io_uring operations (Linux io_uring/rw.c, net.c, poll.c, timeout.c, ...); see docs/kernel/linux-abi.md. */
 #include "io_uring_private.h"
 #include "compatibility/linux/network/socket.h"
-#include "mm/heap.h"
-#include "mm/user_memory.h"
+#include "mm/heap/heap.h"
+#include "mm/virtual/user_memory.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 

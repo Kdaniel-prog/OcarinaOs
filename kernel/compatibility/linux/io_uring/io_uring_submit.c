@@ -1,6 +1,6 @@
 /* kernel/compatibility/linux/io_uring/io_uring_submit.c — io_uring submission, links, drain, completion and cancel (Linux io_uring.c, cancel.c). */
 #include "io_uring_private.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define SUPPORTED_ENTRY_FLAGS (IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_ASYNC | \

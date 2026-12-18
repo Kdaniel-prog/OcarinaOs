@@ -6,34 +6,34 @@ Roadmap track E1 (tickets NET-1 to NET-5 and NET-7 in [backlog.md](../backlog.md
 ## Layers
 ```
 kernel/compatibility/linux/network/socket_syscalls.c   socket(), bind(), sendmsg(), ... generic dispatch to a socket family
-kernel/compatibility/linux/network/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
-kernel/compatibility/linux/network/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
+kernel/compatibility/linux/network/inet/inet_socket.c       AF_INET and AF_INET6 datagram families (UDP, raw), shared SOL_SOCKET/SOL_IP/SOL_IPV6 options
+kernel/compatibility/linux/network/inet/tcp_socket.c        AF_INET and AF_INET6 stream families (TCP options, poll, blocking rules)
 kernel/compatibility/linux/network/network_ioctl.c     SIOCGIF* / SIOCSIF* interface ioctls
-kernel/compatibility/linux/network/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
-kernel/compatibility/linux/network/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
-kernel/compatibility/linux/network/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
+kernel/compatibility/linux/network/netlink/netlink_socket.c    AF_NETLINK: rtnetlink requests, dumps and notifications, uevent and generic sockets
+kernel/compatibility/linux/network/netlink/rtnetlink_ipv6.c    rtnetlink IPv6 address and route messages and requests
+kernel/compatibility/linux/network/netlink/generic_netlink.c   NETLINK_GENERIC family registry and the nlctrl controller
 kernel/net/tcp/tcp.c             TCP (RFC 9293) state machine, timers, options, SACK recovery
-kernel/net/tcp/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
+kernel/net/tcp/congestion/tcp_cubic.c       CUBIC congestion avoidance (RFC 9438)
 kernel/net/tcp/tcp_ranges.c      sequence range sets: out-of-order data and the SACK scoreboard
 kernel/net/filter/firewall.c       packet filter chains at ingress, local in, forward and local out
-kernel/net/filter/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
-kernel/compatibility/linux/network/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
+kernel/net/filter/conntrack/conntrack.c      connection tracking (5-tuple hash, TCP progress, Linux timeouts)
+kernel/compatibility/linux/network/netlink/firewall_netlink.c  ocarina_fw generic netlink family: rules and policies
 kernel/net/udp/udp.c             UDP port table, datagram queues
 kernel/net/ip/ip.c             the IP layer as transports see it: either version, IPv4 addresses mapped
 kernel/net/ip/raw.c            raw IPv4 and IPv6 sockets (ping, ping6)
-kernel/net/ipv4/icmp.c           echo, errors, error demultiplexing to UDP/TCP
-kernel/net/ipv6/icmpv6.c         ICMPv6 (RFC 4443): echo, rate-limited errors, Packet Too Big
+kernel/net/ipv4/icmp/icmp.c           echo, errors, error demultiplexing to UDP/TCP
+kernel/net/ipv6/icmpv6/icmpv6.c         ICMPv6 (RFC 4443): echo, rate-limited errors, Packet Too Big
 kernel/net/ipv4/ipv4.c           validation, routing, fragmentation
 kernel/net/ipv6/ipv6.c           extension-header walk, fragmentation, source selection hook
 kernel/net/ip/reassembly.c     fragment queues shared by IPv4 and IPv6
 kernel/net/ip/route.c          IPv4 routing table, path MTU cache of both versions
 kernel/net/ipv6/ipv6_route.c     IPv6 routing table
-kernel/net/core/neighbour.c      ARP, NDP resolution and the neighbour cache of both versions
-kernel/net/ipv6/ndp.c            neighbour discovery (RFC 4861) and the MLDv2 minimum
-kernel/net/ipv6/addrconf.c       IPv6 addresses: SLAAC, RFC 7217 and RFC 8981 identifiers, DAD, RFC 6724 source selection
-kernel/net/ipv4/dhcp.c           DHCP client per interface
-kernel/net/ipv6/dhcpv6.c         DHCPv6 client per interface (RFC 8415)
-kernel/net/core/resolver.c       /etc/resolv.conf from DHCP, DHCPv6 and router advertisements
+kernel/net/core/neighbour/neighbour.c      ARP, NDP resolution and the neighbour cache of both versions
+kernel/net/ipv6/icmpv6/ndp.c            neighbour discovery (RFC 4861) and the MLDv2 minimum
+kernel/net/ipv6/addrconf/addrconf.c       IPv6 addresses: SLAAC, RFC 7217 and RFC 8981 identifiers, DAD, RFC 6724 source selection
+kernel/net/ipv4/dhcp/dhcp.c           DHCP client per interface
+kernel/net/ipv6/dhcpv6/dhcpv6.c         DHCPv6 client per interface (RFC 8415)
+kernel/net/dns/resolver.c       /etc/resolv.conf from DHCP, DHCPv6 and router advertisements
 kernel/net/core/network_procfs.c /proc/net/if_inet6, /proc/net/ipv6_route, IPv6 sysctls
 kernel/net/core/net.c            Ethernet input, network thread, link changes
 kernel/net/core/network_interface.c  interfaces (lo + drivers), ifindexes, deferred frame queue
@@ -247,7 +247,7 @@ The default rules make the host deny inbound traffic and allow replies. Input, w
 
 Forward has policy drop. Ingress and output have policy accept.
 
-The rule API is the `ocarina_fw` generic netlink family (`kernel/compatibility/linux/network/firewall_netlink.c`, registered when the first
+The rule API is the `ocarina_fw` generic netlink family (`kernel/compatibility/linux/network/netlink/firewall_netlink.c`, registered when the first
 `NETLINK_GENERIC` socket opens). Its commands:
 - `GET`: a dump, flow-controlled like every netlink dump. Each chain sends one `SET_POLICY` message, then a `NEW_RULE`
   message per rule with its handle and counters.

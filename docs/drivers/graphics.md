@@ -6,7 +6,7 @@
 This live image mounts the Mesa runtime as boot modules. Safe mode, recovery and the standard installer
 keep the minimal runtime. The package builder uses Ubuntu x86-64 packages cached by apt.
 
-VirtIO-GPU has first priority. Without it, `kernel/drm/drm_firmware.c` uses the 32-bit boot framebuffer
+VirtIO-GPU has first priority. Without it, `kernel/drm/mode_setting/drm_firmware.c` uses the 32-bit boot framebuffer
 as one fixed-mode DRM card. A KMS client can allocate GEM dumb buffers, map them, set the CRTC and
 flip pages. DIRTYFB copies only visible damaged rows across scatter-gather runs. Closing the active
 framebuffer restores the saved console. Legacy flips are immediate CPU copies; nonblocking atomic commits wait
@@ -148,7 +148,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   disabled (Linux fbdev restore). The small struct itself stays until the objects it created are gone, because they
   are charged to it.
 - **GEM objects** are zeroed guest pages in scatter-gather runs of up to 2 MiB (halved when memory is fragmented,
-  `kernel/mm/page_runs.c`, like a Linux `sg_table`: the runs live in page-sized chunks and a binary search finds the run
+  `kernel/mm/physical/page_runs.c`, like a Linux `sg_table`: the runs live in page-sized chunks and a binary search finds the run
   of a page) plus one host resource; `mmap` maps them page by page, only `MAP_SHARED` and never past the object's size (`EINVAL`), with a reference count:
   every handle, framebuffer, dma-buf file, mapping and running ioctl holds one. Host blobs (`BLOB_MEM_HOST3D`) have no
   guest pages; a mappable one gets a range in the host-visible region from `kernel/lib/data_structures/range_allocator.c` (holes in an
@@ -192,7 +192,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
 libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
 - `card0` and `renderD128` report `st_rdev` 226:0 and 226:128 (`vnode_t.represented_device`, Linux's
   `new_encode_dev` packing; `stat` and `statx` fill it).
-- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/pseudo_filesystems/sysfs.c` ([../filesystems.md](../kernel/filesystems.md#sysfs)):
+- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/pseudo_filesystems/sysfs/sysfs.c` ([../filesystems.md](../kernel/filesystems.md#sysfs)):
   the PCI function `/sys/devices/pci0000:00/0000:BB:DD.F` (`vendor`, `device`, `subsystem_*`, `revision`, `class`,
   `uevent`, `driver` → `virtio-pci`, `subsystem` → `/sys/bus/pci`), its child `virtio0` (bus `virtio`, driver
   `virtio_gpu`) and `virtio0/drm/{card0,renderD128}` with `dev`, `uevent`, `device` and `subsystem`, plus the links

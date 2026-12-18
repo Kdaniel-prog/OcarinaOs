@@ -1,7 +1,7 @@
 #include "compatibility/linux/process/task.h"
-#include "mm/pmm.h"
-#include "vfs/pseudo_filesystems/devfs.h"
-#include "vfs/pseudo_filesystems/ramfs.h"
+#include "mm/physical/pmm.h"
+#include "vfs/pseudo_filesystems/devfs/devfs.h"
+#include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "lib/crypto/random.h"
 #include <stddef.h>
 

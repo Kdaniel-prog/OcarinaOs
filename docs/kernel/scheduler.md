@@ -5,7 +5,7 @@ without a periodic tick, and the lock order. Code: `kernel/sched/` (scheduler, k
 tree), `kernel/hal/cpu/` (per-CPU setup, SMP bring-up, LAPIC, TLB shootdown), `kernel/hal/platform/` (clock, PIT, HPET, CMOS RTC).
 
 ## Per-CPU state
-Every CPU has a `per_cpu_t` (`kernel/hal/cpu/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
+Every CPU has a `per_cpu_t` (`kernel/hal/cpu/smp/per_cpu.h`) in `per_cpu_blocks[]`, reached through `MSR_GS_BASE` (kernel) and
 `swapgs` on every ring-3 entry and exit. It holds the syscall stack slots, the current thread, the reschedule flag, the
 idle flag and the active page map. `cpu_initialize_current(index)` (`kernel/hal/cpu/cpu.c`) does the same setup on the
 bootstrap CPU and on every application processor (AP): EFER.SCE/NXE, CR4.OSFXSR, its own GDT + TSS, the IDT, GS base,
@@ -15,7 +15,7 @@ interrupt stacks (IST 1-3, guarded kernel stacks) for #DF, NMI and #MC, see [ker
 are set by `local_apic_initialize_application_processor()` and the LAPIC timer by
 `system_timer_initialize_application_processor()`.
 
-APs are started by Limine (`kernel/hal/cpu/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
+APs are started by Limine (`kernel/hal/cpu/smp/smp.c`). Each AP runs the per-CPU setup, sets its bit in `per_cpu_online_mask`,
 sends the bootstrap CPU a reschedule IPI and enters `sched_idle()`. The bootstrap CPU waits in `hlt` (woken by those
 IPIs or a 1 s one-shot timer) and prints `[SMP] N CPUs online, threads run on all of them`.
 
@@ -166,7 +166,7 @@ and 300 s averages are updated lazily on read in 2 s periods (Linux `calc_avgs`,
 - `sched_setaffinity` / `sched_getaffinity` use a real 64-CPU mask (`thread->affinity_mask`). A running thread that
   loses its CPU migrates at its next switch (`migrate_after_switch`).
 
-- **cpuset** (cgroup v2 controller, `kernel/compatibility/linux/cgroup/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
+- **cpuset** (cgroup v2 controller, `kernel/compatibility/linux/cgroup/controllers/cgroup_cpuset.c`): a thread has two masks, `affinity_mask` (what
   `sched_setaffinity` set) and `cpuset_mask` (`cpuset.cpus.effective` of its cgroup, set by `sched_set_cpuset` when the thread
   starts, its process migrates or the effective CPUs change). It may run where both agree (`sched_thread_cpus`);
   `sched_getaffinity` reports that, and `sched_setaffinity` is `EINVAL` when the mask names no CPU of the cpuset. The
@@ -213,7 +213,7 @@ thread resumes with its own interrupt flag; new threads start with interrupts of
 `[SCHED] self-test: interrupt flag kept per thread across context switches`. The old virtio-gpu workaround for the
 leaked flag is gone. virtio-gpu commands now sleep on the queue interrupt, with up to 16 commands in flight (see below).
 
-## TLB shootdown (`kernel/hal/cpu/tlb.c`)
+## TLB shootdown (`kernel/hal/cpu/smp/tlb.c`)
 `tlb_shootdown_range(pagemap, start, end)` flushes the range locally if the page map is active, then sends vector 0xF2 to
 every other online CPU that is not idle and spins until each has flushed (only if its CR3 matches): `invlpg` per page up
 to 33 pages, a CR3 reload above that (Linux `tlb_single_page_flush_ceiling`). Idle CPUs run
@@ -260,7 +260,7 @@ arm the thread's own `sleep_timer`, so they wake within the timer interrupt late
 stops from C2 on (Linux `lapic_timer_check_state`), so the idle driver drops those states; an HPET broadcast timer
 would bring them back (not done yet). The boot line reports which case applies.
 
-### Idle states (`kernel/hal/cpu/cpu_idle.c`, `kernel/hal/platform/acpi/acpi_processor.c`)
+### Idle states (`kernel/hal/cpu/power/cpu_idle.c`, `kernel/hal/platform/acpi/devices/acpi_processor.c`)
 Like Linux `acpi_idle`, the states come from ACPI:
 - At boot every processor object (`Processor` or `ACPI0007`) gets the OS capabilities through `_OSC` (processor UUID
   `4077A616-...`), else `_PDC`: Linux's `arch_acpi_set_proc_cap_bits` (SMP C-states, FFH C1 and C2/C3 when MWAIT
@@ -303,7 +303,7 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
-   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/read_write_lock.h`; one space at a time, except
+   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
    lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
@@ -338,7 +338,7 @@ For resume, `system_timer_resynchronize()` runs on the bootstrap CPU first, then
 - Utilization is not frequency-invariant (no APERF/MPERF scaling) and is per CPU, not per task: a thread that migrates
   does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
-  buffers have their own sleeping locks (`kernel/lib/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
+  buffers have their own sleeping locks (`kernel/lib/locks/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
   for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
   volume lock, never the other way round). The dentry cache relies on the kernel lock and restarts its scans after anything that may sleep; the page cache uses a spinlock. virtio-gpu commands sleep on the
   queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the

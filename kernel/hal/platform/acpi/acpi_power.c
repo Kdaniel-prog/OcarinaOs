@@ -1,7 +1,7 @@
 /* kernel/hal/platform/acpi/acpi_power.c — ACPI power-off (_PTS, S5) and the FADT reset register through uACPI (see docs/drivers/platform.md). */
-#include "acpi_interpreter.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 #include "hal/platform/serial.h"
-#include "core/log.h"
+#include "core/log/log.h"
 #include <uacpi/sleep.h>
 
 static int power_off_prepared;

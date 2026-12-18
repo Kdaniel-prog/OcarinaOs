@@ -1,7 +1,7 @@
 /* kernel/compatibility/linux/system/umip.c — SGDT/SIDT return dummy tables and SMSW a fixed CR0 like Linux, so Wine games keep working with UMIP on. */
 #include "umip.h"
 #include "hal/cpu/msr.h"
-#include "mm/user_memory.h"
+#include "mm/virtual/user_memory.h"
 
 #define INSTRUCTION_MAXIMUM_BYTES 15
 #define UMIP_DUMMY_GDT_BASE       0xFFFFFFFFFFFE0000ULL

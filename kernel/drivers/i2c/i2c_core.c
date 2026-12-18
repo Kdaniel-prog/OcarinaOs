@@ -1,8 +1,8 @@
 /* kernel/drivers/i2c/i2c_core.c — the i2c bus in the driver model: adapters, ACPI clients and transfer checks (see docs/drivers/i2c.md). */
 #include "i2c_acpi.h"
-#include "i2c_hid.h"
-#include "hal/platform/acpi/acpi_interpreter.h"
-#include "mm/heap.h"
+#include "drivers/i2c/hid/i2c_hid.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
+#include "mm/heap/heap.h"
 #include "lib/data_structures/id_table.h"
 #include "lib/text/text.h"
 #include "compatibility/linux/linux_uapi.h"

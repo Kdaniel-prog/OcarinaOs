@@ -1,6 +1,6 @@
 /* kernel/mm/reclaim/pressure.c — memory pressure stall information like Linux PSI, averaged lazily so idle costs nothing. */
 #include "pressure.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include "hal/cpu/spinlock.h"
 #include "hal/platform/time/system_timer.h"
 #include "sched/sched.h"

@@ -168,7 +168,7 @@ include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
 # Static analysis with a 0-new-warnings ratchet (docs/testing.md, "Static analysis"): make analyze, make analyze-update rewrites the baselines.
 ANALYZE_COMMAND = python3 tools/analyze/analyze.py --kernel-sources $(C_SRCS) kernel/lib/ubsan.c \
     --kernel-flags "$(CFLAGS) -DMEMORY_TAG=MEMORY_TAG_KERNEL" \
-    --user-flags "$(UCFLAGS) -Ikernel/drm -Ikernel/drivers/audio" \
+    --user-flags "$(UCFLAGS) -Ikernel/drm -Ikernel/drivers/audio/alsa" \
     --wayland-flags "$(TOOLKIT_CFLAGS) $(shell pkg-config --cflags $(WAYLAND_COMPOSITOR_PACKAGES) $(TOOLKIT_PACKAGES))" \
     --wayland-sources $(WAYLAND_COMPOSITOR_SOURCES) $(ICON_SOURCE) $(TOOLKIT_SOURCES) $(SETUP_SOURCES) distribution/userspace/wayland_test/wayland_test.c
 

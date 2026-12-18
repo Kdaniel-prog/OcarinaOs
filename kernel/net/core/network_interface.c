@@ -1,13 +1,13 @@
 /* kernel/net/core/network_interface.c — interface registry, loopback, transmit/receive dispatch and link state (see docs/drivers/network.md). */
 #include "network_interface.h"
 #include "net/ip/route.h"
-#include "net/ipv4/dhcp.h"
-#include "net/ipv6/addrconf.h"
-#include "resolver.h"
-#include "neighbour.h"
+#include "net/ipv4/dhcp/dhcp.h"
+#include "net/ipv6/addrconf/addrconf.h"
+#include "net/dns/resolver.h"
+#include "net/core/neighbour/neighbour.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "hal/platform/serial.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define IFA_F_PERMANENT   0x80

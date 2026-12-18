@@ -1,11 +1,11 @@
 #include "fd.h"
-#include "file_lock.h"
-#include "vfs/dentry.h"
+#include "compatibility/linux/file/access/file_lock.h"
+#include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
-#include "core/console.h"
-#include "mm/heap.h"
+#include "core/log/console.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 
@@ -34,7 +34,7 @@ void open_file_release(open_file_t *file) {
     kfree(file);
 }
 
-/* ── Console: stdin/stdout/stderr on the system console (kernel/core/console.c) ── */
+/* ── Console: stdin/stdout/stderr on the system console (kernel/core/log/console.c) ── */
 
 /* End of file until the recovery console attaches the keyboard; then blocks like a terminal in raw mode. */
 static int64_t console_file_read(open_file_t *file, void *buffer, uint64_t count) {

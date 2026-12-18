@@ -1,6 +1,6 @@
 /* kernel/lib/data_structures/id_table.c — radix tree of 64-slot nodes with a "full" bitmap per node to find the lowest free id. */
 #include "id_table.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 #define SLOT_BITS     6

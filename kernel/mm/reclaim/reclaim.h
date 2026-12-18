@@ -1,7 +1,7 @@
 /* kernel/mm/reclaim/reclaim.h — watermarks, the reclaim thread and direct reclaim (see docs/kernel/memory.md, "Reclaim"). */
 #pragma once
 #include <stdint.h>
-#include "mm/memory_tag.h"
+#include "mm/heap/memory_tag.h"
 
 /* Whose pages a reclaim pass may take: one cgroup's subtree (group) or the whole system (NULL), keeping protected cgroups' pages. */
 #define RECLAIM_PROTECT_LOW 0    /* pages of a cgroup within memory.low or memory.min stay */

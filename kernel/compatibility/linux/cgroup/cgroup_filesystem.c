@@ -1,8 +1,8 @@
 /* kernel/compatibility/linux/cgroup/cgroup_filesystem.c — the cgroup2 filesystem at /sys/fs/cgroup and /proc/<pid>/cgroup; see docs/kernel/linux-abi.md ("cgroup v2"). */
 #include "cgroup_internal.h"
-#include "vfs/pseudo_filesystems/ramfs.h"
-#include "vfs/dentry.h"
-#include "mm/heap.h"
+#include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "vfs/cache/dentry.h"
+#include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
 
 #define DIRECTORY_PERMISSIONS  0755

@@ -2,8 +2,8 @@
 #include "virtio.h"
 #include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/poll.h"
-#include "mm/vmm.h"
-#include "mm/heap.h"
+#include "mm/virtual/vmm.h"
+#include "mm/heap/heap.h"
 #include "lib/memory.h"
 #include "hal/platform/serial.h"
 #include <stddef.h>

@@ -2,10 +2,10 @@
 #include "namespace.h"
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/file/fd.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include "lib/text/format.h"
 #include "lib/text/text.h"
-#include "vfs/dentry.h"
+#include "vfs/cache/dentry.h"
 
 #define NSFS_PERMISSIONS 0444
 #define LINK_CAPACITY    48

@@ -6,11 +6,11 @@ distribution/userspace/alsa_test/alsa_test.c|Using plain integer as NULL pointer
 distribution/userspace/alsa_test/alsa_test.c|symbol 'alsa_test_main' was not declared. Should it be static?
 distribution/userspace/drm_test/drm_test.c|symbol 'drm_test_main' was not declared. Should it be static?
 kernel/compatibility/linux/system/umip.c|cast truncates bits from constant value (80050033 becomes 33)
-kernel/core/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should it be static?
-kernel/core/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
-kernel/drivers/gpu/fb.c|no newline at end of file
-kernel/drivers/input/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
-kernel/drivers/input/kbd_layout.c|no newline at end of file
+kernel/core/panic/stack_protector.c|symbol '__stack_chk_fail' was not declared. Should it be static?
+kernel/core/panic/stack_protector.c|symbol '__stack_chk_guard' was not declared. Should it be static?
+kernel/drivers/gpu/framebuffer/fb.c|no newline at end of file
+kernel/drivers/input/ps2/kbd.c|cast truncates bits from constant value (ffffff7f becomes 7f)
+kernel/drivers/input/ps2/kbd_layout.c|no newline at end of file
 kernel/hal/cpu/interrupts/idt.c|symbol 'exception_dispatch' was not declared. Should it be static?
 kernel/hal/cpu/interrupts/idt.c|symbol 'interrupt_dispatch' was not declared. Should it be static?
 kernel/hal/cpu/msr.h|cast truncates bits from constant value (10000800000000 becomes 0)

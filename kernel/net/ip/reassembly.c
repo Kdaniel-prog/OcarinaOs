@@ -1,7 +1,7 @@
 /* kernel/net/ip/reassembly.c — fragment queues with a 30 s timeout and a memory limit; overlaps drop the datagram (see docs/kernel/network-stack.md). */
 #include "reassembly.h"
 #include "net/core/network_timer.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define REASSEMBLY_TIMEOUT          30000
 #define REASSEMBLY_QUEUES_MAXIMUM   64     /* bounded: lookups scan at most this many queues */

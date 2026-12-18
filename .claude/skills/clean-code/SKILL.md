@@ -59,10 +59,14 @@ Prefix public functions with their subsystem's full name: `virtual_filesystem_op
   does too much or the values belong together: split the function or pass one struct (`const framebuffer_rectangle_t *`).
   Aim for functions that fit on one screen (about 40 lines) and at most 3 levels of nesting; use early returns.
   External ABI signatures (syscalls, Linux shim callbacks, NT calls) are exempt because their shape is fixed.
-- **Folders by topic (owner, 2026-12-18).** One folder holds one subsystem or topic. A folder that passes about 20 files
-  or mixes topics is split into subfolders by logic (`compatibility/linux/process/`, `net/ipv6/`, `vfs/disk_filesystems/`);
-  a new file goes into its topic's folder, never dumped at the top. Includes: another folder's header by its path from
-  `kernel/` (`#include "mm/heap.h"`), the same folder's by name, never `../`. The kernel builds with `-Ikernel` only.
+- **One folder per logical element (owner, 2026-12-18).** One folder holds one subsystem or topic, and every logical
+  element inside it gets its own subfolder, at every depth: a protocol (`net/ipv4/dhcp/`, `net/ipv4/icmp/`), a driver
+  (`drivers/network/intel/e1000e/`, `drivers/storage/nvme/`), a filesystem (`vfs/disk_filesystems/fat/`), a feature with
+  its own files (`compatibility/linux/file/pipe/`, `mm/reclaim/swap/`). Only the core of the topic stays at the folder
+  top (`net/ipv4/ipv4.c`, `drivers/usb/usb.c`). Split as soon as a folder mixes elements, not only past about 20 files.
+  A new file goes into its element's folder (make one if it is new), never dumped at a parent. Userspace
+  (`distribution/`) and tools follow the same rule. The layout follows [docs/architecture.md](../../../docs/architecture.md). Includes: another folder's header by its path from
+  `kernel/` (`#include "mm/heap/heap.h"`), the same folder's by name, never `../`. The kernel builds with `-Ikernel` only.
 
 ## 5. Algorithms and data structures (owner, 2026-12-13)
 Always pick the best known algorithm and data structure for the job, and check this in every review.

@@ -1,8 +1,8 @@
 #include "compatibility/linux/process/task.h"
-#include "memory_reclaim.h"
-#include "vfs/pseudo_filesystems/ramfs.h"
-#include "mm/reclaim/swap.h"
-#include "mm/reclaim/swap_disk.h"
+#include "compatibility/linux/memory/reclaim/memory_reclaim.h"
+#include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "mm/reclaim/swap/swap.h"
+#include "mm/reclaim/swap/swap_disk.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)

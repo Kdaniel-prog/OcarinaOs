@@ -1,6 +1,6 @@
 /* Pin-sense injection for the driver's analog route selection. No physical codec required. */
 #include <assert.h>
-#include "drivers/audio/hda_route.c"
+#include "drivers/audio/hda/hda_route.c"
 
 static hda_widget_t pins[4];
 static uint32_t present;

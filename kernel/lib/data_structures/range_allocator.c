@@ -1,6 +1,6 @@
 /* kernel/lib/data_structures/range_allocator.c — holes in an augmented AVL tree; allocation takes the front of the lowest hole that fits. */
 #include "range_allocator.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 typedef struct {
     balanced_tree_node_t node;

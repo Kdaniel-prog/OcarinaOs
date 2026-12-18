@@ -46,6 +46,9 @@ Rules:
   userspace with systemd boots on the Ocarina kernel ([roadmap.md](roadmap.md#kernel-and-distributions-owner-2026-12-13)).
 - Keep the kernel and distribution in separate source trees. Host tools, tests, documentation
   and external dependencies stay at the repository root. Generated ISO paths are unchanged.
+- **One folder per logical element** (owner, 2026-12-18). Inside each subsystem folder below, every protocol, driver,
+  filesystem or feature with its own files has its own subfolder, at every depth (`kernel/net/ipv4/dhcp/`,
+  `kernel/drivers/network/intel/e1000e/`, `kernel/vfs/disk_filesystems/fat/`); only the subsystem's core stays at the top.
 
 ### Compatibility boundaries
 
@@ -78,7 +81,7 @@ The store, per-app permission prompts, Proton and Darling are planned components
 ## Key subsystems
 ### Kernel protection from user programs
 Kernel code never dereferences a user pointer: every personality copies user memory through `copy_from_user`,
-`copy_to_user` and friends (`kernel/mm/user_memory.h`), which turn faults into `-EFAULT` through an exception table.
+`copy_to_user` and friends (`kernel/mm/virtual/user_memory.h`), which turn faults into `-EFAULT` through an exception table.
 SMEP, SMAP and UMIP are on wherever the CPU has them, and every return to user mode checks the register state (in all
 personalities: Linux raises SIGSEGV, NT and Mach end the process).
 Kernel page tables are W^X with no user bit, user address spaces are randomized per exec, and kernel stacks have guard

@@ -1,14 +1,14 @@
 #include "address_space.h"
 #include "lib/crypto/random.h"
 #include "compatibility/linux/process/task.h"
-#include "mm/pmm.h"
-#include "mm/heap.h"
-#include "vfs/page_cache.h"
+#include "mm/physical/pmm.h"
+#include "mm/heap/heap.h"
+#include "vfs/cache/page_cache.h"
 #include "mm/reclaim/reclaim.h"
-#include "mm/page_owner.h"
+#include "mm/physical/page_owner.h"
 #include "mm/reclaim/overcommit.h"
-#include "mm/reclaim/swap.h"
-#include "hal/cpu/tlb.h"
+#include "mm/reclaim/swap/swap.h"
+#include "hal/cpu/smp/tlb.h"
 #include <stddef.h>
 
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */

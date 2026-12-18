@@ -5,9 +5,9 @@
 #include "hal/platform/acpi/acpi.h"
 #include "hal/platform/serial.h"
 #include "hal/platform/io_apic.h"
-#include "hal/platform/acpi/acpi_interpreter.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 #include "hal/platform/time/system_timer.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include "sched/sched.h"
 #include <stddef.h>
 

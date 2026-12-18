@@ -1,10 +1,10 @@
 /* kernel/drivers/gpu/gpu_identification.c — which display adapters are present and who drives them (see docs/drivers/gpu-testing.md). */
 #include "gpu_identification.h"
-#include "fb.h"
+#include "drivers/gpu/framebuffer/fb.h"
 #include "drivers/gpu/virtio/virtio_gpu.h"
 #include "hal/platform/serial.h"
 #include "lib/text/text.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 #include <stddef.h>
 
 #define GPU_LOG_LINE_CAPACITY    192

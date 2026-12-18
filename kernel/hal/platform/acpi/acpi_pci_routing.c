@@ -1,5 +1,5 @@
 /* kernel/hal/platform/acpi/acpi_pci_routing.c — PCI INTx pin to IOAPIC input through the ACPI _PRT tables and interrupt link devices (see docs/drivers/platform.md). */
-#include "acpi_interpreter.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 #include <uacpi/acpi.h>
 #include <uacpi/namespace.h>
 #include <uacpi/resources.h>

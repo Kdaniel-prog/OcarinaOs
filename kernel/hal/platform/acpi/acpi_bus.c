@@ -1,6 +1,6 @@
 /* kernel/hal/platform/acpi/acpi_bus.c — the acpi bus in the driver model: namespace devices with a _HID, matched on IDs (drivers/acpi/scan.c names). */
 #include "acpi_bus.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 #include "lib/memory.h"
 #include "hal/platform/serial.h"
 #include <uacpi/namespace.h>

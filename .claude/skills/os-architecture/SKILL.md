@@ -31,13 +31,17 @@ Read these before you design anything:
 8. **Every CPU works at once.** New kernel code takes its own fine-grained lock (or none), never the global kernel lock;
    the lock is being removed (KLOCK-1 in `docs/kernel/scheduler.md`).
 9. **Resource budget:** idle means no work. Use wait queues, `hlt` and damage-based redraw. Allocate lazily and share pages.
+10. **One folder per logical element (owner, 2026-12-18).** Every protocol, driver, filesystem or feature gets its own
+   folder inside its subsystem's folder, at every depth (`kernel/net/ipv4/dhcp/`, `kernel/drivers/network/intel/e1000e/`);
+   only the subsystem's core stays at the top. See the `clean-code` skill, section 4.
 
 ## When adding something
 | Adding | Location | Also do |
 |--------|----------|---------|
-| Linux syscall | `kernel/compatibility/linux/<area>/` (process, memory, file, network, …) | match man page semantics and errno; test with a static test ELF |
-| Driver | `kernel/drivers/<class>/` (gpu, input, usb, storage, audio, network, …) | expose it through a Linux-compatible `/dev` node |
-| Filesystem | `kernel/vfs/disk_filesystems/` or `kernel/vfs/pseudo_filesystems/` | Rust preferred for new parsers (`docs/research/language-choice.md`) |
+| Linux syscall | `kernel/compatibility/linux/<area>/<element>/` (process/credentials, file/pipe, network/unix, …) | match man page semantics and errno; test with a static test ELF |
+| Driver | `kernel/drivers/<class>/<driver>/` (`storage/nvme/`, `network/intel/igc/`, `usb/hid/`, …) | expose it through a Linux-compatible `/dev` node |
+| Filesystem | `kernel/vfs/disk_filesystems/<name>/` or `kernel/vfs/pseudo_filesystems/<name>/` | Rust preferred for new parsers (`docs/research/language-choice.md`) |
+| Network protocol | `kernel/net/<family>/<protocol>/` (`ipv4/dhcp/`, `ipv6/icmpv6/`) | RFC behaviour, a smoke-test check |
 | Shell app / UI component | `distribution/desktop/shell/<app>/` | follow `docs/desktop/ui-design.md` tokens, Wayland client |
 | Design change | update `docs/architecture.md` or `docs/desktop/ui-design.md` **first**, then the code |
 

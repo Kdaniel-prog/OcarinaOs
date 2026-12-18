@@ -372,7 +372,7 @@ recovery_keystrokes() {
     done
 }
 
-PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic.c, as red green blue
+PANIC_BACKGROUND_COLOR="43 0 0"   # PANIC_BACKGROUND_COLOR in kernel/core/panic/panic.c, as red green blue
 
 # expect_panic_screen <PPM screendump> <test name>: the top-left pixel has the panic colour and text was drawn.
 expect_panic_screen() {

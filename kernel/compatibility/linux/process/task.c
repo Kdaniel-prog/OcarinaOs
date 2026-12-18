@@ -1,15 +1,15 @@
 #include "task.h"
 #include "compatibility/linux/io_uring/io_uring.h"
-#include "compatibility/linux/memory/out_of_memory.h"
+#include "compatibility/linux/memory/reclaim/out_of_memory.h"
 #include "compatibility/linux/cgroup/cgroup.h"
-#include "compatibility/linux/signal/signalfd.h"
+#include "compatibility/linux/signal/signalfd/signalfd.h"
 #include "compatibility/linux/terminal/terminal.h"
-#include "user_counts.h"
+#include "compatibility/linux/process/credentials/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
 #include "hal/platform/time/system_timer.h"
-#include "mm/heap.h"
-#include "vfs/dentry.h"
+#include "mm/heap/heap.h"
+#include "vfs/cache/dentry.h"
 #include <stddef.h>
 
 #define DEFAULT_UMASK 022

@@ -5,7 +5,7 @@
 #include "hal/cpu/port_io.h"
 #include "hal/cpu/interrupts/local_apic.h"
 #include "hal/cpu/spinlock.h"
-#include "mm/vmm.h"
+#include "mm/virtual/vmm.h"
 
 #define IO_APIC_REGISTER_SELECT     0x00
 #define IO_APIC_REGISTER_WINDOW     0x10

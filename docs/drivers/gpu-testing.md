@@ -1,7 +1,7 @@
 # GPU testing: QEMU profiles, synthetic devices, VFIO passthrough and bare metal
 
 Code: `kernel/drivers/gpu/gpu_identification.c` (adapters, vendor profiles, device-ID table, `[GPU]` boot lines),
-`kernel/drivers/gpu/gpu_self_test.c` (the per-adapter checks), `kernel/drivers/gpu/gpu_synthetic_test.c` (QEMU `edu`
+`kernel/drivers/gpu/self_test/gpu_self_test.c` (the per-adapter checks), `kernel/drivers/gpu/self_test/gpu_synthetic_test.c` (QEMU `edu`
 and `ivshmem`), `tools/gpu/qemu_gpu.sh` (QEMU machines), `tools/gpu/vfio_bind.sh` (host binding),
 `tools/test/graphics/gpu_test.sh` (the suite). Driver side: [graphics.md](graphics.md); PCI helpers: [platform.md](platform.md#pci-configuration-access-kernelhalbuspcic).
 

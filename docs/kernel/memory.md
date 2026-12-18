@@ -130,7 +130,7 @@ map their pages owned too, so `vmm_release_user_pagemap` frees the user half of 
   read-only and copy-on-write: boot modules (glibc in `/lib`, no reference needed, they live forever), ramfs pages, or
   the page cache for ext4 and FAT. So each library page exists once however many processes map it. The partial last
   page of a segment (file data followed by zeroed `.bss`) is still a private copy.
-- **Page cache** (`kernel/vfs/page_cache.c`): each vnode indexes its cached pages with a radix tree of 64-slot
+- **Page cache** (`kernel/vfs/cache/page_cache.c`): each vnode indexes its cached pages with a radix tree of 64-slot
   nodes and a present bitmap per node (like Linux's xarray). A file with only page 0 cached needs no node, and the
   tree shrinks when its upper levels hold only slot 0. Lookup costs O(tree height); truncate and eviction visit only
   the cached pages inside the range (`tree_next` finds the next one by bitmap). Dirty pages sit on a global list for
@@ -165,7 +165,7 @@ current), a metadata buffer cache, readahead and a writeback thread.
   still uses goes back to the active list, a dirty one waits for write-back. A file read once never displaces pages in
   use.
 - **Mapped and anonymous pages: a clock over the page tables.** There is no reverse map. The Linux personality's
-  scanner (`kernel/compatibility/linux/memory/memory_reclaim.c`) walks the address spaces one after another from a cursor
+  scanner (`kernel/compatibility/linux/memory/reclaim/memory_reclaim.c`) walks the address spaces one after another from a cursor
   (`address_space_reclaim`); the CPU's accessed bit is the second chance: set means used since the last pass (cleared,
   no TLB flush needed on x86), clear means cold. These two generations are the active/inactive split for anonymous
   pages, as in MGLRU's page-table walk. Cold `MADV_FREE` pages that are still clean are freed; cold mapped file pages
@@ -189,7 +189,7 @@ MEM-4, like Linux:
   `/proc/sys/vm/overcommit_memory` picks the policy: 0 (default, heuristic) refuses only one request larger than RAM
   plus swap, 1 allows everything, 2 keeps `Committed_AS` under `CommitLimit` = swap + RAM × `overcommit_ratio` %
   (`/proc/sys/vm/overcommit_ratio`, default 50) and ignores `MAP_NORESERVE`. Both values are in `/proc/meminfo`.
-- **OOM killer** (`kernel/compatibility/linux/memory/out_of_memory.c`): when an allocation still fails after direct reclaim,
+- **OOM killer** (`kernel/compatibility/linux/memory/reclaim/out_of_memory.c`): when an allocation still fails after direct reclaim,
   `page_allocate_reclaiming` calls the handler (up to 4 times). It picks the process with the highest badness
   (resident + swapped + page-table pages, plus `oom_score_adj` per mille of RAM; -1000 is never chosen), sends it
   SIGKILL, logs `[OOM] Out of memory: killed process <pid> (<name>) …` and waits (at most 1 s, on a wait queue)
@@ -208,9 +208,9 @@ MEM-4, like Linux:
 
 ## Memory cgroups
 
-The cgroup v2 memory controller (`kernel/compatibility/linux/cgroup/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
+The cgroup v2 memory controller (`kernel/compatibility/linux/cgroup/controllers/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
 every user and page-cache page to the cgroup of the process that allocated it.
-- **Charging:** `page_allocate_reclaiming` first asks the owner hook (`kernel/mm/page_owner.c`) to charge the calling
+- **Charging:** `page_allocate_reclaiming` first asks the owner hook (`kernel/mm/physical/page_owner.c`) to charge the calling
   process's cgroup; the PMM records the owner id (4 bytes per frame, `page_frame_t.owner`) and `pmm_free` hands the
   charge back after the PMM lock is dropped. The owner id maps to the cgroup through an `id_table`, so freeing a page
   in any context needs no cgroup pointer. Kernel memory (heap, page tables, slabs) and the root cgroup are not charged;
@@ -243,7 +243,7 @@ every user and page-cache page to the cgroup of the process that allocated it.
 
 ## Swap
 
-MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap.c`, `zram.c`, `swap_disk.c`):
+MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap/swap.c`, `zram.c`, `swap_disk.c`):
 - **Swap entries in PTEs:** a swapped-out page's PTE is not present and holds marker bit 11, the area (bits 1-5, up
   to 32 areas) and the slot (from bit 12). The page-table walker visits such entries only when a walk asks for them
   (`non_present`): unmap, `MADV_DONTNEED` and exit free the slot, `mremap` moves the entry, fork gives the child a
@@ -262,7 +262,7 @@ MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap.c`, `zram.c`
   in use. Areas are used by priority, highest first; equal priorities take turns (striping). An area without a
   priority gets -2, -3, … like Linux.
 - **zram:** `/dev/zram0` is added at boot with half of RAM as its size and priority 100 (systemd zram-generator
-  defaults). Pages are compressed with LZ4 (`kernel/lib/lz4.c`) into heap allocations; a page that does not shrink
+  defaults). Pages are compressed with LZ4 (`kernel/lib/compression/lz4.c`) into heap allocations; a page that does not shrink
   below 3 KiB is stored as it is. zstd is MEM-9.
 - **Disk swap:** `swapon(2)` takes a block device with a `mkswap` header (`SWAPSPACE2`, version 1, `last_page`, the
   bad-page list, which is never used), so a Linux swap partition works. The device is marked in use. Every page is
@@ -315,7 +315,7 @@ obeys `PROT_WRITE`. A shared mapping of a file opened without write access is ma
 `VM_MAYWRITE`), and `mprotect(PROT_WRITE)` on it fails with `EACCES`.
 
 ## Address-space lock
-Each address space has a sleeping reader-writer lock (`address_space_t.lock`, `kernel/lib/read_write_lock.h`, like
+Each address space has a sleeping reader-writer lock (`address_space_t.lock`, `kernel/lib/locks/read_write_lock.h`, like
 Linux's `mmap_lock`). A waiting writer keeps new readers out, so a stream of faults cannot starve `munmap`.
 
 | Holder | Mode | Why |
@@ -367,7 +367,7 @@ stacks) exact, because every tree change goes through `region_link`, `region_unl
   write for private writable mappings so copy-on-write is resolved; `MLOCK_ONFAULT` and `MCL_ONFAULT` skip that.
   `mlockall(MCL_FUTURE)` locks new mappings (without faulting them in). Locked pages are never reclaimed. fork does
   not inherit locks. `/proc/self/status` shows `VmSize`, `VmLck`, `VmRSS` (a page-table walk), `VmData`, `VmPTE` and
-  `VmSwap` (`kernel/compatibility/linux/process/process_files.c`).
+  `VmSwap` (`kernel/compatibility/linux/process/proc/process_files.c`).
 
 ## Accounting
 

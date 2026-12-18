@@ -1,9 +1,9 @@
-#include "dentry.h"
+#include "vfs/cache/dentry.h"
 #include "notify.h"
 #include "hal/platform/serial.h"
-#include "mm/heap.h"
-#include "page_cache.h"
-#include "vfs/pseudo_filesystems/ramfs.h"
+#include "mm/heap/heap.h"
+#include "vfs/cache/page_cache.h"
+#include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include <stddef.h>
 
 #define SYMLINK_FOLLOW_MAX      40

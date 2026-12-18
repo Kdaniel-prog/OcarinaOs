@@ -1,11 +1,11 @@
 /* kernel/net/tcp/tcp.c — TCP per RFC 9293: RFC 7323 scaling and timestamps, RFC 2018/6675 SACK, CUBIC, RFC 6298 RTO, RFC 5961, RFC 6528 (see docs/kernel/network-stack.md, "TCP"). */
 #include "tcp.h"
-#include "tcp_cubic.h"
+#include "net/tcp/congestion/tcp_cubic.h"
 #include "tcp_ranges.h"
 #include "net/core/network_timer.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "hal/platform/time/system_timer.h"
-#include "mm/heap.h"
+#include "mm/heap/heap.h"
 
 #define TCP_FLAG_FIN  0x01
 #define TCP_FLAG_SYN  0x02

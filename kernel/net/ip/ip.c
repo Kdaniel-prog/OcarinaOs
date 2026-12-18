@@ -1,7 +1,7 @@
 /* kernel/net/ip/ip.c — dual-stack dispatch: transports hand mapped IPv4 or IPv6 addresses to the right IP version (see docs/kernel/network-stack.md, "Dual stack"). */
 #include "ip.h"
-#include "net/ipv4/icmp.h"
-#include "net/ipv6/icmpv6.h"
+#include "net/ipv4/icmp/icmp.h"
+#include "net/ipv6/icmpv6/icmpv6.h"
 #include "compatibility/linux/linux_uapi.h"
 
 int ip_send(network_packet_t *packet, const ip_flow_t *flow, const ip_send_options_t *options) {

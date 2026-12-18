@@ -24,7 +24,7 @@ typedef struct system_timer_tsc {
 int      system_timer_tsc_parameters(system_timer_tsc_t *parameters);
 int      system_timer_ready(void);                   /* the clock runs (calibration is done) */
 int64_t  system_timer_realtime_offset(void);         /* Unix time in nanoseconds at monotonic 0 */
-void     system_timer_set_realtime_offset(int64_t offset);   /* clock_settime, adjtimex (kernel/compatibility/linux/system/time.c) */
+void     system_timer_set_realtime_offset(int64_t offset);   /* clock_settime, adjtimex (kernel/compatibility/linux/system/time/time.c) */
 void     system_timer_update_ticks(uint64_t now);    /* advance tick_count to now */
 
 /* Fire the calling CPU's timer interrupt at deadline (monotonic nanoseconds); 0 disarms it. */

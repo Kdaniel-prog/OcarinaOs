@@ -1,9 +1,9 @@
 /* kernel/compatibility/linux/io_uring/io_uring.c — io_uring rings, completions, task work and syscalls (Linux io_uring/); see docs/kernel/linux-abi.md. */
 #include "io_uring_private.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "mm/user_memory.h"
+#include "mm/heap/heap.h"
+#include "mm/physical/pmm.h"
+#include "mm/virtual/vmm.h"
+#include "mm/virtual/user_memory.h"
 #include "sched/timer.h"
 #include "lib/data_structures/balanced_tree.h"
 #include "hal/platform/time/system_timer.h"
