@@ -940,8 +940,15 @@ int xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id,
     return result;
 }
 
-static int device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t port_count,
-                         uint8_t multiple_transaction_translators, uint8_t think_time) {
+typedef struct {
+    uint8_t port_count;
+    uint8_t multiple_transaction_translators;
+    uint8_t think_time;
+} hub_parameters_t;
+
+static int device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, const hub_parameters_t *hub) {
+    uint8_t port_count = hub->port_count, multiple_transaction_translators = hub->multiple_transaction_translators;
+    uint8_t think_time = hub->think_time;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot) return -1;
     input_context_reset(controller, slot, 1u << 0);
@@ -955,7 +962,8 @@ static int device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8
 int xhci_device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t port_count,
                          uint8_t multiple_transaction_translators, uint8_t think_time) {
     xhci_lock_acquire();
-    int result = device_mark_hub(controller, slot_id, port_count, multiple_transaction_translators, think_time);
+    hub_parameters_t hub = { port_count, multiple_transaction_translators, think_time };
+    int result = device_mark_hub(controller, slot_id, &hub);
     xhci_lock_release();
     return result;
 }
@@ -1138,8 +1146,19 @@ static int completion_wait(xhci_controller_t *controller, uint8_t slot_id, uint8
     return (int)completion->transferred_length;
 }
 
-static int control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_t request_type, uint8_t request,
-                          uint16_t value, uint16_t index, uint64_t buffer_physical, uint16_t length) {
+typedef struct {
+    uint8_t  request_type;
+    uint8_t  request;
+    uint16_t value;
+    uint16_t index;
+    uint16_t length;
+    uint64_t buffer_physical;
+} control_setup_t;
+
+static int control_transfer(xhci_controller_t *controller, uint8_t slot_id, const control_setup_t *setup) {
+    uint8_t request_type = setup->request_type, request = setup->request;
+    uint16_t value = setup->value, index = setup->index, length = setup->length;
+    uint64_t buffer_physical = setup->buffer_physical;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot || slot->endpoints[1].callback) return -1;
     xhci_endpoint_t *endpoint = &slot->endpoints[1];
@@ -1169,20 +1188,30 @@ static int control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint
 int xhci_control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_t request_type, uint8_t request,
                           uint16_t value, uint16_t index, uint64_t buffer_physical, uint16_t length) {
     xhci_lock_acquire();
-    int result = control_transfer(controller, slot_id, request_type, request, value, index, buffer_physical, length);
+    control_setup_t setup = { request_type, request, value, index, length, buffer_physical };
+    int result = control_transfer(controller, slot_id, &setup);
     xhci_lock_release();
     return result;
 }
 
-static int transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
-                         uint64_t buffer_physical, uint32_t length, xhci_transfer_callback_t callback, void *context) {
+typedef struct {
+    uint8_t  endpoint_address;
+    uint64_t buffer_physical;
+    uint32_t length;
+    xhci_transfer_callback_t callback;
+    void    *context;
+} transfer_t;
+
+static int transfer_submit(xhci_controller_t *controller, uint8_t slot_id, const transfer_t *transfer) {
+    uint64_t buffer_physical = transfer->buffer_physical;
+    uint32_t length = transfer->length;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
-    uint8_t endpoint_index = endpoint_index_of(endpoint_address);
+    uint8_t endpoint_index = endpoint_index_of(transfer->endpoint_address);
     if (!slot || endpoint_index >= XHCI_ENDPOINT_COUNT) return -1;
     xhci_endpoint_t *endpoint = &slot->endpoints[endpoint_index];
     if (!endpoint->ring.trbs || endpoint->callback) return -1;
-    endpoint->callback = callback;
-    endpoint->callback_context = context;
+    endpoint->callback = transfer->callback;
+    endpoint->callback_context = transfer->context;
     endpoint->pending_length = length;
     endpoint->data_stage_trb_physical = 0;
     endpoint->data_stage_residual = 0;
@@ -1195,7 +1224,8 @@ static int transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8
 int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
                          uint64_t buffer_physical, uint32_t length, xhci_transfer_callback_t callback, void *context) {
     xhci_lock_acquire();
-    int result = transfer_submit(controller, slot_id, endpoint_address, buffer_physical, length, callback, context);
+    transfer_t transfer = { endpoint_address, buffer_physical, length, callback, context };
+    int result = transfer_submit(controller, slot_id, &transfer);
     xhci_lock_release();
     return result;
 }
@@ -1204,8 +1234,26 @@ int xhci_transfer_wait(xhci_controller_t *controller, uint8_t slot_id, uint8_t e
                        uint64_t buffer_physical, uint32_t length) {
     xhci_synchronous_completion_t completion = { 0, 0, 0 };
     xhci_lock_acquire();
-    int result = transfer_submit(controller, slot_id, endpoint_address, buffer_physical, length, synchronous_completion_callback, &completion);
+    transfer_t transfer = { endpoint_address, buffer_physical, length, synchronous_completion_callback, &completion };
+    int result = transfer_submit(controller, slot_id, &transfer);
     if (result == 0) result = completion_wait(controller, slot_id, endpoint_index_of(endpoint_address), &completion);
+    xhci_lock_release();
+    return result;
+}
+
+/* The callback is cleared even when the stop failed: the caller then must never reuse the buffer. */
+static int transfer_cancel(const xhci_endpoint_reference_t *reference) {
+    xhci_endpoint_t *endpoint = endpoint_lookup(reference);
+    if (!endpoint || !endpoint->callback) return 0;
+    int cancelled = endpoint_cancel(reference->controller, reference->slot_id, endpoint_index_of(reference->endpoint_address)) == 0;
+    endpoint = endpoint_lookup(reference);
+    if (endpoint) endpoint->callback = NULL;
+    return cancelled || !endpoint ? 0 : XHCI_TRANSFER_STUCK;
+}
+
+int xhci_transfer_cancel(const xhci_endpoint_reference_t *reference) {
+    xhci_lock_acquire();
+    int result = transfer_cancel(reference);
     xhci_lock_release();
     return result;
 }
