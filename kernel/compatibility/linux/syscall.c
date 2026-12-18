@@ -58,7 +58,9 @@ static const uint16_t lock_free_syscalls[] = {
     89,  /* readlink */
     95,  /* umask */
     96,  /* gettimeofday */
+    99,  /* sysinfo */
     102, /* getuid */
+    103, /* syslog */
     104, /* getgid */
     107, /* geteuid */
     108, /* getegid */
@@ -71,15 +73,22 @@ static const uint16_t lock_free_syscalls[] = {
     129, /* rt_sigqueueinfo */
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
+    140, /* getpriority */
+    141, /* setpriority */
     158, /* arch_prctl */
+    159, /* adjtimex */
+    164, /* settimeofday */
     170, /* sethostname */
     171, /* setdomainname */
     186, /* gettid */
     200, /* tkill */
     201, /* time */
     202, /* futex */
+    203, /* sched_setaffinity */
+    204, /* sched_getaffinity */
     213, /* epoll_create */
     218, /* set_tid_address */
+    227, /* clock_settime */
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
@@ -91,6 +100,7 @@ static const uint16_t lock_free_syscalls[] = {
     269, /* faccessat */
     271, /* ppoll */
     273, /* set_robust_list */
+    274, /* get_robust_list */
     281, /* epoll_pwait */
     282, /* signalfd */
     284, /* eventfd */
@@ -101,11 +111,13 @@ static const uint16_t lock_free_syscalls[] = {
     293, /* pipe2 */
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
+    305, /* clock_adjtime */
     307, /* sendmmsg */
     308, /* setns */
     309, /* getcpu */
     318, /* getrandom */
     332, /* statx */
+    400, /* shm_create */
     435, /* clone3 */
     439, /* faccessat2 */
     441, /* epoll_pwait2 */

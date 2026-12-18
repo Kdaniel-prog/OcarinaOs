@@ -75,6 +75,10 @@ read is an emulated device access that takes QEMU's own global lock.
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
 | `uname`, `sethostname`, `setdomainname`, `setns` | the process lock for the namespace pointers and the UTS names; `setns` holds its nsfs file by a reference (process-management.md, "Namespaces") |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigaction`, `rt_sigtimedwait`, `signalfd`, `signalfd4` | the process lock ("Process lock"): the target lookup and the send share one hold of it; user copies run before or after it. signalfd files are `lock_free` |
+| `getpriority`, `setpriority`, `sched_setaffinity`, `sched_getaffinity`, `get_robust_list`, `sysinfo` | the process lock for the target thread lookup, its credentials and the process table; the nice value and CPU mask change under the run queue locks |
+| `adjtimex`, `clock_adjtime`, `clock_settime`, `settimeofday` | `clock_lock` |
+| `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
+| `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
 | `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown, and a thread holding priority-inheritance futexes takes it to hand them on |
 
 Rules for a lock-free call:
@@ -425,7 +429,7 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
-   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
+   Then the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
    **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
