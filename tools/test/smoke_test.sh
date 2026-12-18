@@ -592,6 +592,8 @@ install_test_available=0
 if make iso-install-test iso-install-command-line >"$work_directory/install_build.log" 2>&1; then install_test_available=1; fi
 wayland_test_available=0
 if make iso-wayland-test >"$work_directory/wayland_build.log" 2>&1; then wayland_test_available=1; fi
+block_test_available=0
+if make iso-block-test >"$work_directory/block_build.log" 2>&1; then block_test_available=1; fi
 uefi_variables_available=0
 if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0
@@ -898,6 +900,14 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
     bash tools/test/system/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
+if [ "$block_test_available" -eq 1 ]; then   # steps 30-33 one after another: each boots a 4-CPU guest with several disks
+    {
+        bash tools/test/storage/block_queue_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/block_queue.report" 2>&1
+        bash tools/test/storage/block_power_cut_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/block_power_cut.report" 2>&1
+        bash tools/test/storage/sata_hotplug_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sata_hotplug.report" 2>&1
+        bash tools/test/storage/disk_health_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/disk_health.report" 2>&1
+    } &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1149,6 +1159,24 @@ else
     report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
     expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
 fi
+
+block_steps=(
+    "30|block_queue|Block queues (QEMU -smp 4: NCQ SATA, non-NCQ SATA, per-CPU NVMe queues; concurrent I/O, NCQ error, timeouts)"
+    "31|block_power_cut|Block power cut (SIGKILL while NCQ SATA and NVMe write; flushed data before every commit record)"
+    "32|sata_hotplug|SATA hot-plug (a mounted disk deleted and rescanned through sysfs; old handles get EIO)"
+    "33|disk_health|Disk health (SMART through SG_IO and HDIO_DRIVE_CMD, the NVMe health log through NVME_IOCTL_ADMIN_CMD)"
+)
+for step in "${block_steps[@]}"; do
+    IFS='|' read -r number report title <<<"$step"
+    echo "== $number. $title"
+    if [ "$block_test_available" -ne 1 ]; then
+        report FAIL "block test ISO build (make iso-block-test)"
+        continue
+    fi
+    cat "$work_directory/$report.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/$report.report")))
+done
+[ "$block_test_available" -eq 1 ] || tail -5 "$work_directory/block_build.log"
 
 echo
 report_stuck_processes "$work_directory"
