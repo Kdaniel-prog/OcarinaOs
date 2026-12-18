@@ -10,4 +10,4 @@ tools/analyze/baseline/*.txt text eol=lf
 tools/analyze/cppcheck_suppressions.txt text eol=lf
 tools/test/ubsan_known.txt text eol=lf
 distribution/boot/services/* text eol=lf
-tools/test/*.service text eol=lf
+tools/test/**/*.service text eol=lf
