@@ -250,9 +250,9 @@ int kexec_image_loaded(void) {
 /* machine_shutdown + machine_kexec: other CPUs parked, bus mastering off, then relocate_kernel from the control page. */
 void kexec_reboot(void) {
     kexec_image_t *image = loaded_image;
-    serial_puts("kexec_core: Starting new kernel\n");
     interrupts_save_and_disable();
     smp_stop_other_cpus();
+    serial_puts("kexec_core: Starting new kernel\n");   // after the stop: no other CPU's output splits the line
     log_panic_flush();
     pci_disable_bus_mastering_all();
     uint64_t *pml4 = phys_to_virt(image->page_map);
