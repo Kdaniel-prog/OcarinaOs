@@ -33,44 +33,57 @@ Linux programs run on it directly, Windows programs through Wine.**
 
 ```mermaid
 flowchart TB
-    subgraph apps["Applications"]
+    subgraph applications["Applications"]
         direction LR
-        pe["Windows programs (PE)"]
-        elf["Linux programs (ELF)"]
-        macho["macOS programs (Mach-O)"]
+        elf["Linux ELF"]
+        pe["Windows PE"]
+        macho["macOS Mach-O"]
     end
-    subgraph user["Userspace"]
+    subgraph compatibility["Compatibility"]
         direction LR
-        wine["Wine: Win32 in userspace<br/>DXVK / VKD3D: DirectX to Vulkan"]
-        darling["Darling (planned)<br/>Mach-O loader · Darwin libraries<br/>darlingserver: Mach IPC"]
-        libs["glibc · SDL"]
-        mesa["Mesa: Vulkan and OpenGL<br/>libdrm"]
-        desktop["Ocarina desktop<br/>Wayland compositor · setup · shell"]
+        linuxuser["Linux userspace<br/>glibc · musl · SDL"]
+        wine["Wine<br/>Win32 and NT APIs on a Unix layer"]
+        darling["Darling (long-term goal)<br/>Mach-O loader · Darwin · Mach IPC"]
     end
+    subgraph graphics["Graphics userspace"]
+        direction LR
+        dxvk["DXVK / VKD3D<br/>DirectX to Vulkan"]
+        mesa["Mesa<br/>Vulkan · OpenGL"]
+        libdrm["libdrm"]
+    end
+    desktop["Desktop<br/>Wayland compositor · shell · setup"]
     subgraph kernel["OcarinaOs kernel"]
-        direction LR
-        abi["Linux system call ABI<br/>processes · threads · memory · futex · epoll · VFS · IPC · networking"]
-        devices["Device interfaces<br/>DRM/KMS · evdev · ALSA"]
-        drivers["Drivers<br/>GPU · storage · USB · audio · network"]
+        direction TB
+        subgraph interfaces["Kernel interfaces"]
+            direction LR
+            syscalls["Linux system calls<br/>VFS · IPC · futex · epoll · mmap"]
+            devices["Device files<br/>DRM/KMS · evdev · ALSA"]
+        end
+        core["Kernel core<br/>scheduler · memory · processes · networking · security"]
+        drivers["Drivers<br/>GPU · USB · NVMe · AHCI · audio · Ethernet"]
     end
-    hardware["Hardware"]
-    pe --> wine --> libs
-    elf --> libs
-    macho -.-> darling -.-> abi
-    libs --> mesa
-    libs --> abi
-    mesa -- "libdrm ioctls" --> devices
-    desktop --> abi
+    hardware["Hardware<br/>AMD · Intel · NVIDIA · storage · peripherals"]
+    elf --> linuxuser --> syscalls
+    pe --> wine --> syscalls
+    macho -.-> darling -.-> syscalls
+    wine -- "DirectX" --> dxvk -- "Vulkan" --> mesa
+    linuxuser -- "Vulkan / OpenGL" --> mesa
+    mesa --> libdrm -- "DRM ioctls" --> devices
+    desktop --> syscalls
     desktop --> devices
-    abi --> drivers
+    syscalls --> core
     devices --> drivers
+    core --> drivers
     drivers --> hardware
 ```
 
-Wine is not a Windows kernel: it implements the Windows API in userspace on top of the Linux system calls, so the
-kernel's Linux ABI (processes, memory, synchronization, files, ioctls) decides how well Windows programs run too.
-macOS programs are planned the same way: Darling loads Mach-O binaries and provides the Darwin libraries in userspace,
-its `darlingserver` emulates Mach IPC, and everything runs on the Linux system calls (dashed: not there yet). Native GPU drivers for AMD, Intel and NVIDIA are not done yet; today 3D runs on virtual GPUs in QEMU.
+- **Linux programs** call the kernel's Linux system calls directly, with whichever C library they were built with.
+- **Windows programs** run on Wine, which implements the Win32 and NT APIs in userspace on top of the Linux system
+  calls. Wine is not a Windows kernel, so the kernel's Linux ABI (processes, memory, synchronization, files, ioctls)
+  decides how well they run. DirectX goes through DXVK or VKD3D to Vulkan.
+- **Graphics** always runs in userspace in Mesa, which talks to the kernel's DRM driver through libdrm ioctls. Native
+  drivers for AMD, Intel and NVIDIA GPUs are not done yet; today 3D runs on virtual GPUs in QEMU.
+- **macOS programs** are a separate, long-term goal through Darling (dashed: not there yet).
 
 ## The desktop being built
 
