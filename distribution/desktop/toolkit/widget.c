@@ -20,9 +20,12 @@ typedef struct {
     toolkit_color_t fill, hover, pressed, text;
 } button_colors_t;
 
+#define BUTTON_DISABLED (TOOLKIT_BUTTON_ACCENT + 1)
+
 static const button_colors_t button_colors[] = {
     [TOOLKIT_BUTTON_STANDARD] = { TOOLKIT_COLOR_CONTROL, TOOLKIT_COLOR_CONTROL_HOVER, TOOLKIT_COLOR_CONTROL_PRESSED, TOOLKIT_COLOR_TEXT_PRIMARY },
     [TOOLKIT_BUTTON_ACCENT]   = { TOOLKIT_COLOR_ACCENT, ACCENT_HOVER, ACCENT_PRESSED, TOOLKIT_COLOR_TEXT_ON_ACCENT },
+    [BUTTON_DISABLED]         = { TOOLKIT_COLOR_CARD, TOOLKIT_COLOR_CARD, TOOLKIT_COLOR_CARD, TOOLKIT_COLOR_TEXT_TERTIARY },
 };
 
 void toolkit_draw_focus_ring(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, float radius) {
@@ -57,10 +60,11 @@ static void button_content(toolkit_canvas_t *canvas, const toolkit_button_t *but
 }
 
 int toolkit_button(toolkit_canvas_t *canvas, const toolkit_button_t *button) {
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ button->area, TOOLKIT_REGION_FOCUSABLE, NULL });
-    const button_colors_t *colors = &button_colors[button->style];
+    uint32_t flags = button->disabled ? TOOLKIT_REGION_DISABLED : TOOLKIT_REGION_FOCUSABLE;
+    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ button->area, flags, NULL, 0 });
+    const button_colors_t *colors = &button_colors[button->disabled ? BUTTON_DISABLED : button->style];
     toolkit_color_t fill = (state & TOOLKIT_PRESSED) ? colors->pressed : (state & TOOLKIT_HOVERED) ? colors->hover : colors->fill;
-    toolkit_color_t stroke = button->style == TOOLKIT_BUTTON_STANDARD ? TOOLKIT_COLOR_STROKE_CONTROL : 0;
+    toolkit_color_t stroke = button->disabled ? TOOLKIT_COLOR_STROKE_SUBTLE : button->style == TOOLKIT_BUTTON_STANDARD ? TOOLKIT_COLOR_STROKE_CONTROL : 0;
     float radius = button->radius > 0 ? button->radius : CONTROL_RADIUS;
     toolkit_draw_box(canvas, &(toolkit_box_t){ button->area, radius, fill, NULL, stroke, 1 });
     button_content(canvas, button, colors->text);
@@ -105,7 +109,7 @@ static void field_text(toolkit_canvas_t *canvas, const toolkit_text_field_t *fie
 
 int toolkit_text_field(toolkit_canvas_t *canvas, const toolkit_text_field_t *field) {
     const toolkit_rectangle_t *area = &field->area;
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_TEXT_INPUT, NULL });
+    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_TEXT_INPUT, NULL, 0 });
     int focused = toolkit_region_last_has_focus(canvas);
     int changed = focused ? field_edit(canvas, field) : 0;
     toolkit_color_t fill = focused ? TOOLKIT_COLOR_FIELD_FOCUSED : (state & TOOLKIT_HOVERED) ? TOOLKIT_COLOR_CONTROL_HOVER : TOOLKIT_COLOR_CONTROL;

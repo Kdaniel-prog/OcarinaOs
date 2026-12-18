@@ -4,6 +4,7 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #define LANGUAGE_LIMIT        32
+#define SEARCH_CAPACITY       64
 #define VISIBLE_ROWS          9         /* as in the mockup; the rest scroll */
 #define LIST_WIDTH            520.0f
 #define LIST_WIDTH_SHARE      0.45f
@@ -24,9 +25,6 @@
 #define ROW_DETAIL_SIZE       12.8f
 #define ROW_CHECK_SIZE        20.0f
 #define ROW_END_GAP           12.0f
-#define MARKER_WIDTH          3.0f
-#define MARKER_HEIGHT         18.0f
-#define MARKER_RADIUS         1.5f
 #define LOGO_SIZE             148.0f
 #define LOGO_GLOW             0x594C78FFu   /* box-shadow rgba(76, 120, 255, 0.35) */
 #define LOGO_GLOW_SPREAD      48.0f
@@ -56,32 +54,52 @@
 #define CARD_TEXT_TOP         4.0f
 
 const setup_language_t setup_languages[] = {
-    { "Magyar", "Hungarian", "hu_HU" },             { "English (United States)", "English", "en_US" },
-    { "English (United Kingdom)", "English", "en_GB" }, { "Deutsch", "German", "de_DE" },
-    { "Français", "French", "fr_FR" },              { "Español", "Spanish", "es_ES" },
-    { "Polski", "Polish", "pl_PL" },                { "Română", "Romanian", "ro_RO" },
-    { "Slovenčina", "Slovak", "sk_SK" },            { "Čeština", "Czech", "cs_CZ" },
-    { "Hrvatski", "Croatian", "hr_HR" },            { "Slovenščina", "Slovenian", "sl_SI" },
-    { "Srpski", "Serbian", "sr_RS" },               { "Italiano", "Italian", "it_IT" },
-    { "Nederlands", "Dutch", "nl_NL" },             { "Português (Brasil)", "Portuguese", "pt_BR" },
-    { "Português (Portugal)", "Portuguese", "pt_PT" }, { "Dansk", "Danish", "da_DK" },
-    { "Norsk bokmål", "Norwegian", "nb_NO" },       { "Svenska", "Swedish", "sv_SE" },
-    { "Suomi", "Finnish", "fi_FI" },                { "Türkçe", "Turkish", "tr_TR" },
-    { "Ελληνικά", "Greek", "el_GR" },               { "Български", "Bulgarian", "bg_BG" },
-    { "Українська", "Ukrainian", "uk_UA" },         { "Русский", "Russian", "ru_RU" },
+    { "Magyar", "Hungarian", "hu_HU", "hu", "Europe/Budapest" },
+    { "English (United States)", "English", "en_US", "us", "America/New_York" },
+    { "English (United Kingdom)", "English", "en_GB", "gb", "Europe/London" },
+    { "Deutsch", "German", "de_DE", "de", "Europe/Berlin" },
+    { "Français", "French", "fr_FR", "fr", "Europe/Paris" },
+    { "Español", "Spanish", "es_ES", "es", "Europe/Madrid" },
+    { "Polski", "Polish", "pl_PL", "pl", "Europe/Warsaw" },
+    { "Română", "Romanian", "ro_RO", "ro", "Europe/Bucharest" },
+    { "Slovenčina", "Slovak", "sk_SK", "sk", "Europe/Bratislava" },
+    { "Čeština", "Czech", "cs_CZ", "cz", "Europe/Prague" },
+    { "Hrvatski", "Croatian", "hr_HR", "hr", "Europe/Zagreb" },
+    { "Slovenščina", "Slovenian", "sl_SI", "si", "Europe/Ljubljana" },
+    { "Srpski", "Serbian", "sr_RS", "rs", "Europe/Belgrade" },
+    { "Italiano", "Italian", "it_IT", "it", "Europe/Rome" },
+    { "Nederlands", "Dutch", "nl_NL", "nl", "Europe/Amsterdam" },
+    { "Português (Brasil)", "Portuguese", "pt_BR", "br", "America/Sao_Paulo" },
+    { "Português (Portugal)", "Portuguese", "pt_PT", "pt", "Europe/Lisbon" },
+    { "Dansk", "Danish", "da_DK", "dk", "Europe/Copenhagen" },
+    { "Norsk bokmål", "Norwegian", "nb_NO", "no", "Europe/Oslo" },
+    { "Svenska", "Swedish", "sv_SE", "se", "Europe/Stockholm" },
+    { "Suomi", "Finnish", "fi_FI", "fi", "Europe/Helsinki" },
+    { "Türkçe", "Turkish", "tr_TR", "tr", "Europe/Istanbul" },
+    { "Ελληνικά", "Greek", "el_GR", "gr", "Europe/Athens" },
+    { "Български", "Bulgarian", "bg_BG", "bg", "Europe/Sofia" },
+    { "Українська", "Ukrainian", "uk_UA", "ua", "Europe/Kyiv" },
+    { "Русский", "Russian", "ru_RU", "ru", "Europe/Moscow" },
 };
 const int setup_language_count = sizeof(setup_languages) / sizeof(setup_languages[0]);
+
+/* The list's own state; the chosen language itself is an answer. */
+static struct {
+    char  search[SEARCH_CAPACITY];
+    float scroll;
+    int   reveal;                 /* scroll the chosen row into view on the next frame */
+    int   language_on_entry;      /* a different language on leaving brings its keyboard layout and time zone */
+} view;
 
 static const toolkit_gradient_stop_t card_stops[] = { { 0, 0x334CC2FF }, { 1, 0x298C52FF } };
 static const char *const greetings[] = { "Üdvözöljük!", "Welcome!", "Willkommen!", "Bienvenue!" };
 
 /* Languages whose native or English name contains the search text; at most LANGUAGE_LIMIT, so a scan is fine. */
-static int language_filter(const setup_wizard_t *wizard, int matches[LANGUAGE_LIMIT]) {
+static int language_filter(int matches[LANGUAGE_LIMIT]) {
     int count = 0;
     for (int index = 0; index < setup_language_count && count < LANGUAGE_LIMIT; index++) {
         const setup_language_t *language = &setup_languages[index];
-        if (!wizard->language_search[0] || strcasestr(language->native_name, wizard->language_search) ||
-            strcasestr(language->english_name, wizard->language_search))
+        if (!view.search[0] || strcasestr(language->native_name, view.search) || strcasestr(language->english_name, view.search))
             matches[count++] = index;
     }
     return count;
@@ -101,55 +119,40 @@ static void row_end(toolkit_canvas_t *canvas, const setup_language_t *language, 
     toolkit_draw_text(canvas, &detail);
 }
 
-typedef struct {
-    toolkit_rectangle_t area;       /* the whole row, partly scrolled out of view */
-    toolkit_rectangle_t visible;    /* the part inside the list, the only part that takes clicks */
-    int                 language;
-} row_t;
-
-static void row_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const row_t *placed) {
-    const toolkit_rectangle_t *row = &placed->area, *visible = &placed->visible;
-    int index = placed->language;
-    float top = row->y > visible->y ? row->y : visible->y, bottom = row->y + row->height < visible->y + visible->height ? row->y + row->height : visible->y + visible->height;
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ { row->x, top, row->width, bottom - top }, TOOLKIT_REGION_FOCUSABLE, NULL });
-    if (state & TOOLKIT_ACTIVATED) wizard->language = index;
-    int selected = wizard->language == index;
-    toolkit_color_t fill = selected ? TOOLKIT_COLOR_ACCENT_TINT : (state & TOOLKIT_HOVERED) ? TOOLKIT_COLOR_CARD_HOVER : 0;
-    toolkit_draw_box(canvas, &(toolkit_box_t){ *row, ROW_RADIUS, fill, NULL, 0, 0 });
-    float middle = row->y + row->height / 2;
-    if (selected)
-        toolkit_draw_box(canvas, &(toolkit_box_t){ { row->x, middle - MARKER_HEIGHT / 2, MARKER_WIDTH, MARKER_HEIGHT }, MARKER_RADIUS, TOOLKIT_COLOR_ACCENT, NULL, 0, 0 });
-    float x = row->x + ROW_PADDING;
+static void row_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *row, int index) {
+    int selected = wizard->answers.language == index;
+    uint32_t state = toolkit_card(canvas, &(toolkit_card_t){ *row, TOOLKIT_CARD_ROW, selected, 0, ROW_RADIUS, 0 });
+    if (state & TOOLKIT_ACTIVATED) wizard->answers.language = index;
+    float middle = row->y + row->height / 2, x = row->x + ROW_PADDING;
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_local_language_24_regular", { x, middle - ROW_ICON_SIZE / 2, ROW_ICON_SIZE, ROW_ICON_SIZE },
                                                  TOOLKIT_COLOR_TEXT_PRIMARY });
     toolkit_draw_text(canvas, &(toolkit_text_t){ setup_languages[index].native_name, x + ROW_ICON_SIZE + ROW_PADDING,
                                                  middle - toolkit_text_line_height(canvas, ROW_NAME_SIZE) / 2, ROW_NAME_SIZE, TOOLKIT_WEIGHT_MEDIUM,
                                                  TOOLKIT_COLOR_TEXT_PRIMARY, 0 });
-    row_end(canvas, &setup_languages[index], row, selected);
-    if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, row, ROW_RADIUS);
+    row_end(canvas, &setup_languages[index], row, wizard->answers.language == index);
 }
 
-static void scroll_settle(setup_wizard_t *wizard, const int *matches, int count, float visible_height) {
+static void scroll_settle(const setup_wizard_t *wizard, const int *matches, int count, float visible_height) {
     float maximum = count * (ROW_HEIGHT + ROW_GAP) - ROW_GAP - visible_height;
-    for (int position = 0; wizard->language_reveal && position < count; position++) {
-        if (matches[position] != wizard->language) continue;
+    for (int position = 0; view.reveal && position < count; position++) {
+        if (matches[position] != wizard->answers.language) continue;
         float top = position * (ROW_HEIGHT + ROW_GAP);
-        if (top < wizard->language_scroll) wizard->language_scroll = top;
-        if (top + ROW_HEIGHT > wizard->language_scroll + visible_height) wizard->language_scroll = top + ROW_HEIGHT - visible_height;
+        if (top < view.scroll) view.scroll = top;
+        if (top + ROW_HEIGHT > view.scroll + visible_height) view.scroll = top + ROW_HEIGHT - visible_height;
     }
-    wizard->language_reveal = 0;
-    if (wizard->language_scroll > maximum) wizard->language_scroll = maximum;
-    if (wizard->language_scroll < 0) wizard->language_scroll = 0;
+    view.reveal = 0;
+    if (view.scroll > maximum) view.scroll = maximum;
+    if (view.scroll < 0) view.scroll = 0;
 }
 
 static void rows_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *rows) {
-    int matches[LANGUAGE_LIMIT], count = language_filter(wizard, matches);
-    toolkit_region(canvas, &(toolkit_region_t){ *rows, 0, &wizard->language_scroll });
+    int matches[LANGUAGE_LIMIT], count = language_filter(matches);
+    toolkit_region(canvas, &(toolkit_region_t){ *rows, 0, &view.scroll, 0 });
     scroll_settle(wizard, matches, count, rows->height);
     toolkit_canvas_clip(canvas, rows);
     for (int position = 0; position < count; position++) {
-        toolkit_rectangle_t row = { rows->x, rows->y + position * (ROW_HEIGHT + ROW_GAP) - wizard->language_scroll, rows->width, ROW_HEIGHT };
-        if (row.y + row.height > rows->y && row.y < rows->y + rows->height) row_draw(canvas, wizard, &(row_t){ row, *rows, matches[position] });
+        toolkit_rectangle_t row = { rows->x, rows->y + position * (ROW_HEIGHT + ROW_GAP) - view.scroll, rows->width, ROW_HEIGHT };
+        if (row.y + row.height > rows->y && row.y < rows->y + rows->height) row_draw(canvas, wizard, &row, matches[position]);
     }
     toolkit_canvas_clip(canvas, NULL);
 }
@@ -158,9 +161,9 @@ static void list_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const to
     toolkit_draw_box(canvas, &(toolkit_box_t){ *list, LIST_RADIUS, TOOLKIT_COLOR_CARD, NULL, LIST_STROKE, 1 });
     toolkit_text_field_t search = {
         { list->x + LIST_PADDING + SEARCH_MARGIN, list->y + LIST_PADDING + SEARCH_MARGIN, list->width - 2 * (LIST_PADDING + SEARCH_MARGIN), SEARCH_HEIGHT },
-        wizard->language_search, SETUP_SEARCH_CAPACITY, "Search languages", "ic_fluent_search_20_regular", SEARCH_TEXT_SIZE,
+        view.search, SEARCH_CAPACITY, "Search languages", "ic_fluent_search_20_regular", SEARCH_TEXT_SIZE,
     };
-    if (toolkit_text_field(canvas, &search)) wizard->language_scroll = 0;
+    if (toolkit_text_field(canvas, &search)) view.scroll = 0;
     float rows_top = search.area.y + SEARCH_HEIGHT + SEARCH_MARGIN_BOTTOM;
     rows_draw(canvas, wizard, &(toolkit_rectangle_t){ list->x + LIST_PADDING, rows_top, list->width - 2 * LIST_PADDING, list->y + list->height - LIST_PADDING - rows_top });
 }
@@ -231,7 +234,7 @@ static void hero_draw(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, co
     card_draw(canvas, &(toolkit_rectangle_t){ hero->x, y, card_width, card });
 }
 
-void setup_language_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
+static void language_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
     const toolkit_rectangle_t *body = &layout->body;
     float list_width = body->width * LIST_WIDTH_SHARE < LIST_WIDTH ? body->width * LIST_WIDTH_SHARE : LIST_WIDTH;
     float chrome = SEARCH_HEIGHT + 2 * (LIST_PADDING + SEARCH_MARGIN) + SEARCH_MARGIN_BOTTOM - SEARCH_MARGIN;
@@ -241,20 +244,31 @@ void setup_language_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const
     float list_height = chrome + rows * (ROW_HEIGHT + ROW_GAP) - ROW_GAP;
     hero_draw(canvas, wizard, &(toolkit_rectangle_t){ body->x, body->y, body->width - list_width - COLUMN_GAP, body->height });
     list_draw(canvas, wizard, &(toolkit_rectangle_t){ body->x + body->width - list_width, body->y + (body->height - list_height) / 2, list_width, list_height });
-    if (setup_footer_draw(canvas, layout, "Time, date and keyboard follow the language; the next pages let you change them."))
-        wizard->step = SETUP_STEP_TEXT_SIZE;
+    setup_footer_note(canvas, layout, "ic_fluent_globe_24_regular", "Time, date and keyboard follow the language; the next pages let you change them.");
 }
 
-/* Up and Down move the selection through the filtered list; Enter goes on when no button has the focus. */
-int setup_language_key(setup_wizard_t *wizard, const toolkit_key_t *key) {
-    if (key->keysym == XKB_KEY_Return || key->keysym == XKB_KEY_KP_Enter) { wizard->step = SETUP_STEP_TEXT_SIZE; return 1; }
+/* Up and Down move the choice through the filtered list. */
+static int language_key(setup_wizard_t *wizard, const toolkit_key_t *key) {
     if (key->keysym != XKB_KEY_Up && key->keysym != XKB_KEY_Down) return 0;
-    int matches[LANGUAGE_LIMIT], count = language_filter(wizard, matches), position = -1;
+    int matches[LANGUAGE_LIMIT], count = language_filter(matches), position = -1;
     if (count == 0) return 1;
-    for (int index = 0; index < count; index++) if (matches[index] == wizard->language) position = index;
+    for (int index = 0; index < count; index++) if (matches[index] == wizard->answers.language) position = index;
     if (position < 0) position = key->keysym == XKB_KEY_Down ? 0 : count - 1;
     else position += key->keysym == XKB_KEY_Down ? (position < count - 1) : -(position > 0);
-    wizard->language = matches[position];
-    wizard->language_reveal = 1;
+    wizard->answers.language = matches[position];
+    view.reveal = 1;
     return 1;
 }
+
+static void language_enter(setup_wizard_t *wizard) {
+    view.language_on_entry = wizard->answers.language;
+    view.reveal = 1;
+}
+
+static void language_leave(setup_wizard_t *wizard) {
+    if (wizard->answers.language != view.language_on_entry) setup_answers_follow_language(&wizard->answers);
+}
+
+const setup_page_t setup_page_language = {
+    .draw = language_draw, .key = language_key, .enter = language_enter, .leave = language_leave,
+};

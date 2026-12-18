@@ -140,11 +140,14 @@ static void window_draw(toolkit_window_t *window) {
     toolkit_buffer_t *buffer = toolkit_buffers_free_one(window);
     if (!buffer) return;   /* the release event wakes the loop again */
     float scale = window->scale = effective_scale(window);
-    toolkit_canvas_t canvas = { buffer->image, scale, (float)window->width / scale, (float)window->height / scale, window };
+    toolkit_canvas_t canvas = { .image = buffer->image, .scale = scale, .width = (float)window->width / scale,
+                                .height = (float)window->height / scale, .window = window };
     pixman_image_composite32(PIXMAN_OP_CLEAR, buffer->image, NULL, buffer->image, 0, 0, 0, 0, 0, 0, window->width, window->height);
     window->redraw_requested = 0;
     toolkit_interaction_frame_begin(&window->interaction);
     window->options.handlers.draw(&canvas, window->options.handlers.context);
+    toolkit_canvas_clip(&canvas, NULL);
+    toolkit_dropdown_list_draw(&canvas);
     toolkit_interaction_frame_end(window);
     wl_surface_attach(window->surface, buffer->buffer, 0, 0);
     wl_surface_damage_buffer(window->surface, 0, 0, window->width, window->height);
@@ -175,6 +178,7 @@ toolkit_window_t *toolkit_window_create(const toolkit_window_options_t *options)
     window->height = (int)(DEFAULT_HEIGHT * window->options.scale);
     window->input.repeat_timer = -1;
     toolkit_interaction_reset(&window->interaction);
+    window->dropdown = (toolkit_dropdown_state_t){ .owner = TOOLKIT_NO_REGION, .changed = TOOLKIT_NO_REGION };
     window->icons = icon_library_open(ICON_PACK_PATH);
     window->text = toolkit_text_engine_open(TOOLKIT_FONT_PATH);
     if (!window->icons) fprintf(stderr, "[toolkit] no icons: %s is missing or damaged\n", ICON_PACK_PATH);
@@ -228,7 +232,9 @@ float toolkit_canvas_height(const toolkit_canvas_t *canvas) {
 }
 
 void toolkit_canvas_clip(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
+    canvas->clipped = area != NULL;
     if (!area) { pixman_image_set_clip_region32(canvas->image, NULL); return; }
+    canvas->clip = *area;
     pixman_region32_t region;
     float scale = canvas->scale;
     pixman_region32_init_rect(&region, (int)lroundf(area->x * scale), (int)lroundf(area->y * scale),

@@ -8,6 +8,7 @@ Review and update this folder after every task.
 | [architecture.md](architecture.md) | Layers, layer rules, Game Layer (Wine/Proton), networking, package manager |
 | [ui-design.md](ui-design.md) | Windows 11-style design system: tokens, fonts, icons, shell components |
 | [compositor.md](compositor.md) | U1: the userspace Wayland compositor (running), then the UI toolkit, setup wizard and shell |
+| [setup-wizard.md](setup-wizard.md) | The setup wizard: page table, page hooks, navigation, answer files, how to add a page |
 | [design/](design/) | UI mockups (PNG), their HTML/CSS/JS source, Fluent UI System Icons (MIT) and one CC0 icon, listed in `icons/SOURCES.md`, the official logo source |
 | [claude-hardware-tasks.md](claude-hardware-tasks.md) | 40 hardware tasks, ownership and acceptance tests |
 | [drivers/sleep.md](drivers/sleep.md) | Linux task freezer, test instructions and remaining sleep requirements |

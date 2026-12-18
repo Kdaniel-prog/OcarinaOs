@@ -21,7 +21,7 @@ editing a header rebuilds every kernel, shim and userspace object that includes 
 |------|-------|--------|
 | 1. Build | `make clean && make -j && make iso && make iso-test && make iso-install-test iso-install-command-line` succeeds, plus the Linux compatibility ISO when fetched | everything compiles and links; `ocarina-test.iso` is the release ISO plus init's `autostart` service, booted by the steps that bring a test disk (6, 9, 10, 12, 13; the UBSAN ISO has it too, see [init.md](init.md)) |
 | 1. Build | warning count ≤ `WARNING_LIMIT` | no new warnings, which often point to dead code |
-| 2. BIOS boot (QEMU `pc`, e1000 on `-netdev user`, QMP socket) | `All subsystems ready` | kernel init; the compositor and the setup wizard's first page (`[setup] page 1: Language`) |
+| 2. BIOS boot (QEMU `pc`, e1000 on `-netdev user`, QMP socket) | `All subsystems ready` | kernel init; the compositor and the setup wizard's first page (`[setup] page 1: Language`); after the DHCP link bounce QMP presses Enter, which must save the answers (`[setup] answers saved`) and open the next page with a table row (`[setup] page 7: Personal or work`, [setup-wizard.md](setup-wizard.md#tests)) |
 | | `Hello from Linux/Windows/macOS userspace!` | all three personalities run user programs |
 | | `[splash] logo and progress bar drawn`, `[init] splash exited with status 0` | the userspace boot splash draws on `/dev/fb0` and leaves before the compositor ([boot.md](boot.md#boot-splash)) |
 | | `[fault] Windows process` (`wintest.exe` writes to address 0 after its hello), then the compositor lines | a faulting user process is killed alone and the boot goes on ([logging.md](logging.md#faults-in-user-mode)) |
