@@ -11,7 +11,7 @@ and Install pages drive it.
 |------|-------|----------|
 | Compositor | `distribution/desktop/wayland_compositor/` | upstream **libwayland-server** (protocol, fd passing), **pixman** (composition), **libxkbcommon** (keymaps) |
 | UI toolkit for our clients | `distribution/desktop/toolkit/` (`libocarina-toolkit.so.0`) | **libwayland-client**, pixman, **FreeType** + **HarfBuzz** (Inter text at any size), **nanosvg** (icons), the design tokens of `design/mockups.css` |
-| Setup wizard | `distribution/desktop/setup_wizard/` | toolkit; the 14 pages of `design/setup-*-mockup.png` |
+| Setup wizard | `distribution/desktop/setup_wizard/` | toolkit; the 14 pages of `design/setup-*-mockup.png` ([setup-wizard.md](setup-wizard.md)) |
 | Shell | `distribution/desktop/shell/` | toolkit; taskbar, Start, notifications, File Explorer, terminal (after the setup) |
 
 All are ordinary glibc programs. The libraries come from the Ubuntu 24.04 packages of the build host, like glibc,
@@ -35,6 +35,11 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   over focusable regions, Enter and Space activate the focused one, the focus ring shows only after keyboard use (like
   Windows). Typed text goes to a focused text field; other keys go to the application's `key` handler. The wheel moves
   the offset of the scrollable region under the pointer. Keys repeat from a timerfd at the compositor's rate.
+  Regions recorded while a clip is set are cut to it, so a row scrolled half out of a list takes clicks only where it
+  shows. A disabled region keeps its place in the order but is never hovered, pressed, focused or activated. Regions
+  of one radio group (numbers 1 to 31 per frame) share the focus: Tab stops only at the checked member and the arrow
+  keys move focus and choice to the neighbouring member. `toolkit_focus_reset` forgets focus, press and an open
+  dropdown when an application shows a new page.
 - **Shapes** (`draw.c`): rounded boxes are four corner quarters of a cached anti-aliased circle (or ring) mask, coverage
   from each pixel centre's distance to the arc, plus plain rectangles. Linear gradients take CSS angles; radial ones
   are ellipses (a pixman transform squeezes the circle).
@@ -51,8 +56,24 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   `ic_fluent_cursor_24_regular`, 32 px).
 - **Images** (`image.c`): raw premultiplied ARGB files made at build time (`tools/make_logo_image.py` writes the logo
   tile), scaled by pixman with a separable convolution when they shrink.
-- **Widgets** (`widget.c`): buttons (standard, accent, subtle) and text fields. Pages draw their own list rows from
-  `toolkit_region` and `toolkit_draw_focus_ring`.
+- **Widgets** (`widget.c`): buttons (standard and accent, each can be disabled) and text fields.
+- <a id="controls"></a>**Controls** (`choice.c`, `dropdown.c`), drawn with the tokens of `design/mockups.css` at the
+  window's scale, each with hover, pressed, keyboard focus ring and disabled states:
+  - `toolkit_toggle`: the "On"/"Off" text and a 40×20 switch (78 px together); click, Enter or Space flips it.
+  - `toolkit_draw_radio`, `toolkit_draw_checkbox`: the marks alone (checked, disabled; a disabled ticked checkbox is the
+    "always on" look) for cards and rows that take the click themselves.
+  - `toolkit_checkbox`: a box with a label; the whole area takes clicks.
+  - `toolkit_card`: a selectable card or row that draws its background, border and focus ring and returns its state;
+    the caller draws the content. `TOOLKIT_CARD_CHOICE` (one of several, accent gradient and 2 px accent border, in a
+    radio group for the arrow keys), `TOOLKIT_CARD_TICK` (on or off, soft accent fill) and `TOOLKIT_CARD_ROW` (list row,
+    accent tint and marker); `TOOLKIT_CARD_QUIET` and `TOOLKIT_CARD_DISABLED` draw a dashed border.
+  - `toolkit_segmented`: equal segments with optional icons, one chosen (the mockup's `.segmented`), a radio group.
+  - `toolkit_dropdown`: the closed control shows the choice; activating it opens a list of options (label and an
+    optional detail line, 44 px rows, at most 8 visible, then the wheel and the keys scroll). The compositor has no
+    popup surfaces yet, so the list is drawn inside the window after the application's frame: it lies on top, a
+    transparent region under it closes it on an outside click, and while it is open it takes every key (arrows, Home,
+    End, Enter or Space choose, Escape or Tab close). Options and the choice must outlive the frame.
+  - `toolkit_draw_progress`: a rounded bar with the purple-to-accent gradient.
 - **Read aloud:** planned: widgets get an accessible name and role, so the read-aloud key (Ctrl+Alt+R) can speak the
   page once the voice service exists ([ui-design.md](ui-design.md)).
 
@@ -93,8 +114,10 @@ Compositor: `distribution/desktop/wayland_compositor/` (`main.c`, `output.c`, `s
 move; popups are dismissed at once). `distribution/userspace/wayland_test/` is the boot check: an upstream
 libwayland-client window that must get a configure, a frame callback, keyboard focus and the keymap.
 
-Setup wizard: page 1 (welcome and language: search, scrolling list, arrow keys, mouse) is done and checked by
-`make test` step 2; pages 2 to 14 are next ([backlog.md](backlog.md), UI-1).
+Setup wizard ([setup-wizard.md](setup-wizard.md)): the page framework (page table with hooks, sidebar, heading with the
+read-aloud control, Back and Next, answers saved to `/etc` on every page change), page 1 (welcome and language: search,
+scrolling list, arrow keys, mouse) and page 7 (personal or work use) are done and checked by `make test` step 2; the
+other pages are next ([backlog.md](backlog.md), UI-1).
 
 The kernel has `signalfd` (libwayland's `wl_event_loop_add_signal`) and memfd seals, which the keymap memfd uses
 ([linux-abi.md](linux-abi.md#signalfd)).
@@ -103,8 +126,9 @@ The kernel has `signalfd` (libwayland's `wl_event_loop_add_signal`) and memfd se
 1. Compositor skeleton: globals above, shm windows, xdg-shell toplevels, pointer and keyboard; a boot check that an
    upstream Wayland client (`weston-simple-shm` or our test client) shows a window.
 2. ✅ 2026-12-17: toolkit: window, input and focus, shapes, gradients, wallpaper, text (Inter), icons, images, buttons,
-   text fields, keycaps. Further controls (checkboxes, radio buttons, dropdowns, toggles) come with the pages that need them.
-3. Setup pages 1–14 (page 1 ✅ 2026-12-17) with real actions (language, text size and voice, keyboard, time zone, date, network, disk and
+   text fields, keycaps; ✅ 2026-12-18: toggles, radio and checkbox marks, checkboxes, selectable cards and rows,
+   segmented controls, dropdowns, progress bars, radio groups on the arrow keys.
+3. Setup pages 1–14 (page 1 ✅ 2026-12-17; page framework, answers and page 7 ✅ 2026-12-18) with real actions (language, text size and voice, keyboard, time zone, date, network, disk and
    install through `ocarina-install`, account, privacy, apps, summary). Every state, click, key and touch works.
 4. ✅ 2026-12-17: the old compositor, setup, terminal, `proto.h`, `kernel/wayland/` and the kernel cursor are deleted;
    `make test` steps 2, 3, 23 and 27 check the new compositor.
