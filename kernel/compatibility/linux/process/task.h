@@ -237,6 +237,8 @@ void             signal_mask_finish_temporary(int64_t result);
 void             linux_return_to_user(trap_frame_t *frame);
 /* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR, -ERESTARTNOINTR always restarts (frame->vector holds the syscall number). */
 void             linux_return_from_syscall(trap_frame_t *frame);
+/* Read without the kernel lock: work the return path must do before this thread may go back to user mode. */
+int              linux_return_work_pending(linux_thread_t *thread, const trap_frame_t *frame);
 void             linux_signal_initialize(void);   /* installs the exception hook */
 
 /* Futex helpers used by thread exit and exec (futex.c) */

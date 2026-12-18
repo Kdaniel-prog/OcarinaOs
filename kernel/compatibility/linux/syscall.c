@@ -4,28 +4,57 @@
 #include "compatibility/linux/file/file_permissions.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "compatibility/windows/nt_syscall.h"
 #include "compatibility/macos/mach_syscall.h"
 #include <stddef.h>
 
 static syscall_fn_t syscall_table[SYSCALL_MAX];
+static uint8_t syscall_lock_free[SYSCALL_MAX];
+
+/* Calls that run without the kernel lock; each one's own locking is listed in docs/scheduler.md ("Lock-free system calls"). */
+static const uint16_t lock_free_syscalls[] = {
+    24,  /* sched_yield */
+    39,  /* getpid */
+    96,  /* gettimeofday */
+    186, /* gettid */
+    201, /* time */
+    228, /* clock_gettime */
+    229, /* clock_getres */
+    309, /* getcpu */
+};
+
+/* A lock-free call returns straight to user mode unless signals, a stop, a freeze or io_uring work wait for the thread. */
+static void return_from_lock_free_call(linux_thread_t *thread, trap_frame_t *frame) {
+    if (kernel_lock_held() || linux_return_work_pending(thread, frame)) {
+        kernel_lock_acquire();
+        linux_return_from_syscall(frame);
+        return;
+    }
+    accounting_user_return(thread);
+}
 
 void syscall_handle(trap_frame_t *frame) {
     personality_t personality = sched_current()->process->personality;
     if (personality == PERSONALITY_WINDOWS || personality == PERSONALITY_MACOS) {
+        kernel_lock_acquire();
         if (personality == PERSONALITY_WINDOWS) nt_dispatch(frame);
         else mach_dispatch(frame);
         // NT and Mach have no signals: a register state IRETQ cannot return to ends the process (SEC-1).
         if (!user_register_state_valid(frame)) process_exit_current(PROCESS_EXIT_STATUS_FAULT);
         return;
     }
-    accounting_kernel_enter(linux_current_thread());
     uint64_t number = frame->vector;
+    int lock_free = number < SYSCALL_MAX && syscall_lock_free[number];
+    if (!lock_free) kernel_lock_acquire();
+    linux_thread_t *thread = linux_current_thread();
+    accounting_kernel_enter(thread);
     int64_t result = -ENOSYS;
     if (number < SYSCALL_MAX && syscall_table[number])
         result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
     frame->rax = (uint64_t)result;
-    linux_return_from_syscall(frame);
+    if (lock_free) return_from_lock_free_call(thread, frame);
+    else linux_return_from_syscall(frame);
 }
 
 /* The syscall MSRs are set per CPU by cpu_initialize_current (kernel/hal/cpu/cpu.c). */
@@ -50,6 +79,8 @@ void linux_syscall_init(void) {
     linux_register_credential_syscalls(syscall_table);
     linux_register_inotify_syscalls(syscall_table);
     linux_register_namespace_syscalls(syscall_table);
+    for (size_t index = 0; index < sizeof(lock_free_syscalls) / sizeof(lock_free_syscalls[0]); index++)
+        syscall_lock_free[lock_free_syscalls[index]] = 1;
     linux_signal_initialize();
 
     serial_puts("[SYSCALL] Linux syscall interface initialized.\n");

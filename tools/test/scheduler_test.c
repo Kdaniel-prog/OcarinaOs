@@ -63,6 +63,8 @@
 #define CPUFREQ_CPU_COUNT        4
 #define PASSIVE_WAIT_STEPS       30
 #define PASSIVE_STEP_NANOSECONDS 500000000L
+#define SCALING_NANOSECONDS      200000000L
+#define SCALING_MINIMUM_PERCENT  250
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-SCHED-%s-%s %s\n", area, passed ? "OK" : "FAIL", detail);
@@ -75,7 +77,7 @@ static long clock_nanoseconds(clockid_t clock) {
     return now.tv_sec * NANOSECONDS_PER_SECOND + now.tv_nsec;
 }
 
-/* Pure user-mode work: syscalls take the kernel lock (docs/scheduler.md), so the loops below call the kernel rarely. */
+/* Pure user-mode work: most syscalls take the kernel lock (docs/scheduler.md), so the loops below call the kernel rarely. */
 static void busy_work(void) {
     for (volatile int iteration = 0; iteration < WORK_BETWEEN_CHECKS; iteration++) {}
 }
@@ -120,6 +122,67 @@ static void test_parallel(void) {
     char detail[96];
     snprintf(detail, sizeof(detail), "cpus=%d parallelism=%ld%%", __builtin_popcountl(cpus_seen), parallelism_percent);
     report("PARALLEL", __builtin_popcountl(cpus_seen) > 1 && parallelism_percent > 150, detail);
+}
+
+/* ── Lock-free system calls run on every CPU at once ───────────────────── */
+
+struct syscall_counter {
+    pthread_t thread;
+    long calls;
+};
+
+static atomic_int counters_ready;
+static atomic_int counters_go;
+
+/* Raw clock_gettime system calls until the deadline, so a vDSO cannot hide the kernel entry. */
+static long count_clock_calls(void) {
+    struct timespec now;
+    long calls = 0, end = clock_nanoseconds(CLOCK_MONOTONIC) + SCALING_NANOSECONDS;
+    while (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now) == 0 && now.tv_sec * NANOSECONDS_PER_SECOND + now.tv_nsec < end)
+        calls++;
+    return calls;
+}
+
+static void *counting_worker(void *argument) {
+    struct syscall_counter *counter = argument;
+    atomic_fetch_add(&counters_ready, 1);
+    while (!atomic_load(&counters_go)) {}
+    counter->calls = count_clock_calls();
+    return NULL;
+}
+
+/* Calls of WORKER_COUNT threads together, in percent of one thread alone: about 100 under one kernel lock. */
+static long syscall_scaling_percent(void) {
+    long alone = count_clock_calls(), together = 0;
+    struct syscall_counter counters[WORKER_COUNT] = { 0 };
+    atomic_store(&counters_ready, 0);
+    atomic_store(&counters_go, 0);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&counters[index].thread, NULL, counting_worker, &counters[index]);
+    while (atomic_load(&counters_ready) < WORKER_COUNT) {}
+    atomic_store(&counters_go, 1);
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        pthread_join(counters[index].thread, NULL);
+        together += counters[index].calls;
+    }
+    return alone > 0 ? together * 100 / alone : 0;
+}
+
+static void test_syscall_scaling(void) {
+    long percent = syscall_scaling_percent();
+    if (percent < SCALING_MINIMUM_PERCENT) {
+        long again = syscall_scaling_percent();
+        if (again > percent) percent = again;
+    }
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's clock_gettime calls (needs %d%%)",
+             WORKER_COUNT, percent, SCALING_MINIMUM_PERCENT);
+    long slowdown = percent < SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        printf("OCARINA-SCHED-SYSCALL-SCALING-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe)\n", detail, slowdown);
+        fflush(stdout);
+        return;
+    }
+    report("SYSCALL-SCALING", percent >= SCALING_MINIMUM_PERCENT, detail);
 }
 
 /* ── sched_setaffinity pins a thread; sched_getaffinity reports the mask ─ */
@@ -616,6 +679,7 @@ int main(int argc, char **argv) {
     test_cpu_frequency();
     test_thermal();
     test_parallel();
+    test_syscall_scaling();
     test_affinity();
     test_nice();
     test_sleep();

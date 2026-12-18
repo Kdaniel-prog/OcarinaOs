@@ -240,6 +240,7 @@ scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
     "[SCHED] self-test: interrupt flag kept per thread|no interrupt-flag leak across context switches"
     "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
+    "OCARINA-SCHED-SYSCALL-SCALING-OK|lock-free system calls: 4 threads make at least 2.5 times the clock_gettime calls of one"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"

@@ -1,6 +1,7 @@
 /* kernel/compatibility/linux/system/time.c — clock and sleep syscalls on the nanosecond system clock (see docs/scheduler.md). */
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
@@ -70,6 +71,8 @@ static struct {
 } clock_state = { .status = STA_UNSYNC, .maximum_error = PHASE_LIMIT, .estimated_error = PHASE_LIMIT,
                   .time_constant = 2, .tick = TICK_MICROSECONDS };
 static struct timezone system_timezone;
+/* Guards clock_state and system_timezone; the clock calls run without the kernel lock (docs/scheduler.md). Leaf lock. */
+static spinlock_t clock_lock = SPINLOCK_INITIALIZER;
 #define KTIME_MAX                   ((uint64_t)INT64_MAX)   /* Linux: times past ~292 years saturate here */
 
 uint64_t linux_monotonic_nanoseconds(void) { return system_timer_nanoseconds(); }
@@ -161,9 +164,17 @@ static void clock_rebase(void) {
     maximum_error_grow(now);
 }
 
-static int64_t realtime_nanoseconds(void) {
+/* The caller holds clock_lock. */
+static int64_t realtime_now_locked(void) {
     uint64_t now = system_timer_nanoseconds();
     return realtime_offset(now) + (int64_t)now;
+}
+
+static int64_t realtime_nanoseconds(void) {
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
+    int64_t now = realtime_now_locked();
+    spinlock_release_restore(&clock_lock, flags);
+    return now;
 }
 
 int64_t linux_realtime_seconds(void) { return realtime_nanoseconds() / (int64_t)NANOSECONDS_PER_SECOND; }
@@ -200,7 +211,11 @@ uint64_t linux_timespec_to_ticks(const struct timespec *duration) {
 uint64_t linux_deadline_nanoseconds(const struct timespec *time, int clock, int absolute) {
     if (!absolute) return add_saturated(system_timer_nanoseconds(), timespec_to_nanoseconds(time));
     int64_t deadline = (int64_t)timespec_to_nanoseconds(time);
-    if (clock == CLOCK_REALTIME) deadline -= realtime_offset(system_timer_nanoseconds());
+    if (clock == CLOCK_REALTIME) {
+        uint64_t flags = spinlock_acquire_save(&clock_lock);
+        deadline -= realtime_offset(system_timer_nanoseconds());
+        spinlock_release_restore(&clock_lock, flags);
+    }
     return deadline > 0 ? (uint64_t)deadline : 1;
 }
 
@@ -220,7 +235,8 @@ static void fill_timespec(struct timespec *destination, int clock) {
     switch (clock) {
     case CLOCK_REALTIME:
     case CLOCK_REALTIME_COARSE:   nanoseconds_to_timespec((uint64_t)realtime_nanoseconds(), destination); return;
-    case CLOCK_PROCESS_CPUTIME_ID: nanoseconds_to_timespec(process_runtime(sched_current()->process), destination); return;
+    case CLOCK_PROCESS_CPUTIME_ID: kernel_lock_acquire();   /* walks the thread list; the return path drops the lock */
+                                   nanoseconds_to_timespec(process_runtime(sched_current()->process), destination); return;
     case CLOCK_THREAD_CPUTIME_ID:  nanoseconds_to_timespec(sched_thread_runtime(sched_current()), destination); return;
     default:                       nanoseconds_to_timespec(system_timer_nanoseconds(), destination); return;
     }
@@ -257,11 +273,14 @@ static int64_t sys_gettimeofday(uint64_t time_address, uint64_t timezone_address
         };
         if (copy_to_user(time_address, &value, sizeof(value)) < 0) return -EFAULT;
     }
-    if (timezone_address && copy_to_user(timezone_address, &system_timezone, sizeof(system_timezone)) < 0) return -EFAULT;
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
+    struct timezone zone = system_timezone;
+    spinlock_release_restore(&clock_lock, flags);
+    if (timezone_address && copy_to_user(timezone_address, &zone, sizeof(zone)) < 0) return -EFAULT;
     return 0;
 }
 
-/* Steps CLOCK_REALTIME to the given Unix time and clears the NTP state, as Linux ntp_clear does on a step. */
+/* Steps CLOCK_REALTIME to the given Unix time and clears the NTP state, as Linux ntp_clear does on a step. Holds clock_lock. */
 static void set_realtime(int64_t unix_nanoseconds) {
     clock_rebase();
     clock_state.adjust = 0;
@@ -281,7 +300,9 @@ static int64_t sys_clock_settime(uint64_t clock, uint64_t time_address) {
     if (clock != CLOCK_REALTIME) return -EINVAL;
     if (!timespec_valid(&time)) return -EINVAL;
     if (!may_set_time()) return -EPERM;
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
     set_realtime((int64_t)timespec_to_nanoseconds(&time));
+    spinlock_release_restore(&clock_lock, flags);
     return 0;
 }
 
@@ -298,8 +319,10 @@ static int64_t sys_settimeofday(uint64_t time_address, uint64_t timezone_address
         if (zone.tz_minuteswest < -15 * 60 || zone.tz_minuteswest > 15 * 60) return -EINVAL;
     }
     if (!may_set_time()) return -EPERM;
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
     if (timezone_address) system_timezone = zone;
     if (time_address) set_realtime(time.tv_sec * (int64_t)NANOSECONDS_PER_SECOND + time.tv_usec * (int64_t)NANOSECONDS_PER_MICROSECOND);
+    spinlock_release_restore(&clock_lock, flags);
     return 0;
 }
 
@@ -333,7 +356,7 @@ static void timex_adjust_once(struct timex *request) {
 /* Linux process_adj_status: turning the PLL off unsynchronizes the clock, turning it on restarts the reference time. */
 static void timex_set_status(int32_t status) {
     if ((clock_state.status & STA_PLL) && !(status & STA_PLL)) clock_state.status = STA_UNSYNC;
-    if (!(clock_state.status & STA_PLL) && (status & STA_PLL)) clock_state.reference_seconds = linux_realtime_seconds();
+    if (!(clock_state.status & STA_PLL) && (status & STA_PLL)) clock_state.reference_seconds = realtime_now_locked() / (int64_t)NANOSECONDS_PER_SECOND;
     clock_state.status = (clock_state.status & STA_READ_ONLY) | (status & ~STA_READ_ONLY);
 }
 
@@ -351,7 +374,7 @@ static void timex_set_offset(int64_t offset) {
     if (!(clock_state.status & STA_NANO))
         offset = clamp(offset, -1000000, 1000000) * (int64_t)NANOSECONDS_PER_MICROSECOND;
     offset = clamp(offset, -MAXIMUM_PHASE, MAXIMUM_PHASE);
-    int64_t now_seconds = linux_realtime_seconds();
+    int64_t now_seconds = realtime_now_locked() / (int64_t)NANOSECONDS_PER_SECOND;
     int64_t seconds = (clock_state.status & STA_FREQHOLD) ? 0 : now_seconds - clock_state.reference_seconds;
     clock_state.reference_seconds = now_seconds;
     int64_t adjustment = frequency_locked_adjustment(offset, seconds);
@@ -366,7 +389,7 @@ static void timex_set_offset(int64_t offset) {
 static void timex_apply(const struct timex *request) {
     uint32_t modes = request->modes;
     if (modes & ADJ_SETOFFSET)
-        set_realtime(realtime_nanoseconds() + request->time.tv_sec * (int64_t)NANOSECONDS_PER_SECOND + request->time.tv_usec *
+        set_realtime(realtime_now_locked() + request->time.tv_sec * (int64_t)NANOSECONDS_PER_SECOND + request->time.tv_usec *
                      ((modes & ADJ_NANO) ? 1 : (int64_t)NANOSECONDS_PER_MICROSECOND));
     if (modes & ADJ_STATUS) timex_set_status(request->status);
     if (modes & ADJ_NANO) clock_state.status |= STA_NANO;
@@ -398,7 +421,7 @@ static void timex_report(struct timex *request) {
     request->ppsfreq = request->jitter = request->stabil = request->jitcnt = request->calcnt = request->errcnt = request->stbcnt = 0;
     request->shift = 0;
     request->tai = clock_state.tai;
-    int64_t now = realtime_nanoseconds();
+    int64_t now = realtime_now_locked();
     request->time.tv_sec = now / (int64_t)NANOSECONDS_PER_SECOND;
     request->time.tv_usec = now % (int64_t)NANOSECONDS_PER_SECOND / timex_unit();
 }
@@ -410,12 +433,15 @@ static int64_t sys_clock_adjtime(uint64_t clock, uint64_t timex_address) {
     if (copy_from_user(&request, timex_address, sizeof(request)) < 0) return -EFAULT;
     int64_t result = timex_validate(&request);
     if (result < 0) return result;
+    uint64_t flags = spinlock_acquire_save(&clock_lock);
     clock_rebase();
     if (request.modes & ADJ_ADJTIME) timex_adjust_once(&request);
     else timex_apply(&request);
     timex_report(&request);
+    int32_t status = clock_state.status;
+    spinlock_release_restore(&clock_lock, flags);
     if (copy_to_user(timex_address, &request, sizeof(request)) < 0) return -EFAULT;
-    return (clock_state.status & (STA_UNSYNC | STA_CLOCKERR)) ? TIME_ERROR : TIME_OK;
+    return (status & (STA_UNSYNC | STA_CLOCKERR)) ? TIME_ERROR : TIME_OK;
 }
 
 static int64_t sys_adjtimex(uint64_t timex_address) { return sys_clock_adjtime(CLOCK_REALTIME, timex_address); }

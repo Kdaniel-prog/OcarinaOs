@@ -5,7 +5,6 @@ global syscall_entry
 global trap_return
 global linux_enter_userspace
 extern syscall_handle
-extern kernel_lock_acquire
 extern kernel_lock_release_all
 extern scheduler_return_to_user
 
@@ -41,8 +40,7 @@ syscall_entry:
     push r14
     push r15
     sti                             ; syscalls run with interrupts on
-    call kernel_lock_acquire        ; kernel code runs under the kernel lock (docs/scheduler.md)
-    mov rdi, rsp
+    mov rdi, rsp                    ; syscall_handle takes the kernel lock unless the call is lock-free (docs/scheduler.md)
     call syscall_handle             ; void syscall_handle(trap_frame_t *frame)
     ; fall through
 

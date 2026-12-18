@@ -9,6 +9,7 @@
 #include "compatibility/linux/process/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap.h"
 #include <stddef.h>
 
@@ -518,6 +519,13 @@ static void return_to_user(trap_frame_t *frame, int from_syscall) {
 
 void linux_return_to_user(trap_frame_t *frame) { return_to_user(frame, RESTART_NONE); }
 
+int linux_return_work_pending(linux_thread_t *thread, const trap_frame_t *frame) {
+    linux_process_t *process = thread->process;
+    return signal_fatal_pending(thread) || signal_deliverable(thread) || thread->restore_saved_mask ||
+           io_uring_task_work_pending(process) || process->resource_limits[RLIMIT_CPU].rlim_cur != RLIM_INFINITY ||
+           !user_register_state_valid(frame);
+}
+
 void linux_return_from_syscall(trap_frame_t *frame) {
     int restart = RESTART_NONE;
     if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTSYS) restart = RESTART_WITH_SA_RESTART;
@@ -554,11 +562,20 @@ static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_
     return 1;
 }
 
+/* A lock-free system call that faults on user memory takes the kernel lock for the fault, as a locked call would hold it. */
+static int kernel_fault_with_lock(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    int take_lock = !kernel_lock_held() && (frame->rflags & RFLAGS_INTERRUPT_ENABLE);
+    if (take_lock) kernel_lock_acquire();
+    int resolved = kernel_fault_on_user_memory(thread, frame, address);
+    if (take_lock) kernel_lock_release_all();
+    return resolved;
+}
+
 static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     // NT and Mach have no signals or exception ports: exception_dispatch ends their process (SEC-4).
     if (!thread) return 0;
-    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread, frame, fault_address);
+    if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_with_lock(thread, frame, fault_address);
     signal_information_t information = { 0 };
     int signal;
     if (frame->vector == EXCEPTION_PAGE_FAULT) {

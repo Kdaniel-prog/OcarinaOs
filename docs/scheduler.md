@@ -24,16 +24,46 @@ User code runs on all CPUs at once. Kernel code still runs under one **kernel lo
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
-- Taken at syscall entry (`syscall.asm`), at a CPU exception from ring 3 (`irq.asm`), when a new thread starts
+- Taken by `syscall_handle` for every system call that is not lock-free (below), at a CPU exception from ring 3 (`irq.asm`), when a new thread starts
   (`sched_thread_start`) and when an interrupt from ring 3 has a signal to deliver (`sched_user_interrupt_return`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
 - It is a sleeping lock with FIFO hand-off: a waiter blocks, and the releaser makes the first waiter the owner before
   it wakes it. `schedule()` drops it across a context switch and takes it back afterwards with the same depth.
 - Interrupt handlers never take it. Anything an interrupt handler touches needs a spinlock (see the lock order).
 
-Cost: syscalls are serialized. Programs that call the kernel in a tight loop (for example `clock_gettime` without a
-vDSO) contend on it. Pure user-mode work scales: the step-10 test measures about 3.6 CPUs of work from 4 threads.
-Splitting the lock per subsystem (VFS, memory, sockets) is the next step.
+Cost: the calls that take it are serialized, and a contended call sleeps until the lock is handed over. Pure user-mode
+work scales: the step-10 test measures about 3.6 CPUs of work from 4 threads.
+
+### Lock-free system calls
+The calls in `lock_free_syscalls[]` (`kernel/compatibility/linux/syscall.c`) run on every CPU at once, each with the
+locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times the `clock_gettime` calls of one thread
+(`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number).
+
+| Calls | Their own locking |
+|-------|-------------------|
+| `clock_gettime`, `clock_getres`, `gettimeofday`, `time` | `clock_lock` (a leaf spinlock in `system/time.c`) guards the NTP state and the time zone; `adjtimex`, `clock_settime` and `settimeofday` change them under it. `CLOCK_PROCESS_CPUTIME_ID` walks the thread list, so it takes the kernel lock |
+| `getpid`, `gettid`, `getcpu` | read the caller's own process and thread |
+| `sched_yield` | the run queue locks |
+
+Rules for a lock-free call:
+- **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
+  work, a CPU-time limit or a bad register state waits; only then the call takes the kernel lock and runs the normal
+  return path. A signal sent just after that check is delivered at the next kernel entry, as for a thread in user mode.
+- **Faults on user memory:** a lock-free call that faults in `copy_to_user` takes the kernel lock for the fault
+  (`kernel_fault_with_lock`), because demand paging and copy-on-write still run under it.
+- **Slow cases:** a call may take the kernel lock for a rare case; the return path drops it.
+
+### Removing the kernel lock (KLOCK-1)
+Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
+1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
+2. A vDSO: `clock_gettime`, `gettimeofday`, `time` and `getcpu` without entering the kernel.
+3. Sleeping without the lock (`nanosleep`, `clock_nanosleep`): the sleeper publishes `sleeping` before it checks for
+   signals, and the sender wakes it after it publishes the signal. Then futex with hashed bucket spinlocks.
+4. Memory: a sleeping lock per address space for `mmap`, `munmap`, `mprotect` and page faults.
+5. Files: a lock per fd table; pipes, eventfd, epoll, timerfd and sockets get a lock each.
+6. The VFS and the file systems: dentry cache, vnodes, mounts and the page cache.
+7. Device files: DRM, ALSA and evdev ioctls.
+8. Processes and signals: fork, exec, exit, wait and signal delivery; then the kernel lock is deleted.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
 Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
@@ -250,7 +280,7 @@ Take locks in this order; never the reverse.
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU).
-6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
+6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), the clock lock (`clock_lock` in `system/time.c`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
    queue lock) and other leaf locks: nothing is taken inside them.
 
 All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (interrupts off). `wait_queue_wake_all` and
