@@ -24,7 +24,7 @@ User code runs on all CPUs at once. Kernel code still runs under one **kernel lo
 first step that the Linux, Windows and macOS personalities need, because their tables (fd tables, pipes, sockets, VFS,
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
-- Taken by `syscall_handle` for every system call that is not lock-free (below), at a CPU exception from ring 3 other
+- Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it), at a CPU exception from ring 3 other
   than a page fault (`irq.asm`), by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md,
   "Address-space lock"), when a new thread starts (`sched_thread_start`) and when an interrupt from ring 3 has a
   signal to deliver (`sched_user_interrupt_return`).
@@ -181,6 +181,10 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     pointers already change under the process lock, so these calls can leave the kernel lock one by one.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
     Then the kernel lock is deleted.
+    11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
+    tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
+    `lock_free` takes the kernel lock for itself (kernel-hardening.md, ["Locking"](kernel-hardening.md#locking));
+    `OCARINA-NT-RACES-OK` runs both `wintest` processes through open, read and close of one file at once.
 
 ## EEVDF scheduling (`kernel/sched/sched.c`)
 Each CPU has its own run queue. The policy is EEVDF, as in Linux 6.6+:
@@ -401,7 +405,9 @@ Take locks in this order; never the reverse.
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
    **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
-   that takes only an address-space lock never waits for the kernel lock while it holds one.
+   that takes only an address-space lock never waits for the kernel lock while it holds one. NT and Mach calls add no
+   lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
+   "Locking").
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash,
    `counts_lock` for the per-user counts).
 3. **Wait queue lock** (`wait_queue_t.lock`).
