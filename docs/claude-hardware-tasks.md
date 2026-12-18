@@ -5,10 +5,9 @@ Start with one ticket per worker. The first four can run in parallel. Work from 
 Use the paths below as ownership boundaries. Agree on shared header and build changes before integration.
 Use separate build outputs for concurrent runs. Keep desktop policy and application compatibility out of this round.
 
-**Codex currently owns** the system freezer, device power cycle, PCI power restoration, Linux driver bridge
-and GPU work. Leave `kernel/power/`, `kernel/hal/bus/pci*`, `kernel/driver_compatibility/`,
-`kernel/drivers/gpu/`, `kernel/drm/` and the Linux cgroup files to Codex. Driver-specific power callbacks
-belong to the driver owner. Propose shared API changes separately. Do not start a second system sleep implementation.
+Codex no longer works on this tree (2026-12-18); its areas (`kernel/power/`, `kernel/hal/bus/pci*`,
+`kernel/driver_compatibility/`, `kernel/drivers/gpu/`, `kernel/drm/`) are open to the Claude workers. Driver-specific
+power callbacks belong to the driver owner. Do not start a second system sleep implementation.
 
 All shortened driver paths below are relative to `kernel/`.
 
