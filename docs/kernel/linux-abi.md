@@ -292,7 +292,9 @@ than one; an identical event at the end of the queue is merged; the queue overfl
 `IN_ONLYDIR`, `IN_DONT_FOLLOW`, `IN_MASK_ADD`, `IN_MASK_CREATE` (`EEXIST`) and `IN_ONESHOT`; descriptors count up and wrap
 (adding a vnode the same instance already watches changes the mask and returns the same descriptor); `IN_IGNORED` follows
 `inotify_rm_watch`, `IN_ONESHOT` and a deleted object. Limits: 8192 watches per instance (`ENOSPC`), 1024 instances
-(`EMFILE`). Watches are kept in an AVL tree by descriptor. No fanotify.
+(`EMFILE`). Watches are kept in an AVL tree by descriptor. No fanotify. The watches and the queue live under the VFS
+lock, the instance count is atomic, and the calls and the instance file run without the kernel lock (the calls hold the
+instance's file by a reference, so a `close` in another thread cannot free it under them).
 Test: `OCARINA-ABI-INOTIFY-OK` (argument errors, directory and file events with names and rename cookies, the flags,
 `FIONREAD`, overflow, on `/tmp` (ramfs), `/mnt/sda` (ext4) and `/mnt/sdb` (FAT)) and `OCARINA-ABI-CGROUP-INOTIFY-OK`.
 
@@ -410,7 +412,11 @@ timeouts still count in 10 ms ticks.
   limited to 4 levels and loops give `ELOOP`. Locking (Linux `ep->mtx` and `ep->lock`): a sleeping mutex per instance
   serializes `epoll_ctl`, scans and polls of the epoll file; a spinlock guards the ready list and the flags the
   callback reads. A watched file's last release takes the mutex of each instance that watches it, holding a reference
-  on the instance so it outlives the wait, and looks the interest up again once the mutex is held.
+  on the instance so it outlives the wait, and looks the interest up again once the mutex is held. `epoll_ctl` runs
+  without the kernel lock: it holds the target file by a reference, a spinlock guards every file's list of interests
+  (instances that watch one file share no mutex), and a file that is not `lock_free` is polled under the kernel lock.
+  Adding an epoll file takes the nesting lock (Linux `epnested_mutex`) and checks for loops before it takes the
+  instance's mutex; the check takes the mutexes of the nested instances parent first, the order of nested polls.
 - **Pipes** keep their 16 KiB ring under a sleeping mutex; `poll` reads the count without it. A write of at most
   `PIPE_BUF` (4096) bytes goes in whole or waits for room, so it never interleaves with another writer's.
 
@@ -529,13 +535,15 @@ Code: `kernel/compatibility/linux/file/access/file_lock.c`. `fcntl` record locks
 - **Table:** 64 hash buckets keyed by the vnode pointer (pipes and sockets: the shared pipe or socket object, so locks
   work there too, as on Linux). A context with a range list (POSIX and OFD locks, which conflict with each other), a
   flock list and a `linux_wait_queue_t` exists only while a file has locks or sleepers; each lock is a 48-byte record.
-  The kernel lock protects the table, like the rest of `kernel/compatibility/linux`.
+  One sleeping lock, the **file-lock table lock**, protects the table, every context and the wait-for graph, so `flock`
+  runs without the kernel lock ([scheduler.md](scheduler.md#lock-order)). No user memory is copied under it.
 - **Owners:** POSIX locks belong to the process's fd table (Linux `current->files`) and are dropped by any close of a
   descriptor on that inode and at exit. OFD and flock locks belong to the open file description and are dropped at
   its last close. Ranges merge and split; records are allocated before anything changes, so a failure (`ENOLCK`)
   leaves the old locks intact.
 - **Waiting:** `F_SETLKW`, `F_OFD_SETLKW` and blocking `flock` sleep on the inode's queue and are woken by unlock,
-  close or exit (no polling). A signal ends the wait with `-ERESTARTSYS` (EINTR, or a restart with `SA_RESTART`).
+  close or exit (no polling). A sleeper drops the table lock while it sleeps: it counts itself in the context, which
+  keeps the context allocated, and sleeps only while the context's change count still has the value it saw. A signal ends the wait with `-ERESTARTSYS` (EINTR, or a restart with `SA_RESTART`).
   POSIX waits search the wait-for graph (up to 10 steps, as Linux) and return `EDEADLK` on a cycle.
 - `F_GETLK` reports the holder's pid, or -1 for an OFD lock. A flock conversion (shared to exclusive) drops the old
   lock first, as on Linux. Errors: `EAGAIN`/`EWOULDBLOCK` on conflict, `EBADF` for a lock type the open mode does not

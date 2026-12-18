@@ -54,7 +54,12 @@ locking listed here. Step 10 checks it: 4 threads must make at least 2.5 times t
 (`OCARINA-SCHED-SYSCALL-SCALING`; under the kernel lock they make about the same number), and the same for futex
 wakes on a private word (`OCARINA-SCHED-FUTEX-SCALING`), eventfd and pipe write-read pairs and `epoll_wait` calls on
 each thread's own files (`EVENTFD-`, `PIPE-` and `EPOLL-SCALING`); `OCARINA-SCHED-FILE-RACES` checks that pipe writes
-stay whole, reads race `close` and `dup2` safely and blocked `epoll_wait` callers wake. It counts `gettid`, not `clock_gettime`, because an HPET
+stay whole, reads race `close` and `dup2` safely and blocked `epoll_wait` callers wake; `OCARINA-SCHED-FILE-CALL-RACES`
+runs 4 threads through `mkdir`, `rename`, `ftruncate`, `fchmod`, `truncate` and `rmdir` on one tree while `getdents64`
+lists it and `fchdir` flips the cwd, two readers of one directory descriptor that must get each entry once, `flock`
+holders that must never overlap, inotify watches added and removed while files change, `epoll_ctl` adds and deletes
+(and a nested epoll file whose reverse add must give `ELOOP`) racing `epoll_wait` and `close`, and two threads re-arming
+one timerfd. It counts `gettid`, not `clock_gettime`, because an HPET
 read is an emulated device access that takes QEMU's own global lock.
 
 | Calls | Their own locking |
@@ -67,8 +72,18 @@ read is an emulated device access that takes QEMU's own global lock.
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set with `signal_mask_set` ("Process lock") |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
+| `close_range` | the table held by a reference, each next descriptor found under its spinlock; `CLOSE_RANGE_UNSHARE` (and `unshare(CLONE_FILES)`) copies the table it holds by a reference and swaps `process->files` under `files_lock` only if no other thread swapped it first |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 | `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
+| `chdir`, `fchdir`, `mkdir`, `mkdirat`, `rmdir`, `unlink`, `unlinkat`, `rename`, `renameat`, `renameat2`, `symlink`, `symlinkat`, `truncate`, `chmod`, `fchmodat`, `chown`, `lchown`, `fchownat`, `utimensat`, `statfs`, `sync` | the VFS lock for the path walk, the cwd and ramfs, like `open`; other filesystems' operations take the kernel lock for themselves. `chmod` and `chown` hold the vnode's operation lock across the check and the change (Linux `inode_lock`); `sync` writes each dirty page under its vnode's operation lock |
+| `fchmod`, `fchown`, `ftruncate`, `fsync`, `fdatasync`, `syncfs`, `sync_file_range`, `fallocate`, `fadvise64`, `readahead`, `fstatfs` | a referenced descriptor lookup that never takes the kernel lock (`fd_get_current_reference`): the calls only use the vnode, whose operations lock themselves (`vfs_operation_begin`) |
+| `getdents64` | the same lookup; the open file's position lock holds the directory cursor across the user copies (Linux `f_pos_lock`), so two threads on one descriptor never get the same entry |
+| `preadv`, `pwritev`, `sendfile`, `copy_file_range` | like `read` and `write`; bytes given back to the shared position move it under the VFS lock |
+| `flock` | the file-lock table lock (linux-abi.md, "File locks"); a sleeper drops it while it waits |
+| `inotify_init`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` | the VFS lock for the watches and the event queue; the instance count is atomic and the instance file is `lock_free` |
+| `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `memfd_create` | `fd_install_current`; the calls hold the timerfd by a reference, its spinlock guards the expiration fields and a settime lock orders the cancel and the re-arm of two `timerfd_settime` calls |
+| `select`, `pselect6` | like `poll`; the table size is read from a referenced table |
+| `epoll_ctl` | the target held by a reference, the instance's mutex, a spinlock for each file's list of interests, and the nesting lock for adding an epoll file (linux-abi.md, "epoll") |
 | `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup |
 | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `arch_prctl`, `set_tid_address`, `getpgrp`, `umask`, `getrandom` | none: the calling thread's own credentials, FS and GS base and clear-tid address; `umask` is an atomic exchange; the random generator has its pool lock |
 | `pipe`, `pipe2`, `eventfd`, `eventfd2`, `epoll_create`, `epoll_create1` | the new file is installed with `fd_install_current`, which holds the descriptor table by a reference (`OCARINA-SCHED-CREATE-SCALING`) |
@@ -106,7 +121,7 @@ Rules for a lock-free call:
   retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
   under the kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
-  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
 
 ### Process lock
@@ -186,7 +201,11 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    without the kernel lock; `OCARINA-SCHED-VFS-RACES` checks 4 threads creating, renaming, linking and removing files
    while another flips the cwd, and two readers sharing one file position.
    6b. The disk filesystems (ext4, FAT, exFAT, NTFS) `lock_free` under their volume locks, once the block layer and
-   the storage drivers take their own locks (ticket VFS-LOCK).
+   the storage drivers take their own locks (ticket VFS-LOCK). `mount` and `umount2` keep the kernel lock until then:
+   the filesystem probes and the unmount write-back read and write the disk directly, outside any vnode operation.
+   6c. ✅ The other file and filesystem calls (table above): referenced descriptor lookups, the getdents64 position lock,
+   the file-lock table lock, inotify under the VFS lock, the timerfd settime lock, epoll_ctl's interest-list spinlock
+   and nesting lock, and close_range's unshare under `files_lock` (`OCARINA-SCHED-FILE-CALL-RACES`).
 7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
 8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
@@ -425,10 +444,14 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
-   Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
+   Then an open file's **position lock** (getdents64 copies to user memory under it), the **epoll nesting lock** and
+   the **epoll instance mutexes** (an instance before the instances it watches; `epoll_wait` copies out under its
+   mutex), then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
-   **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
+   **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). The **file-lock table lock**
+   (linux-abi.md, "File locks") and each timerfd's **settime lock** are sleeping leaves: only spinlocks and the timer
+   queue are taken under them. Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one. NT and Mach calls add no
    lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
    "Locking").
@@ -437,7 +460,7 @@ Take locks in this order; never the reverse.
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU). Two at once (CPU offline) are taken by address order.
-6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), the clock lock (`clock_lock` in `system/time.c`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
+6. **TLB shootdown lock**, kernel-lock guard (`kernel_lock.c`), the clock lock (`clock_lock` in `system/time.c`), epoll's file-interest lock (`file_interests_lock`), CPU group and pressure locks (`sched_group_t.lock`, `pressure_group_t.lock`, inside the run
    queue lock) and other leaf locks: nothing is taken inside them.
 
 All spinlocks that an interrupt handler takes use `spinlock_acquire_save` (interrupts off). `wait_queue_wake_all` and

@@ -99,6 +99,13 @@ copy it under the lock) and the ramfs. A filesystem chooses the lock of its oper
   called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
   `ioctl`, `poll`, `page`) hold only the kernel lock.
 
+So every file and filesystem system call except `mount` and `umount2` runs without the kernel lock and leaves the choice
+to `vfs_operation_begin` (the list is in [scheduler.md](scheduler.md#lock-free-system-calls)). Calls on a descriptor
+hold the open file by a reference. `chmod` and `chown` hold the vnode's operation lock across the permission check and
+the change, so two of them never lose an update. Page-cache write-back writes each dirty page under its own vnode's
+operation lock, so `sync` needs no lock of its own. `getdents64` keeps the directory cursor under the open file's
+position lock while it copies records out (Linux `f_pos_lock`).
+
 Lock order: address-space lock, network lock, VFS lock, kernel lock (dropped on every sleep, so it may come anywhere),
 then volume locks. So under the VFS lock a filesystem may take the kernel lock and its volume lock, but never an
 address-space lock or the network lock, and nothing copies user memory under it (the syscall layer works in kernel
@@ -133,7 +140,7 @@ path walk is ticket VFS-LOCK in [backlog.md](../backlog.md).
 ### Advisory file locks
 `flock`, POSIX record locks and OFD locks are kept above the VFS, keyed by vnode identity, so they work the same on
 every filesystem ([linux-abi.md](linux-abi.md#file-locks)). An open file holds a vnode reference, which keeps that
-identity stable; no filesystem needs a lock operation.
+identity stable; no filesystem needs a lock operation. The lock table has its own sleeping lock, not the VFS lock.
 
 ### sysfs
 `/sys` is a ramfs directory with Linux paths and formats, built by the driver model
