@@ -83,7 +83,7 @@ typedef struct thread {
     uint64_t        cpuset_mask;          // the CPUs the thread's cpuset allows; it runs where both masks agree
     sched_entity_t  entity;               // queued while runnable (READY or RUNNING)
     uint32_t        pressure_flags;       // PRESSURE_TASK_* states counted in its groups (pressure.c)
-    uint64_t        execution_start;      // monotonic time the current run started
+    uint64_t        execution_start;      // system_timer_cpu_clock() when the current run started
     uint64_t        runtime_nanoseconds;  // total CPU time
     uint64_t        voluntary_switches;   // switched away because it blocked, yielded or died
     uint64_t        involuntary_switches; // switched away while still runnable (preempted)
