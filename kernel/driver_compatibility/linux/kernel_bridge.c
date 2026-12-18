@@ -347,6 +347,21 @@ int linux_compatibility_file_read(const char *path, void *buffer, unsigned long 
 #pragma weak linux_compatibility_generic_dump_next
 #pragma weak linux_compatibility_generic_dump_finish
 #pragma weak linux_compatibility_netlink_released
+#pragma weak linux_compatibility_current_refresh
+void *linux_compatibility_current_refresh(void);
+
+/* The network lock's holders call into Linux code (transmit, link state): a Linux thread waits for it without the shim lock. */
+static int shim_lock_drop(void) {
+    int held = linux_compatibility_lock_held();
+    if (held) linux_compatibility_lock_release();
+    return held;
+}
+
+static void shim_lock_retake(int held) {
+    if (!held) return;
+    linux_compatibility_lock_acquire();
+    linux_compatibility_current_refresh();   // another Linux thread may have run meanwhile
+}
 
 static int linux_network_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     return interface->driver_context ? linux_compatibility_network_transmit(interface->driver_context, frame, length) : -1;
@@ -382,19 +397,29 @@ void *linux_compatibility_network_register(const unsigned char *mac_address, voi
         .driver_name = "linux", .name = name, .mac_address = mac_address,
         .operations = &linux_network_operations, .driver_context = netdev,
     };
+    int held = shim_lock_drop();
     network_interface_t *interface = network_interface_add(&description);
-    if (!interface) return (void *)0;
-    interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
-    network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
+    if (interface) {
+        interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+        network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
+    }
+    shim_lock_retake(held);
     return interface;
 }
 
 int linux_compatibility_network_index(const void *interface) { return ((const network_interface_t *)interface)->index; }
 
-int linux_compatibility_network_index_allocate(void) { return network_interface_allocate_index(); }
+int linux_compatibility_network_index_allocate(void) {
+    int held = shim_lock_drop();
+    int index = network_interface_allocate_index();
+    shim_lock_retake(held);
+    return index;
+}
 
 void linux_compatibility_network_set_administrative(void *interface, int up) {
+    int held = shim_lock_drop();
     network_interface_set_administrative_up(interface, up);
+    shim_lock_retake(held);
 }
 
 void linux_compatibility_network_link_changed(void) { network_request_service(); }
@@ -402,7 +427,9 @@ void linux_compatibility_network_link_changed(void) { network_request_service();
 void linux_compatibility_network_unregister(void *interface) {
     network_interface_t *network_interface = interface;
     network_interface->driver_context = (void *)0;   // the removal below must not call back into the dying netdev
+    int held = shim_lock_drop();
     network_interface_unregister(network_interface);
+    shim_lock_retake(held);
 }
 
 void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {

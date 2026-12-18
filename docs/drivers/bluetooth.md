@@ -115,28 +115,49 @@ digest. Each socket's state is guarded by `lock_sock`.
   from the kernel and disconnects.
 
 ## Locking (KLOCK-1)
+Nothing in the Bluetooth stack depends on the kernel lock for its own correctness.
 - **The shim lock.** All Linux code runs under one sleeping lock in `kernel_bridge.c`
   (`linux_compatibility_lock_acquire`), not under the kernel lock:
   - shim threads (kthreads, workqueue workers, `linux-events`, `irq` threads) hold it from start to end, and
     drop it only while they block or yield (`task_block`, `task_yield`), then take it again and refresh `current`;
   - other threads (system calls, the network thread) take it in `linux_compatibility_call_enter` and drop it in
     `call_leave` at the outermost nesting level.
-  - So the `CONFIG_SMP=n` assumptions (spinlocks that compile to nothing, one `current`) stay true on every CPU count.
-  - Lock order: kernel lock, then shim lock. A thread waiting for the shim lock sleeps and so gives up the kernel lock.
-  - Interrupt handlers never take it: the bridge's interrupt routine only wakes the line's `irq` thread.
-- **Files without the kernel lock** (`file_operations_t.lock_free`, read, write, poll, send, recv, epoll):
-  - `AF_BLUETOOTH` and `AF_ALG` sockets (`driver_socket.c`): the shim lock guards the Linux side; the OcarinaOs side
-    is the file's private data, owned by the file.
+  - So the `CONFIG_SMP=n` assumptions (spinlocks that compile to nothing, one `current`) stay true on every CPU count:
+    the upstream locks of the stack (`hdev->lock`, the L2CAP channel and connection locks, the RFCOMM mutex, the
+    SMP work items, the skb queue spinlocks of `hci_vhci`) are shim mutexes or no-op spinlocks inside it.
+  - Interrupt handlers never take it: the bridge's interrupt routine only wakes the line's `irq` thread. A future
+    `btusb` URB completion runs on such a thread too, never in interrupt context.
+- **Lock order:** address-space locks, the network lock, the kernel lock (dropped whenever its holder sleeps), the
+  shim lock, then driver spinlocks and the wait-queue lock. The shim lock is like the old big kernel lock: its holder
+  gives it up wherever Linux code may sleep, so it never waits for a lock taken before it while holding it.
+  - The network thread holds the network lock when it transmits into a Linux netdev (Wi-Fi). The bridge calls that
+    take the network lock (netdev register and unregister, ifindex allocation, administrative state) drop the shim
+    lock around the call (`shim_lock_drop` in `kernel_bridge.c`) and refresh `current` afterwards.
+  - `copy_from_user`/`copy_to_user` inside Linux code (ioctl arguments, socket data) may fault and take the
+    address-space lock, which comes before the shim lock: `user_copy_unlocked` (`system_call/user_access.c`) drops
+    the shim lock around the copy unless the caller is atomic. Linux code never copies user memory under a spinlock
+    or an RCU read lock, so nothing it protects is left half-changed meanwhile.
+- **Files without the kernel lock** (`file_operations_t.lock_free`: read, write, readv, writev, poll, epoll, send,
+  recv and their `mmsg` forms, close):
+  - `AF_BLUETOOTH` and `AF_ALG` sockets (`driver_socket.c`, family `network_stack = 0`): the shim lock guards the
+    Linux side; the OcarinaOs side is the file's private data, owned by the file. A blocking `recv` sleeps in Linux's
+    `sk_wait_event` and so drops the shim lock.
   - `/dev/vhci`: the driver only queues frames to the HCI core's workqueue.
-  - `/dev/uhid` keeps the kernel lock: its input reports reach native evdev from the writer's thread, and evdev still
-    relies on the kernel lock (KLOCK-1 stage 7).
-  - HIDP's input reports come from the HIDP session kthread, a shim thread that runs with the kernel lock.
+- **Still under the kernel lock**, all outside the Bluetooth code:
+  - `/dev/uhid`: its input reports reach native evdev from the writer's thread, and evdev relies on the kernel lock
+    until KLOCK-1 stage 7. HIDP's input reports come from the HIDP session kthread, which holds the kernel lock like
+    every kernel thread between sleeps.
+  - Creating and removing `/dev/input/eventN` and misc device nodes (the VFS, KLOCK-1 stage 6).
+  - `socket`, `bind`, `connect`, `listen`, `accept`, `setsockopt`, `getsockopt`, `shutdown`, `getsockname` and
+    `ioctl`: the system-call dispatcher takes the kernel lock for them on every family (AF_INET too).
 - Per structure:
   - `driver_socket_t`, `driver_character_node_t`: immutable after creation, freed on the last file reference.
-  - `poll_forward` (two queues per file): changed only by the poller under the shim lock.
+  - `poll_forward` (two queues per file): changed only by the poller under the shim lock; the kernel wait queue it
+    wakes has its own spinlock.
   - `algorithm_sock`: `lock_sock`.
   - The bit-wait hash table (`runtime/synchronization.c`, 32 queues): each queue's own lock.
   - Shim device children lists (`device/device.c`): the shim lock.
+- The step-30 race check runs two threads on two L2CAP channels at once on two CPUs (`OCARINA-BT-RACE-OK`).
 
 ## Tests
 `make test` step 30 (`tools/test/bluetooth/bluetooth_test.sh`) boots the Linux-compat image with an ext4 disk holding
@@ -150,6 +171,7 @@ HCI controllers (hci0, hci1) whose radios are connected inside the emulator.
 | DISCOVERY | inquiry on hci0 finds hci1 (`MGMT_EV_DEVICE_FOUND`) |
 | PAIR-REJECTED, PAIR | the user's "no" fails the pairing without a key; "yes" on both sides stores a link key |
 | L2CAP, RFCOMM | data both ways at medium security; RFCOMM 64 KiB each way with checksums |
+| RACE | two threads on two L2CAP channels at once (2 CPUs), 300 echoed packets each, every byte checked |
 | RECONNECT, UNPAIR | the stored key asks for no new consent; after unpairing a secure connection needs consent again |
 | HID-DEVICE, HID-KEY, HID-RELEASE | an HIDP keyboard becomes `/dev/input/eventN`; a report is a key press; disconnecting releases the key |
 | HID-MOUSE | an HIDP mouse clicks and moves; disconnecting releases the held button |

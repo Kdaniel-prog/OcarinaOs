@@ -9,6 +9,8 @@
 #include <linux/err.h>
 #include <linux/pid.h>
 #include "driver_compatibility/linux/device_bridge.h"
+#include "driver_compatibility/linux/kernel_bridge.h"
+#include "driver_compatibility/linux/internal.h"
 #include "user_access.h"
 
 /* current->journal_info marks the one kernel buffer copy_*_user may touch during a bounced call (docs/drivers/bluetooth.md, "User memory"). */
@@ -32,13 +34,29 @@ static bool kernel_buffer_holds(const void *address, unsigned long length)
     return buffer && start >= buffer->start && length <= buffer->end - start;
 }
 
+typedef unsigned long (*user_copy_t)(void *destination, const void *source, unsigned long length);
+
+/* A fault may wait for the address-space lock, whose holders may call into Linux code: the shim lock is dropped meanwhile, as Linux may sleep in a fault. */
+static unsigned long user_copy_unlocked(user_copy_t copy, void *destination, const void *source, unsigned long length)
+{
+    bool dropped = !preempt_count() && !pagefault_disabled() && linux_compatibility_lock_held();
+    if (dropped)
+        linux_compatibility_lock_release();
+    unsigned long left = copy(destination, source, length);
+    if (dropped) {
+        linux_compatibility_lock_acquire();
+        linux_compatibility_current_refresh();
+    }
+    return left;
+}
+
 unsigned long _copy_from_user(void *to, const void __user *from, unsigned long length)
 {
     if (kernel_buffer_holds((const void __force *)from, length)) {
         memcpy(to, (const void __force *)from, length);
         return 0;
     }
-    unsigned long left = linux_compatibility_user_read(to, (const void __force *)from, length);
+    unsigned long left = user_copy_unlocked(linux_compatibility_user_read, to, (const void __force *)from, length);
     if (left)
         memset(to + (length - left), 0, left);   // Linux zeroes what it could not copy
     return left;
@@ -50,7 +68,7 @@ unsigned long _copy_to_user(void __user *to, const void *from, unsigned long len
         memcpy((void __force *)to, from, length);
         return 0;
     }
-    return linux_compatibility_user_write((void __force *)to, from, length);
+    return user_copy_unlocked(linux_compatibility_user_write, (void __force *)to, from, length);
 }
 
 /* get_user/put_user call these with x86's register convention (arch/x86/lib/getuser.S, putuser.S). */

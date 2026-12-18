@@ -96,8 +96,10 @@ modules would require their own compatible userspace. Keep these paths distinct.
   - Shim threads hold it from `task_main` to their end and give it up only when they block or yield (`task_block`,
     `task_yield`); they take it again and set `current_task` when they run.
   - Other threads take it in `linux_compatibility_call_enter` and drop it in `call_leave` at the outermost level.
-  - Lock order: the kernel lock, then the shim lock ([scheduler.md](../kernel/scheduler.md#lock-order)). Waiting for
-    the shim lock sleeps, which gives up the kernel lock, so a holder that needs the kernel lock always gets it.
+  - Lock order: the address-space locks, the network lock and the kernel lock come before the shim lock
+    ([scheduler.md](../kernel/scheduler.md#lock-order)). Waiting for the shim lock sleeps, which gives up the kernel
+    lock; the bridge drops the shim lock around calls that take the network lock and around user copies that may
+    fault ([bluetooth.md](bluetooth.md#locking-klock-1)).
 - Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
   thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call, and a user
   thread gets a temporary one for the length of the call (`linux_compatibility_call_enter`). The bridge

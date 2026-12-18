@@ -18,6 +18,7 @@ checks=(
     "OCARINA-BT-PAIR-OK|H35: pairing the user confirms on both sides succeeds and stores a link key"
     "OCARINA-BT-L2CAP-OK|H35: L2CAP data both ways at medium security"
     "OCARINA-BT-RFCOMM-OK|H35: RFCOMM 64 KiB each way, checksums match"
+    "OCARINA-BT-RACE-OK|KLOCK-1: two threads on two L2CAP channels at once (2 CPUs), every packet intact"
     "OCARINA-BT-RECONNECT-OK|H35: reconnect with the stored key asks for no new consent"
     "OCARINA-BT-UNPAIR-OK|H35: after unpairing, a secure connection needs consent again"
     "OCARINA-BT-HID-DEVICE-OK|H36: an HIDP keyboard appears as /dev/input/event*"
@@ -38,7 +39,7 @@ build_disk() {
     cp "$(find "$tools" -name busybox -type f | head -1)" "$root/bin/busybox"
     for applet in sh echo kill test sleep; do ln -s busybox "$root/bin/$applet"; done
     cp "$tools/usr/bin/btvirt" "$root/bin/"
-    gcc -static -O2 -Wall -Wextra -o "$root/bin/bluetooth_guest_test" tools/test/bluetooth/bluetooth_guest_test.c || return 1
+    gcc -static -O2 -Wall -Wextra -pthread -o "$root/bin/bluetooth_guest_test" tools/test/bluetooth/bluetooth_guest_test.c || return 1
     cat >"$root/ocarina-autostart" <<'EOF'
 #!/mnt/sda/bin/sh
 export PATH=/mnt/sda/bin
@@ -62,7 +63,7 @@ if ! build_disk >"$directory/disk.log" 2>&1; then
 fi
 printf '%s\n' "OCARINA-BT-TEST-DONE" >"$directory/expected"
 boot_until "$log" "$BOOT_TIMEOUT_SECONDS" "$directory/expected" -- \
-    -machine q35 -cpu "$cpu" -m 1G -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
+    -machine q35 -cpu "$cpu" -smp 2 -m 1G -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
     -drive file="$directory/bluetooth.img",if=none,id=bluetooth0,format=raw -device ide-hd,drive=bluetooth0,bus=ide.0
 grep -Fq 'OCARINA-BT-TEST-DONE' "$log" || { report FAIL "Bluetooth guest did not complete"; tail -n 4 "$log.qemu"; }
 for check in "${checks[@]}"; do expect_line "$log" "${check%%|*}" "${check#*|}"; done

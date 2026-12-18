@@ -341,8 +341,9 @@ Take locks in this order; never the reverse.
    reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
    lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
-   The Linux driver shim's **shim lock** (sleeping, `kernel_bridge.c`) also comes after the kernel lock; Linux code holds
-   it while it runs ([linux-driver-compatibility.md](../drivers/linux-driver-compatibility.md#threads-and-the-shim-lock)).
+   The Linux driver shim's **shim lock** (sleeping, `kernel_bridge.c`) comes after the kernel lock, the network lock and
+   the address-space locks: Linux code holds it while it runs and drops it around user copies and network-lock calls
+   ([bluetooth.md](../drivers/bluetooth.md#locking-klock-1)).
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).

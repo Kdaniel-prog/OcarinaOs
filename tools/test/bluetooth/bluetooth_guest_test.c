@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@
 #define MGMT_OP_SET_IO_CAPABILITY     0x0018
 #define MGMT_OP_PAIR_DEVICE           0x0019
 #define MGMT_OP_UNPAIR_DEVICE         0x001B
+#define MGMT_OP_GET_CONNECTIONS       0x0015
 #define MGMT_OP_USER_CONFIRM_REPLY    0x001C
 #define MGMT_OP_USER_CONFIRM_NEG      0x001D
 #define MGMT_OP_START_DISCOVERY       0x0023
@@ -50,6 +52,7 @@
 #define IO_CAPABILITY_DISPLAY_YES_NO  0x01
 #define MGMT_STATUS_BUSY              0x0A
 #define MGMT_STATUS_DISCONNECTED      0x0E
+#define MGMT_STATUS_ALREADY_PAIRED    0x13
 #define DISCOVERY_BREDR               0x01
 #define TIMEOUT_MILLISECONDS          20000
 #define L2CAP_TEST_PSM                0x1001
@@ -58,6 +61,8 @@
 #define RFCOMM_TEST_CHANNEL           3
 #define RFCOMM_TEST_BYTES             (64 * 1024)
 #define SCO_TEST_FRAMES               8
+#define RACE_PACKETS                  300
+#define RACE_PACKET_BYTES             600
 
 typedef struct { uint8_t bytes[6]; } __attribute__((packed)) bdaddr_t;
 struct sockaddr_hci { uint16_t family, device, channel; };
@@ -210,6 +215,13 @@ static void discover(void) {
     printf("OCARINA-BT-DISCOVERY-OK\n");
 }
 
+/* Waits until hci0 has no link left, as a user would before the next step (at most 5 s). */
+static void links_wait_down(void) {
+    uint16_t connections = 0;
+    for (int attempt = 0; attempt < 50; attempt++, usleep(100000))
+        if (MGMT_COMMAND(MGMT_OP_GET_CONNECTIONS, 0, NULL, 0, &connections, sizeof(connections)) == 0 && connections == 0) return;
+}
+
 static int pair(int accept_on_peer) {
     agent.accept[0] = 1;
     agent.accept[1] = accept_on_peer;
@@ -219,11 +231,12 @@ static int pair(int accept_on_peer) {
     request[sizeof(struct address_info) - 1] = BDADDR_BREDR;
     request[sizeof(struct address_info)] = IO_CAPABILITY_DISPLAY_YES_NO;
     int status = MGMT_COMMAND(MGMT_OP_PAIR_DEVICE, 0, request, sizeof(request), NULL, 0);
-    for (int attempt = 0; attempt < 20 && (status == MGMT_STATUS_BUSY || status == MGMT_STATUS_DISCONNECTED); attempt++) {
+    int attempt = 0;
+    for (; attempt < 20 && (status == MGMT_STATUS_BUSY || status == MGMT_STATUS_DISCONNECTED); attempt++) {
         usleep(250000);   // the link of the previous attempt is still going down
         status = MGMT_COMMAND(MGMT_OP_PAIR_DEVICE, 0, request, sizeof(request), NULL, 0);
     }
-    return status;
+    return attempt && status == MGMT_STATUS_ALREADY_PAIRED ? 0 : status;   // the bond came from a retried attempt
 }
 
 static int bluetooth_socket(int type, int protocol) {
@@ -323,6 +336,44 @@ static void stream_both_ways(int first, int second) {
         }
         if (checksum(outgoing, sizeof(outgoing)) != checksum(incoming, sizeof(incoming))) fail("RFCOMM data differs");
     }
+}
+
+/* One of two channels driven at once: packets out over client, echoed back by server, every byte checked. */
+typedef struct { int client, server, failures; } race_channel_t;
+
+static void *race_channel_run(void *argument) {
+    race_channel_t *channel = argument;
+    uint8_t outgoing[RACE_PACKET_BYTES], echoed[RACE_PACKET_BYTES];
+    for (int packet = 0; packet < RACE_PACKETS; packet++) {
+        memset(outgoing, (uint8_t)(packet ^ channel->client), sizeof(outgoing));
+        if (send(channel->client, outgoing, sizeof(outgoing), 0) != sizeof(outgoing) ||
+            recv(channel->server, echoed, sizeof(echoed), 0) != sizeof(echoed) ||
+            send(channel->server, echoed, sizeof(echoed), 0) != sizeof(echoed) ||
+            recv(channel->client, echoed, sizeof(echoed), 0) != sizeof(echoed) || memcmp(outgoing, echoed, sizeof(echoed)))
+            channel->failures++;
+    }
+    return NULL;
+}
+
+/* KLOCK-1: two threads on two L2CAP channels at once, on two CPUs, through the lock-free AF_BLUETOOTH files. */
+static void race_round(void) {
+    race_channel_t channels[2];
+    int listeners[2];
+    pthread_t threads[2];
+    for (int index = 0; index < 2; index++) {
+        listeners[index] = l2cap_listen((uint16_t)(L2CAP_TEST_PSM + 2 + 2 * index), 0);
+        channels[index] = (race_channel_t){ l2cap_connect((uint16_t)(L2CAP_TEST_PSM + 2 + 2 * index), 0), accept(listeners[index], NULL, NULL), 0 };
+        if (channels[index].client < 0 || channels[index].server < 0) fail("race channels");
+    }
+    for (int index = 0; index < 2; index++) pthread_create(&threads[index], NULL, race_channel_run, &channels[index]);
+    for (int index = 0; index < 2; index++) pthread_join(threads[index], NULL);
+    if (channels[0].failures || channels[1].failures) fail("a packet was lost or changed while both channels ran");
+    for (int index = 0; index < 2; index++) {
+        close(channels[index].client);
+        close(channels[index].server);
+        close(listeners[index]);
+    }
+    printf("OCARINA-BT-RACE-OK %d packets on each of 2 channels at once\n", RACE_PACKETS);
 }
 
 static void rfcomm_round(void) {
@@ -501,6 +552,7 @@ int main(void) {
     int rejected = pair(0);
     if (rejected == 0 || agent.requests[1] == 0 || agent.new_link_keys) fail("pairing went through although the user said no");
     printf("OCARINA-BT-PAIR-REJECTED-OK status %d\n", rejected);
+    links_wait_down();
     int paired = pair(1);
     printf("[agent] pairing with consent: status %d, requests %d/%d, new link keys %d\n", paired, agent.requests[0],
            agent.requests[1], agent.new_link_keys);
@@ -508,6 +560,7 @@ int main(void) {
     printf("OCARINA-BT-PAIR-OK\n");
     l2cap_round(BT_SECURITY_MEDIUM, "OCARINA-BT-L2CAP-OK");
     rfcomm_round();
+    race_round();
     agent.requests[0] = agent.requests[1] = 0;
     l2cap_round(BT_SECURITY_MEDIUM, "OCARINA-BT-RECONNECT-OK");
     if (agent.requests[0] || agent.requests[1]) fail("the stored bond asked for consent again");
@@ -518,6 +571,7 @@ int main(void) {
     memcpy(unpair, &addresses[1], sizeof(bdaddr_t));
     unpair[sizeof(struct address_info)] = 1;   // and disconnect
     if (MGMT_COMMAND(MGMT_OP_UNPAIR_DEVICE, 0, unpair, sizeof(unpair), NULL, 0) != 0) fail("unpair");
+    links_wait_down();
     agent.accept[1] = 0;
     agent.requests[0] = agent.requests[1] = 0;
     int listener = l2cap_listen(L2CAP_TEST_PSM, BT_SECURITY_MEDIUM);
