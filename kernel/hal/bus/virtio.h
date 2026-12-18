@@ -44,6 +44,7 @@ typedef struct {
     interrupt_handler_t  configuration_handler;   /* device configuration changed, NULL = not watched */
     void                *configuration_context;
     int16_t              configuration_vector;    /* its own MSI-X vector + 1, 0 = none */
+    uint32_t             features;                /* feature word 0 as negotiated, offered again on resume */
 } virtio_device_t;
 
 typedef struct {
@@ -97,6 +98,9 @@ int  virtio_transport_attach_configuration_interrupt(const pci_device_t *pci_dev
 /* Sets up queue_index with at most maximum_size entries; every used buffer raises the attached interrupt. */
 int  virtio_transport_setup_queue(virtio_device_t *device, uint16_t queue_index, uint16_t maximum_size, virtqueue_t *queue);
 void virtio_transport_set_driver_ok(virtio_device_t *device);
+/* Resume after a reset: the probe's features, then each queue empty on its old rings; 1 on success (docs/drivers/sleep.md). */
+int  virtio_transport_restore(virtio_device_t *device);
+int  virtio_transport_restore_queue(virtio_device_t *device, virtqueue_t *queue);
 /* Sleeps until a reset completes; returns 0 if the device never reads back status 0 (it may still use its queues and buffers). */
 int  virtio_transport_reset(virtio_device_t *device);
 void virtio_transport_set_failed(virtio_device_t *device);

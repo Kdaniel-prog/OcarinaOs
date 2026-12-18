@@ -148,7 +148,7 @@ static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_devic
     return 0;
 }
 
-static int virtio_block_initialize_device(const pci_device_t *pci_device) {
+static int virtio_block_initialize_device(device_t *virtio_device, const pci_device_t *pci_device) {
     if (virtio_block_devices_used >= VIRTIO_BLOCK_DEVICE_MAXIMUM) return -ENOSPC;
     virtio_block_device_t *device = &virtio_block_devices[virtio_block_devices_used];
     if (!virtio_transport_map_regions(pci_device, &device->transport)) {
@@ -164,6 +164,7 @@ static int virtio_block_initialize_device(const pci_device_t *pci_device) {
     }
     virtio_transport_set_driver_ok(&device->transport);
     virtio_block_devices_used++;
+    virtio_device->driver_data = device;
 
     volatile uint32_t *capacity = (volatile uint32_t *)device->transport.device_configuration;
     block_device_t description = {
@@ -183,12 +184,32 @@ static int virtio_block_initialize_device(const pci_device_t *pci_device) {
 }
 
 static int virtio_block_probe(device_t *device) {
-    return virtio_block_initialize_device(virtio_pci_device_of(device));
+    return virtio_block_initialize_device(device, virtio_pci_device_of(device));
 }
+
+/* The block layer holds every transfer while devices sleep, so the queue is idle here. */
+static int virtio_block_suspend(device_t *device) {
+    virtio_block_device_t *block = device->driver_data;
+    return virtio_transport_reset(&block->transport) ? 0 : -EIO;
+}
+
+static int virtio_block_resume(device_t *device) {
+    virtio_block_device_t *block = device->driver_data;
+    if (!virtio_transport_restore(&block->transport) || !virtio_transport_restore_queue(&block->transport, &block->queue)) {
+        block->failed = 1;
+        serial_puts("[virtio-blk] resume failed, device offline\n");
+        return -EIO;
+    }
+    virtio_transport_set_driver_ok(&block->transport);
+    return 0;
+}
+
+static const device_power_operations_t virtio_block_power = { .suspend = virtio_block_suspend, .resume = virtio_block_resume };
 
 static const virtio_device_id_t virtio_block_identifiers[] = { VIRTIO_ID_BLOCK, 0 };
 static device_driver_t virtio_block_driver = {
     .name = "virtio_blk", .bus = &virtio_bus_type, .identifiers = virtio_block_identifiers, .probe = virtio_block_probe,
+    .power = &virtio_block_power,
 };
 
 void virtio_block_initialize(void) { driver_register(&virtio_block_driver); }
