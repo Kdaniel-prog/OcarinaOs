@@ -39,6 +39,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/hal/platform/acpi/acpi_bus.c kernel/drivers/i2c/i2c_core.c kernel/drivers/i2c/hid/i2c_hid.c kernel/drivers/i2c/i2c_acpi.c kernel/drivers/i2c/controllers/designware.c kernel/drivers/i2c/controllers/intel_lpss.c \
             kernel/hal/platform/acpi/devices/acpi_embedded_controller.c \
             kernel/hal/platform/acpi/acpi_events.c \
+            kernel/hal/platform/acpi/sleep/acpi_sleep.c \
             kernel/hal/platform/acpi/devices/acpi_power_supply.c \
             kernel/hal/platform/acpi/devices/acpi_video.c \
             kernel/hal/platform/acpi/acpi_power.c \
@@ -53,6 +54,9 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/hal/platform/time/hpet.c \
             kernel/hal/platform/time/rtc.c \
             kernel/hal/cpu/cpu.c \
+            kernel/hal/cpu/suspend/cpu_state.c \
+            kernel/hal/cpu/suspend/cpu_suspend.c \
+            kernel/hal/cpu/smp/real_mode_trampoline.c \
             kernel/hal/cpu/interrupts/local_apic.c \
             kernel/hal/cpu/smp/smp.c \
             kernel/hal/cpu/smp/tlb.c \
@@ -86,7 +90,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/lib/crypto/random.c \
             kernel/lib/text/text.c \
             kernel/device/device.c \
-            kernel/power/device_cycle.c kernel/power/device_power.c \
+            kernel/power/device_cycle.c kernel/power/sleep/sleep_sysfs.c kernel/power/sleep/system_sleep.c kernel/power/sleep/thread_freezer.c \
             kernel/device/uevent.c \
             kernel/device/cpu.c \
             kernel/lib/memory.c \
@@ -232,7 +236,9 @@ UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
 ASM_SRCS := kernel/sched/context_switch.asm \
             kernel/core/kexec/kexec_relocate.asm \
             kernel/arch/x86_64/irq.asm \
+            kernel/arch/x86_64/real_mode_trampoline.asm \
             kernel/arch/x86_64/smp_entry.asm \
+            kernel/arch/x86_64/suspend_context.asm \
             kernel/arch/x86_64/syscall.asm \
             kernel/arch/x86_64/user_copy.asm \
             kernel/compatibility/linux/vdso/vdso_image.asm

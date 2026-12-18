@@ -17,3 +17,5 @@ void    vdso_initialize(void);
 /* Maps the clock page and the image into a new address space; returns the image address (AT_SYSINFO_EHDR) or a negative errno. */
 int64_t vdso_map(address_space_t *space);
 void    vdso_realtime_publish(const vdso_realtime_t *realtime);
+/* The TSC base and the time spent suspended, at boot and after a resume from S3 re-based the clock. */
+void    vdso_clock_publish(void);

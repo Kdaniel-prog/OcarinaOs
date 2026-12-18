@@ -123,6 +123,10 @@ Device 1AF4:1059 on the shared modern transport (`kernel/hal/bus/virtio.c`), wit
   pointer (`stream_application_moved`); capture keeps buffers queued up to one buffer ahead.
 - The device interrupt only wakes the services thread. The `service` hook then collects used messages, advances the
   position and counts one period per completed period-sized message.
+- Sleep: `suspend` takes the card lock (no PCM call meets the reset device), drops the messages in flight (their bytes
+  are queued again from the last completed position) and resets the device; `resume` restores the transport and its
+  three queues, sends `SET_PARAMS` and `PREPARE` for a prepared stream and `START` for a running one, then releases the
+  lock. HDA does the same with its controller ([sleep.md](sleep.md#driver-resume)).
 
 ## Proof (`make test` steps 11 and 17)
 `distribution/userspace/alsa_test` (module `alsa_test`, started after `drm_test`) uses raw ioctls only. For every card

@@ -93,13 +93,22 @@ static void cpu_processor_number_initialize(uint32_t cpu_index) {
 /* Hook for CPU microcode updates (backlog ticket INST-2); there is no microcode loader yet. */
 static void cpu_microcode_update(void) { }
 
-void cpu_initialize_current(uint32_t cpu_index) {
-    cpu_microcode_update();
-    cpu_enable_features(cpu_index);
+static void cpu_tables_load(uint32_t cpu_index) {
     gdt_initialize_cpu(cpu_index);
     idt_load();
     per_cpu_install(cpu_index);
     cpu_syscall_initialize();
     cpu_processor_number_initialize(cpu_index);
     machine_check_initialize();
+}
+
+void cpu_initialize_current(uint32_t cpu_index) {
+    cpu_microcode_update();
+    cpu_enable_features(cpu_index);
+    cpu_tables_load(cpu_index);
+}
+
+void cpu_resume_current(uint32_t cpu_index) {
+    cpu_microcode_update();
+    cpu_tables_load(cpu_index);
 }

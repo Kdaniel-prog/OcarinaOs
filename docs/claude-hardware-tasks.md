@@ -48,7 +48,7 @@ The USB worker owns core changes. After H01, publish the stream interface before
 | H08 | USB HID boot devices, `drivers/usb/usb_hid*` | Keyboard LED updates, release on detach, wheel and side buttons using the correct report protocol. Test ordinary three-byte mice too. |
 | H09 | USB storage, `drivers/usb/usb_storage*` | Enumerate multiple LUNs, isolate failures per LUN and rerun `tools/test/hardware/usb_large_disk.sh`. |
 | H10 | USB Attached SCSI after host stream support | Queue concurrent reads on a disposable disk, abort a command and recover after reset without misdirected writes. |
-| H11 | USB hub and controller power callbacks after H01 | Suspend with a keyboard and disk attached, restore rings and endpoints, then enumerate a newly attached device. |
+| H11 | USB hub and controller power callbacks after H01 | Suspend with a keyboard and disk attached, restore rings and endpoints, then enumerate a newly attached device. ✅ Done 2026-12-18 (hw-power, with PWR-6): xHCI suspend/resume, reset-resume of root devices, re-enumeration; step 30 attaches a USB disk during S3 ([usb.md](drivers/usb.md#system-sleep)). |
 | H12 | USB-C connector and power reporting, `drivers/typec/` | Detect plug orientation, roles and negotiated power on ACPI UCSI hardware. Verify reconnect and unsupported firmware handling. |
 | H13 | Docking after H12 | Enumerate USB, Ethernet and audio on dock attach and remove stale devices on detach. Coordinate display routing with the GPU owner. |
 
@@ -77,7 +77,7 @@ The USB worker owns core changes. After H01, publish the stream interface before
 | H27 | SATA hotplug after H24 and H26 | Reconnect a disk under QEMU AHCI and on a hotplug-capable port. Confirm partition and device-node replacement. |
 | H28 | NVMe multiqueue after H25, `drivers/storage/nvme*` | Run simultaneous I/O, wrap queues and inject a controller timeout. Verify readback after reset. |
 | H29 | Disk health reporting | Expose read-only NVMe health and ATA SMART information. Compare temperature and error counts against a known reference. |
-| H30 | VirtIO block power callbacks with transport owner | Recreate queues and repeat reads and flushes after a device cycle. Avoid edits to shared VirtIO code without coordination. |
+| H30 | VirtIO block power callbacks with transport owner | Recreate queues and repeat reads and flushes after a device cycle. Avoid edits to shared VirtIO code without coordination. ✅ Done 2026-12-18 (hw-power, with PWR-6): `virtio_transport_restore`/`_restore_queue`, virtio-blk, -net and -snd resume; step 30 writes and reads virtio-blk after every S3 and s2idle cycle. virtio-gpu stays with the GPU worker. |
 
 ## Wireless, Ethernet and sound
 

@@ -24,6 +24,8 @@ static int suspend_bus(device_t *device) { return record(device, 'C'); }
 static int resume_bus(device_t *device) { return record(device, 'E'); }
 static int resume_driver(device_t *device) { return record(device, 'G'); }
 
+static int platform_sleep(void) { return record(&(device_t){ 0 }, 'P'); }
+
 static void check_cycle(char failure, const char *expected) {
     const device_power_operations_t bus_power = { .suspend = suspend_bus, .resume = resume_bus };
     const device_power_operations_t driver_power = { .suspend = suspend_driver, .resume = resume_driver };
@@ -35,7 +37,7 @@ static void check_cycle(char failure, const char *expected) {
     event_count = 0;
     reported_success = 0;
     fail_at = failure;
-    assert(device_power_cycle(&parent, &child) == (failure ? -5 : 0));
+    assert(device_power_cycle(&parent, &child, platform_sleep) == (failure ? -5 : 0));
     events[event_count] = 0;
     assert(!strcmp(events, expected));
     assert(!parent.suspended && !child.suspended);
@@ -43,11 +45,12 @@ static void check_cycle(char failure, const char *expected) {
 }
 
 int main(void) {
-    check_cycle(0, "BDACEGFH");
+    check_cycle(0, "BDACPEGFH");
     check_cycle('B', "B");
     check_cycle('A', "BDAFH");
     check_cycle('C', "BDACGFH");
-    check_cycle('F', "BDACEGF");
-    check_cycle('G', "BDACEGFH");
+    check_cycle('P', "BDACPEGFH");
+    check_cycle('F', "BDACPEGF");
+    check_cycle('G', "BDACPEGFH");
     return 0;
 }

@@ -485,17 +485,21 @@ static int hda_stream_prepare(sound_card_t *card, int direction, const sound_str
     hda_stream_write32(stream, HDA_STREAM_CONTROL, hda_stream_idle_control(stream));
     hda_converters_bind(codec, direction, format);
     hda_stream_interrupt_enable(codec->controller, stream, 1);
+    stream->setup = *setup;
+    stream->prepared = 1;
     return 0;
 }
 
 static void hda_stream_start(sound_card_t *card, int direction) {
-    const hda_stream_t *stream = hda_stream_of(card, direction);
+    hda_stream_t *stream = hda_stream_of(card, direction);
+    stream->running = 1;
     hda_stream_write32(stream, HDA_STREAM_CONTROL, hda_stream_idle_control(stream) | HDA_STREAM_CONTROL_RUN);
 }
 
 /* Clearing RUN pauses the DMA engine; LPIB keeps its value, so a later RUN resumes where it stopped. */
 static void hda_stream_stop(sound_card_t *card, int direction) {
-    const hda_stream_t *stream = hda_stream_of(card, direction);
+    hda_stream_t *stream = hda_stream_of(card, direction);
+    stream->running = 0;
     hda_stream_write32(stream, HDA_STREAM_CONTROL, hda_stream_idle_control(stream));
     POLL_UNTIL(!(hda_stream_read32(stream, HDA_STREAM_CONTROL) & HDA_STREAM_CONTROL_RUN), HDA_RING_TIMEOUT_MICROSECONDS);
 }
@@ -507,6 +511,7 @@ static uint32_t hda_stream_position(sound_card_t *card, int direction) {
 
 static void hda_stream_close(sound_card_t *card, int direction) {
     hda_codec_t *codec = card->driver_data;
+    codec->streams[direction].prepared = 0;
     hda_stream_interrupt_enable(codec->controller, &codec->streams[direction], 0);
     hda_converters_bind(codec, direction, 0);
 }
@@ -756,9 +761,67 @@ static void hda_shutdown(device_t *device) {
     hda_link_reset(device->driver_data);
 }
 
+/* ── System sleep: the card locks stay held from suspend to resume, so no PCM call or service pass touches the hardware ── */
+
+static void hda_cards_lock(const hda_controller_t *controller, int lock) {
+    for (int slot = 0; slot < controller->codec_count; slot++) {
+        if (!controller->codecs[slot]->registered) continue;
+        if (lock) sleep_lock_acquire(&controller->codecs[slot]->card.lock);
+        else sleep_lock_release(&controller->codecs[slot]->card.lock);
+    }
+}
+
+static int hda_suspend(device_t *device) {
+    hda_controller_t *controller = device->driver_data;
+    hda_cards_lock(controller, 1);
+    for (int slot = 0; slot < controller->codec_count; slot++)
+        for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
+            if (controller->codecs[slot]->streams[direction].registers) hda_stream_reset(&controller->codecs[slot]->streams[direction]);
+    sleep_lock_acquire(&controller->lock);
+    hda_link_reset(controller);
+    controller->suspended = 1;
+    sleep_lock_release(&controller->lock);
+    return 0;
+}
+
+/* Linux hda_codec_runtime_resume: the codec lost its widget state; routes, volumes and jacks are programmed again. */
+static void hda_codec_resume(hda_codec_t *codec, uint16_t present_codecs) {
+    codec->lost = !(present_codecs & (1u << codec->address));
+    if (codec->lost) {
+        serial_puts("[HDA] codec did not come back after resume\n");
+        return;
+    }
+    hda_set(codec, codec->function_group, HDA_VERB_SET_POWER_STATE, HDA_POWER_STATE_D0);
+    if (!codec->registered) return;
+    hda_codec_routes_start(codec);
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) {
+        hda_stream_t *stream = &codec->streams[direction];
+        if (!stream->prepared) continue;
+        sound_stream_setup_t setup = stream->setup;
+        if (hda_stream_prepare(&codec->card, direction, &setup) == 0 && stream->running) hda_stream_start(&codec->card, direction);
+    }
+}
+
+static int hda_resume(device_t *device) {
+    hda_controller_t *controller = device->driver_data;
+    sleep_lock_acquire(&controller->lock);
+    int ready = hda_reset_controller(controller) && hda_setup_rings(controller);
+    controller->suspended = !ready;
+    if (ready) hda_interrupts_enable(controller);
+    sleep_lock_release(&controller->lock);
+    uint16_t present_codecs = ready ? hda_read16(controller, HDA_STATE_CHANGE_STATUS) & HDA_CODEC_MASK : 0;
+    for (int slot = 0; slot < controller->codec_count; slot++) hda_codec_resume(controller->codecs[slot], present_codecs);
+    hda_cards_lock(controller, 0);
+    if (!ready) serial_puts("[HDA] controller reset failed after resume\n");
+    return ready ? 0 : -EIO;
+}
+
+static const device_power_operations_t hda_power = { .suspend = hda_suspend, .resume = hda_resume };
+
 static const pci_device_id_t hda_identifiers[] = { PCI_CLASS_ENTRY(HDA_PCI_CLASS_MULTIMEDIA, HDA_PCI_SUBCLASS_AUDIO), PCI_TABLE_END };
 static device_driver_t hda_driver = {
     .name = "snd_hda_intel", .bus = &pci_bus_type, .identifiers = hda_identifiers, .probe = hda_controller_probe, .shutdown = hda_shutdown,
+    .power = &hda_power,
 };
 
 /* Every controller and codec first, then analog cards before HDMI-only ones, so card 0 is the jack even beside a GPU. */

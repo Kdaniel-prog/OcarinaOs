@@ -26,6 +26,10 @@
 #define SELF_TEST_SWITCHES             3
 #define GROUP_WEIGHT_MINIMUM           2                  /* Linux MIN_SHARES */
 #define DEFAULT_PERIOD_NANOSECONDS     100000000ULL       /* cpu.max default period, 100 ms */
+#define BOOTSTRAP_CPU                  0
+#define OFFLINE_TIMEOUT_TICKS          SYSTEM_TIMER_TICKS_PER_SECOND
+#define EINVAL                         22
+#define EBUSY                          16
 
 /* Linux sched_prio_to_weight: each nice step changes the CPU share by about 10 %. */
 static const uint32_t nice_to_weight[NICE_LEVELS] = {
@@ -54,6 +58,7 @@ static run_queue_t run_queues[SMP_MAXIMUM_CPUS];
 static thread_t    idle_threads[SMP_MAXIMUM_CPUS];   // each CPU's boot context
 static process_t   idle_process;
 static volatile uint64_t scheduler_cpu_mask;          // CPUs that run threads
+static volatile uint64_t offline_requested_mask;      // CPUs asked to leave, cleared by each CPU when it starts leaving
 static thread_t *finished_threads;                    // dead threads that have left every CPU, for the reaper
 static void (*thread_finished_hook)(void);
 static int  (*user_return_pending)(thread_t *thread);
@@ -442,11 +447,21 @@ static void check_preempt(const run_queue_t *queue, const thread_t *woken, uint3
         request_reschedule(cpu);
 }
 
+static int cpu_takes_threads(uint32_t cpu) {
+    return (scheduler_cpu_mask & (1ULL << cpu)) != 0;
+}
+
 /* Queue a runnable thread that is in no run queue (new, or moved off a CPU it may not use). */
 static void place_thread(thread_t *thread) {
     uint32_t cpu = select_cpu(thread, thread->cpu);
     run_queue_t *queue = &run_queues[cpu];
     uint64_t flags = spinlock_acquire_save(&queue->lock);
+    while (!cpu_takes_threads(cpu)) {   // the CPU went offline after select_cpu
+        spinlock_release_restore(&queue->lock, flags);
+        cpu = select_cpu(thread, thread->cpu);
+        queue = &run_queues[cpu];
+        flags = spinlock_acquire_save(&queue->lock);
+    }
     thread->cpu = cpu;
     enqueue(queue, thread);
     check_preempt(queue, thread, cpu);
@@ -622,7 +637,7 @@ static void schedule(void) {
     system_timer_update_ticks(now);
     utilization_event(queue, cpu->index, now, previous != queue->idle_thread);
     if (previous != queue->idle_thread) put_previous(queue, previous, cpu->index, now);
-    thread_t *next = pick_next(queue);
+    thread_t *next = cpu_takes_threads(cpu->index) ? pick_next(queue) : NULL;
     if (!next) next = queue->idle_thread;
     if (next == previous) {
         previous->state = THREAD_RUNNING;
@@ -726,7 +741,7 @@ void sched_wake(thread_t *thread) {
         uint32_t target_cpu = select_cpu(thread, source_cpu);
         run_queue_t *source = &run_queues[source_cpu], *target = &run_queues[target_cpu];
         run_queue_lock_pair(source, target);
-        if (thread->cpu != source_cpu) { run_queue_unlock_pair(source, target); continue; }
+        if (thread->cpu != source_cpu || !cpu_takes_threads(target_cpu)) { run_queue_unlock_pair(source, target); continue; }
         if (thread->state == THREAD_BLOCKED && !thread->on_cpu) {
             thread->wakeup_pending = 0;
             thread->cpu = target_cpu;
@@ -1056,6 +1071,55 @@ static void run_queue_prepare_current_cpu(void) {
     cpu->active_pagemap = (uint64_t)kernel_pagemap;
 }
 
+// ── CPU offline (docs/scheduler.md, "CPU offline and online") ─────────────
+
+/* The leftmost queued thread, searched through the group queues too. */
+static thread_t *first_queued_thread(const balanced_tree_node_t *node) {
+    if (!node) return NULL;
+    thread_t *found = first_queued_thread(node->left);
+    if (found) return found;
+    const sched_entity_t *entity = entity_of(node);
+    found = entity->owned ? first_queued_thread(entity->owned->ready.root) : thread_of(entity);
+    return found ? found : first_queued_thread(node->right);
+}
+
+/* The CPU's bit is already out of scheduler_cpu_mask, so place_thread picks an online CPU for each thread. */
+static void migrate_queued_threads(run_queue_t *queue) {
+    for (;;) {
+        spinlock_acquire(&queue->lock);
+        thread_t *thread = first_queued_thread(queue->root.ready.root);
+        if (thread) thread_dequeue(thread);
+        spinlock_release(&queue->lock);
+        if (!thread) return;
+        place_thread(thread);
+    }
+}
+
+/* Runs on the leaving CPU in its idle loop, interrupts off: hands over its work and parks for good. */
+static void __attribute__((noreturn)) cpu_leave(per_cpu_t *cpu, run_queue_t *queue) {
+    migrate_queued_threads(queue);
+    timer_migrate_cpu(cpu->index, BOOTSTRAP_CPU);
+    request_reschedule(BOOTSTRAP_CPU);   // reprograms its timer for the events it took over
+    queue->in_idle_loop = 0;
+    cpu->idle = 0;
+    smp_offline_current_cpu();
+}
+
+int sched_cpu_offline(uint32_t cpu) {
+    uint64_t bit = 1ULL << cpu;
+    if (cpu == BOOTSTRAP_CPU || cpu >= SMP_MAXIMUM_CPUS || !(scheduler_cpu_mask & bit)) return -EINVAL;
+    __atomic_and_fetch(&scheduler_cpu_mask, ~bit, __ATOMIC_SEQ_CST);
+    __atomic_or_fetch(&offline_requested_mask, bit, __ATOMIC_SEQ_CST);
+    request_reschedule(cpu);
+    if (smp_wait_for_cpu_offline(cpu, tick_count + OFFLINE_TIMEOUT_TICKS)) return 0;
+    if (__atomic_fetch_and(&offline_requested_mask, ~bit, __ATOMIC_SEQ_CST) & bit) {
+        __atomic_or_fetch(&scheduler_cpu_mask, bit, __ATOMIC_SEQ_CST);   // it never started leaving: it stays
+        return -EBUSY;
+    }
+    smp_wait_for_cpu_offline(cpu, 0);   // it is on its way out with interrupts off
+    return 0;
+}
+
 void sched_idle(void) {
     __asm__ volatile("cli");
     per_cpu_t *cpu = per_cpu_current();
@@ -1066,6 +1130,9 @@ void sched_idle(void) {
     for (;;) {
         cpu = per_cpu_current();
         run_queue_t *queue = &run_queues[cpu->index];
+        uint64_t bit = 1ULL << cpu->index;
+        if ((offline_requested_mask & bit) && (__atomic_fetch_and(&offline_requested_mask, ~bit, __ATOMIC_SEQ_CST) & bit))
+            cpu_leave(cpu, queue);
         if (cpu->reschedule_requested || queue->root.thread_count || steal_thread(cpu->index)) {
             schedule();
             continue;

@@ -899,6 +899,7 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
     bash tools/test/system/install_test.sh "$work_directory" "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/install.report" 2>&1 &
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
+bash tools/test/hardware/system_sleep.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sleep.report" 2>&1 &
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1150,6 +1151,10 @@ else
     report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
     expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
 fi
+
+echo "== 30. System sleep (q35, 4 CPUs: S3 and s2idle woken by the RTC alarm, QMP, a USB key and the power button)"
+cat "$work_directory/sleep.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/sleep.report")))
 
 echo
 report_stuck_processes "$work_directory"

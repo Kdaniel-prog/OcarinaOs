@@ -49,6 +49,8 @@ struct cpu_frequency_policy {
 void     cpu_frequency_initialize(void);
 /* Boot self-test: schedutil against a fake driver and synthetic utilization; prints the result. */
 void     cpu_frequency_self_test(void);
+/* After a system sleep: every CPU runs its driver setup again and programs its frequency at the next scheduler event. */
+void     cpu_frequency_resume(void);
 /* Passive cooling: direction > 0 lowers cpu's maximum one step, < 0 raises it; returns the steps now applied. */
 uint32_t cpu_frequency_thermal_adjust(uint32_t cpu, int direction);
 /* A limit changed (_PPC, thermal): the CPU re-evaluates at its next scheduler event, which this requests. */

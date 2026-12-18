@@ -5,6 +5,7 @@
 #include "drivers/input/evdev/evdev.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "vfs/pseudo_filesystems/sysfs/sysfs.h"
+#include "lib/locks/sleep_lock.h"
 #include <uacpi/notify.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
@@ -24,7 +25,8 @@ typedef struct {
     uacpi_namespace_node *node;
     uint8_t               levels[BRIGHTNESS_LEVEL_MAXIMUM];   /* ascending, without the two defaults */
     uint32_t              level_count;
-    uint32_t              brightness;                         /* index into levels */
+    uint32_t              brightness;                         /* index into levels, written under lock */
+    sleep_lock_t          lock;                               /* _BCM and brightness change together (store, resume) */
     char                  name[16];
 } acpi_video_t;
 
@@ -72,7 +74,7 @@ static uint32_t brightness_query(const acpi_video_t *output) {
 }
 
 static int brightness_show(void *object, text_t *text) {
-    return text_append_decimal_line(text, ((const acpi_video_t *)object)->brightness);
+    return text_append_decimal_line(text, __atomic_load_n(&((const acpi_video_t *)object)->brightness, __ATOMIC_ACQUIRE));
 }
 
 static int actual_brightness_show(void *object, text_t *text) {
@@ -93,8 +95,10 @@ static int brightness_store(void *object, const char *buffer, uint64_t length) {
     acpi_video_t *output = object;
     uint64_t index;
     if (!text_parse_decimal(buffer, length, &index) || index >= output->level_count) return -EINVAL;
+    sleep_lock_acquire(&output->lock);
     int result = level_set(output, (uint32_t)index);
-    if (result == 0) output->brightness = (uint32_t)index;
+    if (result == 0) __atomic_store_n(&output->brightness, (uint32_t)index, __ATOMIC_RELEASE);
+    sleep_lock_release(&output->lock);
     return result;
 }
 
@@ -133,6 +137,7 @@ static int video_probe(device_t *model_device) {
     if (output_count == VIDEO_OUTPUT_MAXIMUM) return -ENOSPC;
     acpi_video_t *output = &outputs[output_count];
     output->node = acpi_bus_node(model_device);
+    output->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
     if (!levels_read(output)) return -ENODEV;
     output->brightness = brightness_query(output);
     text_t name = TEXT_INITIALIZER(output->device.name);
@@ -160,8 +165,11 @@ static int video_probe(device_t *model_device) {
 
 /* The firmware may reset the panel in S3 and S4: put the last brightness back. */
 static int video_resume(device_t *model_device) {
-    const acpi_video_t *output = model_device->driver_data;
-    return level_set(output, output->brightness);
+    acpi_video_t *output = model_device->driver_data;
+    sleep_lock_acquire(&output->lock);
+    int result = level_set(output, output->brightness);
+    sleep_lock_release(&output->lock);
+    return result;
 }
 
 static const device_power_operations_t video_power = { .resume = video_resume };

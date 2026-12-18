@@ -100,7 +100,31 @@ contents, for example `dd if=/dev/urandom of=stick-b.img bs=1M count=64` written
 3. Expected: reads through descriptor 3 and `cat /mnt/sdX/file` fail with `EIO`, `sync` reports no write to stick B, and
    `cmp` of stick B against `stick-b.img` on another machine finds no difference. Repeat with a USB hub and with a card reader.
 
+## System sleep: S3 and s2idle (PWR-6)
+PHYSICAL HARDWARE REQUIRED. QEMU covers S3 and s2idle on q35 (step 30, [drivers/sleep.md](drivers/sleep.md)); real
+firmware, chipsets and devices are not covered there.
+Hardware: the lab PC (B760, desktop: S3 in its firmware, no lid), and a 2020+ laptop with only Modern Standby (s2idle)
+if one is available. Attach a USB keyboard, a USB stick, the SATA disk, Ethernet, and play sound through HDA.
+1. `cat /sys/power/state /sys/power/mem_sleep`: expected `freeze mem` and `s2idle [deep]` on the lab PC; on an
+   s2idle-only laptop `[s2idle]` alone.
+2. `echo +20 > /sys/class/rtc/rtc0/wakealarm; echo mem > /sys/power/state` ten times in a row. Expected: the fans and
+   the power LED go off (real S3: measure the wall power, under 3 W), the RTC wakes the machine each time, the log shows
+   `[sleep] resumed from S3`, `/sys/devices/system/cpu/online` lists every CPU, `date` matches a wall clock, and the
+   checks of step 30 pass by hand: write and read a disk marker, ping the gateway, type on the USB keyboard, play
+   sound, the screen comes back.
+3. Wake by the power button, by a USB key press (needs the firmware's USB wake setting), and by the PS/2 keyboard if
+   the board has one. Expected: each wakes from S3 and from `freeze`.
+4. Plug a USB stick in while asleep. Expected: it shows up as a new disk after resume; the one attached before keeps
+   its name.
+5. s2idle-only laptop: `echo freeze > /sys/power/state`, close and open the lid, press a key. Expected: wake on each;
+   the LPS0 `_DSM` calls are logged and the platform's S0ix residency counter grows (Intel `SLP_S0` residency through
+   the PMC, not readable by OcarinaOs yet: check the power draw instead, about 1 W).
+6. EC wake events on laptops (battery, AC plug, `_Qxx`): plug the AC adapter during s2idle and S3. Expected: the
+   battery state is right after resume; whether it wakes depends on the firmware.
+7. Note every quirk: a resume that hangs (screen black, no ping), a device that fails (`resume failed` in the log), a
+   chipset register the firmware leaves wrong (like QEMU's PCIEXBAR, see sleep.md).
+
 ## Not checkable without hardware (summary)
 Intel HWP, AMD CPPC, `intel_idle` tables, real battery and lid behaviour, EC `_Qxx` events, PCI D3hot on igc and r8169 silicon,
-xHCI and virtio resume (not written yet), s2idle and S3 (PWR-6, not written yet), io.weight and io.max on real disks, cpuset
+S3 and s2idle on real firmware with real devices, S0ix residency and EC wake events (PWR-6), io.weight and io.max on real disks, cpuset
 partitions and memory cgroups under real pressure (CGROUP-2).

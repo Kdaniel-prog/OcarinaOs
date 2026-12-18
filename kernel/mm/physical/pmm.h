@@ -7,6 +7,8 @@
 
 /* Before pmm_init: one physical range the allocator must never hand out (pstore's ramoops region, docs/kernel/crash-capture.md). */
 void   pmm_reserve_before_init(uint64_t base, uint64_t length);
+/* Physical address of the one page below 1 MiB that pmm_init kept for the real-mode trampoline; 0 when there was none. */
+uint64_t pmm_real_mode_page(void);
 /* Builds the allocator from the Limine memory map; its metadata lives in the HHDM so every pagemap sees it. */
 void   pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset);
 

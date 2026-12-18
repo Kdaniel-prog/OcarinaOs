@@ -6,6 +6,8 @@
 void serial_init(void);
 /* Routes IRQ 4: the transmit ring drains on transmit-empty interrupts from now on. */
 void serial_interrupts_enable(void);
+/* After a system sleep, interrupts off: the UART lost its settings; program it again and restart the transmit ring. */
+void serial_resume(void);
 /* Received bytes go to handler, in interrupt context (the recovery console). */
 void serial_set_receive_handler(void (*handler)(char character));
 /* Kernel log console sink: queues the line plus CRLF if it fits whole; 0 when the ring is full. */
