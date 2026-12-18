@@ -288,7 +288,7 @@ static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_poin
 static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame_t *frame) {
     int is_current = process == linux_current_process();
     if (is_current) {
-        linux_thread_release_user_memory(linux_current_thread());
+        linux_thread_release_user_memory(linux_current_thread(), 0);
         linux_credentials_commit(plan->credentials.credentials);
     }
     io_uring_task_cancel(process);

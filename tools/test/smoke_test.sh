@@ -259,6 +259,7 @@ scheduler_checks=(
     "OCARINA-SCHED-SIGNAL-RACES-OK|kill, tgkill, sigqueue and sigaction under the process lock: 4 threads send 8000 real-time signals that are all handled while SIGUSR2 flips between ignored and handled, children stopped, continued and killed from another thread are reaped, ignored SIGCHLD reaps at once"
     "OCARINA-SCHED-UTS-RACES-OK|uname and sethostname under the process lock: 3 threads never see a torn host name while one thread changes it in its own UTS namespace"
     "OCARINA-SCHED-CGROUP-RACES-OK|clone(CLONE_THREAD) and thread exit under the cgroup lock: 2 threads start and join 300 threads each while the process moves between two cgroups; the pids counts settle at 0 and both cgroups are removed"
+    "OCARINA-SCHED-PI-RACES-OK|priority-inheritance futexes under the PI lock: 300 threads exit holding a robust PI mutex while 3 threads lock it; every owner death is seen once and the counter stays intact"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"

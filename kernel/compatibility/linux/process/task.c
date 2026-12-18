@@ -263,6 +263,7 @@ static int thread_creation_refused(const linux_process_t *process, const linux_t
 
 /* A thread that was never attached: thread_destroy finds it in no list. */
 static void thread_discard(linux_thread_t *linux) {
+    futex_release_pi_states(linux, 1);   /* a guessed TID in a PI word may have found it already */
     credentials_put(linux->credentials);
     user_threads_uncharge(linux->charged_uid);
     thread_destroy(linux->thread);
@@ -496,16 +497,12 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
 }
 
 /* Linux mm_release at exit and exec: robust locks get OWNER_DIED, clear_child_tid is zeroed if anyone shares the memory. */
-void linux_thread_release_user_memory(linux_thread_t *thread) {
+void linux_thread_release_user_memory(linux_thread_t *thread, int thread_exits) {
     linux_process_t *process = thread->process;
     uint64_t clear_child_tid = thread->clear_child_tid;
     thread->clear_child_tid = 0;
     if (process->address_space) futex_release_robust_list(thread, (int32_t)thread->thread->tid);
-    if (thread->pi_states) {
-        kernel_lock_acquire();   /* the priority-inheritance state still lives under the kernel lock */
-        futex_release_pi_states(thread);
-        kernel_lock_release();
-    }
+    futex_release_pi_states(thread, thread_exits);
     if (!process->address_space) return;
     if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
@@ -514,7 +511,7 @@ void linux_thread_release_user_memory(linux_thread_t *thread) {
 void linux_thread_exit(int32_t wait_status) {
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
-    linux_thread_release_user_memory(self);
+    linux_thread_release_user_memory(self, 1);
     user_threads_uncharge(self->charged_uid);
     process_lock_acquire();
     int last = --process->live_threads == 0;

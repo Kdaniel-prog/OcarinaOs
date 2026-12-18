@@ -1,7 +1,6 @@
 #include "futex.h"
 #include "sched/sched.h"
 #include "mm/heap/heap.h"
-#include "sched/kernel_lock.h"
 #include "compatibility/linux/process/process_lock.h"
 #include <stddef.h>
 
@@ -350,7 +349,6 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     case FUTEX_UNLOCK_PI:
     case FUTEX_WAIT_REQUEUE_PI:
     case FUTEX_CMP_REQUEUE_PI:
-        kernel_lock_acquire();   /* the priority-inheritance state still lives under the kernel lock */
         return futex_priority_inheritance_command(&call);
     default:                 return -ENOSYS;
     }

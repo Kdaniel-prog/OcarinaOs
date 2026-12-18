@@ -63,7 +63,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `getpid`, `gettid`, `getcpu` | read the caller's own process and thread |
 | `sched_yield` | the run queue locks |
 | `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
-| `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
+| `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the PI lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set with `signal_mask_set` ("Process lock") |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
@@ -79,7 +79,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `adjtimex`, `clock_adjtime`, `clock_settime`, `settimeofday` | `clock_lock` |
 | `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
 | `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
-| `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown, and a thread holding priority-inheritance futexes takes it to hand them on |
+| `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown; the PI lock hands on the priority-inheritance futexes an exiting thread holds |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -201,7 +201,7 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    with `tgkill` and `sigqueue` while `sigaction` flips the action, stops, continues and kills children from one thread
    while another collects them with `waitpid`, and checks that ignored SIGCHLD reaps at once. Left: delivery on the way
    back to user mode, which still takes the kernel lock around the process lock.
-10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance, then the
+10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance (done: the PI lock), then the
     remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
     descriptor-creating calls (table above), then `uname`, `sethostname`, `setdomainname` and `setns`
     (`OCARINA-SCHED-UTS-RACES`), then `clone(CLONE_THREAD)` and the exit of a thread that is not the last under the
@@ -429,7 +429,8 @@ and the thermal limits are in [drivers/platform.md](../drivers/platform.md#cpu-f
 ## Lock order
 Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
-   Then the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
+   Then the **PI lock** (`synchronization/futex/futex_priority_inheritance.c`; it reads and writes PI words under it),
+   the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
    **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
