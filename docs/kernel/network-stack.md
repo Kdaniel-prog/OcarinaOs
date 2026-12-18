@@ -98,7 +98,7 @@ ones with `IP_RECVERR` (glibc's resolver sets it). There is no error queue: `MSG
   W_est region, and K = 0 after a timeout. It uses integer bytes and milliseconds (the kernel has no FPU) and an integer
   cube root. cwnd only grows while at least half of it is in use (RFC 7661).
 - Buffer auto-tuning as Linux: the receive buffer grows once per receiver RTT to about twice what the reader took,
-  up to 6 MiB (`tcp_rcv_space_adjust`; the receiver RTT is the time to receive one window; it grows when the reader took more than the last measure, which starts at half the first window as Linux's `tcp_adv_win_scale` 1 does, so a reader keeping up with a full window grows it from the first RTT). The send buffer follows
+  up to 6 MiB (`tcp_rcv_space_adjust`; the receiver RTT is the time to receive one whole window as the last ACK announced it, Linux's `rcv_wnd`, in microseconds, so a nearly full buffer cannot shrink a sample to nothing; it grows when the reader took more than the last measure, which starts at half the first window as Linux's `tcp_adv_win_scale` 1 does, so a reader keeping up with a full window grows it from the first RTT). The send buffer follows
   2 cwnd up to 4 MiB (`tcp_sndbuf_expand`). `SO_RCVBUF`/`SO_SNDBUF` lock a buffer, and getsockopt reports the tuned size.
 - `TCP_INFO` returns the Linux 6.18 `struct tcp_info`: state, CA state, options, window scales, RTO, RTT and variance,
   MSS values, cwnd, ssthresh, windows, SACKed segments, retransmission and byte or segment counters.

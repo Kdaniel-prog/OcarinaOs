@@ -111,8 +111,9 @@ struct tcp_connection {
     /* RFC 6675 scoreboard; ends are exclusive (HighRxt + 1, RescueRxt + 1). */
     tcp_range_set_t        *sacked_ranges;
     uint32_t                high_retransmitted, rescue_end;
-    /* Receive buffer auto-tuning (Linux tcp_rcv_space_adjust). */
+    /* Receive buffer auto-tuning (Linux tcp_rcv_space_adjust); times in microseconds. */
     uint32_t                receive_rtt, receive_rtt_sequence, receive_space, receive_space_copied;
+    uint32_t                receive_window_announced;   /* window size in the last ACK (Linux rcv_wnd) */
     uint64_t                receive_rtt_start, receive_space_start;
     tcp_statistics_t        statistics;
     network_timer_t         retransmit_timer, persist_timer, keepalive_timer, state_timer;
@@ -592,6 +593,7 @@ static void send_segment(tcp_connection_t *connection, const tcp_segment_t *segm
     header->checksum = transport_checksum(&flow, packet->data, packet->length);
     if (flags & TCP_FLAG_ACK) {
         connection->receive_window_edge = connection->receive_next + window;
+        connection->receive_window_announced = window;
         connection->last_acknowledgment_sent = connection->receive_next;
     }
     count_sent(connection, segment);
@@ -960,8 +962,10 @@ int64_t tcp_send(tcp_connection_t *connection, const tcp_buffer_t *buffer) {
 }
 
 /* Receive buffer auto-tuning: once per receiver RTT, grow the buffer to twice what the reader took (Linux tcp_rcv_space_adjust). */
+static uint64_t receive_clock_microseconds(void) { return system_timer_nanoseconds() / 1000; }
+
 static void receive_space_adjust(tcp_connection_t *connection, uint32_t copied) {
-    uint64_t now = network_milliseconds();
+    uint64_t now = receive_clock_microseconds();
     connection->receive_space_copied += copied;
     if (!connection->receive_rtt || now - connection->receive_space_start < connection->receive_rtt) return;
     uint32_t taken = connection->receive_space_copied, space = maximum(connection->receive_space, 1);
@@ -1129,7 +1133,7 @@ void tcp_get_info(const tcp_connection_t *connection, struct tcp_info *info) {
     info->tcpi_rto = connection->retransmission_timeout * 1000;
     info->tcpi_rtt = connection->smoothed_rtt * 1000;
     info->tcpi_rttvar = connection->rtt_variance * 1000;
-    info->tcpi_rcv_rtt = connection->receive_rtt * 1000;
+    info->tcpi_rcv_rtt = connection->receive_rtt;
     info->tcpi_last_data_sent = milliseconds_since(statistics->last_data_sent);
     info->tcpi_last_data_recv = milliseconds_since(statistics->last_data_received);
     info->tcpi_last_ack_recv = milliseconds_since(statistics->last_ack_received);
@@ -1260,7 +1264,7 @@ static void become_established(tcp_connection_t *connection, const segment_t *se
     connection->congestion_window = minimum(TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss, maximum(2u * connection->send_mss, 14600));
     /* Linux starts from the window it advertises, half the buffer (tcp_adv_win_scale 1): a reader taking a whole window per RTT then grows it. */
     connection->receive_space = minimum(receive_window(connection) / 2, TCP_INITIAL_WINDOW_SEGMENTS * connection->send_mss);
-    connection->receive_space_start = network_milliseconds();
+    connection->receive_space_start = receive_clock_microseconds();
     network_timer_cancel(&connection->retransmit_timer);
     arm_keepalive(connection);
     connection_wakeup(connection);
@@ -1409,15 +1413,15 @@ static void store_out_of_order(tcp_connection_t *connection, const segment_t *se
     ring->extent = maximum(ring->extent, end);
 }
 
-/* The receiver's RTT for auto-tuning: the time to receive one advertised window (Linux tcp_rcv_rtt_measure). */
+/* The receiver's RTT for auto-tuning: the time to receive one whole announced window (Linux tcp_rcv_rtt_measure). */
 static void measure_receive_rtt(tcp_connection_t *connection) {
-    uint64_t now = network_milliseconds();
+    uint64_t now = receive_clock_microseconds();
     if (connection->receive_rtt_start) {
         if (sequence_less(connection->receive_next, connection->receive_rtt_sequence)) return;
         uint32_t sample = maximum((uint32_t)(now - connection->receive_rtt_start), 1);
         connection->receive_rtt = connection->receive_rtt ? minimum(connection->receive_rtt, sample) : sample;
     }
-    connection->receive_rtt_sequence = connection->receive_next + advertised_window(connection);
+    connection->receive_rtt_sequence = connection->receive_next + connection->receive_window_announced;
     connection->receive_rtt_start = now;
 }
 
