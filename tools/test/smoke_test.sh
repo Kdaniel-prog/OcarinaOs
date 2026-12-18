@@ -240,6 +240,9 @@ scheduler_checks=(
     "[SMP] 4 CPUs online|SMP: 4 CPUs schedule threads"
     "[SCHED] self-test: interrupt flag kept per thread|no interrupt-flag leak across context switches"
     "OCARINA-SCHED-PARALLEL-OK|threads run on several CPUs at once (sched_getcpu)"
+    "OCARINA-SCHED-SYSCALL-SCALING-OK|lock-free system calls: 4 threads make at least 2.5 times the gettid calls of one"
+    "OCARINA-SCHED-FUTEX-SCALING-OK|futex without the kernel lock: 4 threads make at least 2.5 times the futex wakes of one"
+    "OCARINA-SCHED-FAULT-SCALING-OK|page faults without the kernel lock: 4 threads fault at least 2 times the pages per second of one"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
@@ -951,7 +954,7 @@ fi
 echo "== 10. Scheduler + SMP + timers (q35, 4 CPUs, glibc scheduler test)"
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     report_checks "$work_directory/scheduler.log" "${scheduler_checks[@]}"
-    grep -ao 'OCARINA-SCHED-[A-Z]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
+    grep -ao 'OCARINA-SCHED-[A-Z-]*-[A-Z]* .*' "$work_directory/scheduler.log" | sed 's/^/        /'
     expect_no_crash "$work_directory/scheduler.log" "no CPU exception (scheduler)"
     report_checks "$work_directory/drm_stress.log" "${drm_stress_checks[@]}"
     grep -ao 'OCARINA-DRM-[A-Z]*-[A-Z]* .*' "$work_directory/drm_stress.log" | sed 's/^/        /'

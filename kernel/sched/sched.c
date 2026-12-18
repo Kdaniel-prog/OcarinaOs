@@ -309,12 +309,13 @@ static int entity_charge(sched_entity_t *entity, uint64_t delta) {
     return expired;
 }
 
-/* Charges the running thread and every group entity above it; returns 1 when a slice on the way ran out. */
+/* Charges the running thread and the group entities above it by the CPU clock; 1 when a slice on the way ran out. */
 static int account_current(run_queue_t *queue, uint64_t now) {
     thread_t *current = queue->current;
-    if (current == queue->idle_thread || now <= current->execution_start) return 0;
-    uint64_t delta = now - current->execution_start;
-    current->execution_start = now;
+    uint64_t clock = system_timer_cpu_clock();
+    if (current == queue->idle_thread || clock <= current->execution_start) return 0;
+    uint64_t delta = clock - current->execution_start;
+    current->execution_start = clock;
     current->runtime_nanoseconds += delta;
     queue->busy_nanoseconds += delta;
     if (current->group) group_charge(current, delta, now);
@@ -503,7 +504,8 @@ uint64_t sched_online_cpu_mask(void) { return scheduler_cpu_mask; }
 
 uint64_t sched_thread_runtime(const thread_t *thread) {
     uint64_t runtime = thread->runtime_nanoseconds;
-    if (thread == sched_current()) runtime += system_timer_nanoseconds() - thread->execution_start;
+    uint64_t clock = system_timer_cpu_clock();
+    if (thread == sched_current() && clock > thread->execution_start) runtime += clock - thread->execution_start;
     return runtime;
 }
 
@@ -587,7 +589,7 @@ static void switch_to(run_queue_t *queue, per_cpu_t *cpu, thread_t *previous, th
     next->state = THREAD_RUNNING;
     next->on_cpu = 1;
     next->cpu = cpu->index;
-    next->execution_start = now;
+    next->execution_start = system_timer_cpu_clock();
     queue->slice_end = now + slice_left(next);
     pressure_flags_set(previous, previous->pressure_flags & ~PRESSURE_TASK_RUNNING);
     pressure_flags_set(next, next->pressure_flags | PRESSURE_TASK_RUNNING);

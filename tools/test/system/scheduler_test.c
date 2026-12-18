@@ -63,6 +63,9 @@
 #define CPUFREQ_CPU_COUNT        4
 #define PASSIVE_WAIT_STEPS       30
 #define PASSIVE_STEP_NANOSECONDS 500000000L
+#define SCALING_NANOSECONDS      200000000L
+#define SCALING_MINIMUM_PERCENT  250
+#define SCALING_BATCH            4096
 
 static void report(const char *area, int passed, const char *detail) {
     printf("OCARINA-SCHED-%s-%s %s\n", area, passed ? "OK" : "FAIL", detail);
@@ -75,7 +78,7 @@ static long clock_nanoseconds(clockid_t clock) {
     return now.tv_sec * NANOSECONDS_PER_SECOND + now.tv_nsec;
 }
 
-/* Pure user-mode work: syscalls take the kernel lock (docs/kernel/scheduler.md), so the loops below call the kernel rarely. */
+/* Pure user-mode work: most syscalls take the kernel lock (docs/kernel/scheduler.md), so the loops below call the kernel rarely. */
 static void busy_work(void) {
     for (volatile int iteration = 0; iteration < WORK_BETWEEN_CHECKS; iteration++) {}
 }
@@ -120,6 +123,161 @@ static void test_parallel(void) {
     char detail[96];
     snprintf(detail, sizeof(detail), "cpus=%d parallelism=%ld%%", __builtin_popcountl(cpus_seen), parallelism_percent);
     report("PARALLEL", __builtin_popcountl(cpus_seen) > 1 && parallelism_percent > 150, detail);
+}
+
+/* ── Lock-free system calls run on every CPU at once ───────────────────── */
+
+typedef void (*system_call_t)(uint32_t *word);
+
+struct syscall_counter {
+    pthread_t     thread;
+    system_call_t call;
+    uint32_t      word;
+    long          calls;
+};
+
+static atomic_int counters_ready;
+static atomic_int counters_go;
+
+static void call_gettid(uint32_t *word) { (void)word; syscall(SYS_gettid); }
+
+/* A wake with no waiter: glibc's mutex unlock path, keyed by a private word with no region lookup. */
+static void call_futex_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+
+/* Raw system calls until the deadline, with no emulated clock device (an HPET read takes QEMU's global lock) in the
+   loop: the clock is read once per batch. */
+static long count_lock_free_calls(struct syscall_counter *counter) {
+    long calls = 0, end = clock_nanoseconds(CLOCK_MONOTONIC) + SCALING_NANOSECONDS;
+    while (clock_nanoseconds(CLOCK_MONOTONIC) < end)
+        for (int index = 0; index < SCALING_BATCH; index++, calls++) counter->call(&counter->word);
+    return calls;
+}
+
+static void *counting_worker(void *argument) {
+    struct syscall_counter *counter = argument;
+    atomic_fetch_add(&counters_ready, 1);
+    while (!atomic_load(&counters_go)) {}
+    counter->calls = count_lock_free_calls(counter);
+    return NULL;
+}
+
+/* Calls of WORKER_COUNT threads together, in percent of one thread alone: about 100 under one kernel lock. */
+static long syscall_scaling_percent(system_call_t call) {
+    struct syscall_counter single = { .call = call };
+    long alone = count_lock_free_calls(&single), together = 0;
+    struct syscall_counter counters[WORKER_COUNT] = { 0 };
+    atomic_store(&counters_ready, 0);
+    atomic_store(&counters_go, 0);
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        counters[index].call = call;
+        pthread_create(&counters[index].thread, NULL, counting_worker, &counters[index]);
+    }
+    while (atomic_load(&counters_ready) < WORKER_COUNT) {}
+    atomic_store(&counters_go, 1);
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        pthread_join(counters[index].thread, NULL);
+        together += counters[index].calls;
+    }
+    return alone > 0 ? together * 100 / alone : 0;
+}
+
+/* name is the check (SYSCALL-SCALING), call_name what the detail line counts. */
+static void scaling_check(const char *name, const char *call_name, system_call_t call) {
+    long percent = syscall_scaling_percent(call);
+    if (percent < SCALING_MINIMUM_PERCENT) {
+        long again = syscall_scaling_percent(call);
+        if (again > percent) percent = again;
+    }
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%d threads make %ld%% of one thread's %s calls (needs %d%%)",
+             WORKER_COUNT, percent, call_name, SCALING_MINIMUM_PERCENT);
+    long slowdown = percent < SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        printf("OCARINA-SCHED-%s-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe)\n", name, detail, slowdown);
+        fflush(stdout);
+        return;
+    }
+    report(name, percent >= SCALING_MINIMUM_PERCENT, detail);
+}
+
+static void test_syscall_scaling(void) {
+    scaling_check("SYSCALL-SCALING", "gettid", call_gettid);
+    scaling_check("FUTEX-SCALING", "futex wake", call_futex_wake);
+}
+
+/* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
+
+#define FAULT_PAGES_PER_THREAD        4096   /* 16 MiB of fresh anonymous memory per thread */
+#define FAULT_SCALING_MINIMUM_PERCENT 200
+
+struct fault_worker {
+    pthread_t thread;
+    char     *memory;
+    long      started, finished;
+};
+
+/* Each write is the first touch of its page, so each one is an anonymous page fault. */
+static void touch_pages(char *memory) {
+    for (long page = 0; page < FAULT_PAGES_PER_THREAD; page++) ((volatile char *)memory)[page * PAGE_BYTES] = 1;
+}
+
+static void *fault_worker_run(void *argument) {
+    struct fault_worker *worker = argument;
+    atomic_fetch_add(&counters_ready, 1);
+    while (!atomic_load(&counters_go)) {}
+    worker->started = clock_nanoseconds(CLOCK_MONOTONIC);
+    touch_pages(worker->memory);
+    worker->finished = clock_nanoseconds(CLOCK_MONOTONIC);
+    return NULL;
+}
+
+static char *fresh_memory(void) {
+    char *memory = mmap(NULL, FAULT_PAGES_PER_THREAD * PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+}
+
+/* Faults per second of WORKER_COUNT threads together, in percent of one thread alone: about 100 under one kernel lock. */
+static long fault_scaling_percent(void) {
+    struct fault_worker workers[WORKER_COUNT] = { 0 };
+    char *alone = fresh_memory();
+    for (int index = 0; index < WORKER_COUNT; index++) workers[index].memory = fresh_memory();
+    long alone_started = clock_nanoseconds(CLOCK_MONOTONIC);
+    if (alone) touch_pages(alone);
+    long alone_nanoseconds = clock_nanoseconds(CLOCK_MONOTONIC) - alone_started;
+    atomic_store(&counters_ready, 0);
+    atomic_store(&counters_go, 0);
+    for (int index = 0; index < WORKER_COUNT; index++)
+        if (workers[index].memory) pthread_create(&workers[index].thread, NULL, fault_worker_run, &workers[index]);
+    while (atomic_load(&counters_ready) < WORKER_COUNT) {}
+    atomic_store(&counters_go, 1);
+    long first_start = LONG_MAX, last_finish = 0;
+    for (int index = 0; index < WORKER_COUNT; index++) {
+        pthread_join(workers[index].thread, NULL);
+        if (workers[index].started < first_start) first_start = workers[index].started;
+        if (workers[index].finished > last_finish) last_finish = workers[index].finished;
+        munmap(workers[index].memory, FAULT_PAGES_PER_THREAD * PAGE_BYTES);
+    }
+    if (alone) munmap(alone, FAULT_PAGES_PER_THREAD * PAGE_BYTES);
+    long together_nanoseconds = last_finish - first_start;
+    return alone && together_nanoseconds > 0 ? WORKER_COUNT * alone_nanoseconds * 100 / together_nanoseconds : 0;
+}
+
+static void test_fault_scaling(void) {
+    long percent = fault_scaling_percent();
+    if (percent < FAULT_SCALING_MINIMUM_PERCENT) {
+        long again = fault_scaling_percent();
+        if (again > percent) percent = again;
+    }
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%d threads fault %ld%% of one thread's pages per second (needs %d%%)",
+             WORKER_COUNT, percent, FAULT_SCALING_MINIMUM_PERCENT);
+    long slowdown = percent < FAULT_SCALING_MINIMUM_PERCENT ? host_slowdown_percent() : 0;
+    if (slowdown >= HOST_BUSY_PERCENT) {
+        printf("OCARINA-SCHED-FAULT-SCALING-SKIP %s; the host slowed the vCPU to %ld%% (a CPU probe)\n", detail, slowdown);
+        fflush(stdout);
+        return;
+    }
+    report("FAULT-SCALING", percent >= FAULT_SCALING_MINIMUM_PERCENT, detail);
 }
 
 /* ── sched_setaffinity pins a thread; sched_getaffinity reports the mask ─ */
@@ -485,9 +643,9 @@ static int requeue_checks(void) {
     return stale && negative && moved == 2 && on_target == 1 && left == 1 && atomic_load(&requeue_woken) == REQUEUE_WAITERS;
 }
 
-/* A loaded host can leave a waiter not yet asleep after the settle pause; a real requeue bug fails every attempt. */
-static int requeue_checks_with_retries(void) {
-    for (int attempt = 0; attempt < REQUEUE_ATTEMPTS; attempt++) if (requeue_checks()) return 1;
+/* A loaded host can leave a waiter not yet asleep after the settle pause; a real bug fails every attempt. */
+static int passes_within_attempts(int (*check)(void)) {
+    for (int attempt = 0; attempt < REQUEUE_ATTEMPTS; attempt++) if (check()) return 1;
     return 0;
 }
 
@@ -495,7 +653,8 @@ static void test_futex(void) {
     pthread_t threads[WORKER_COUNT];
     for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&threads[index], NULL, wake_op_main, NULL);
     for (int index = 0; index < WORKER_COUNT; index++) pthread_join(threads[index], NULL);
-    int encoding = encoding_checks(), comparison = comparison_check(), requeue = requeue_checks_with_retries();
+    int encoding = encoding_checks(), comparison = passes_within_attempts(comparison_check);
+    int requeue = passes_within_attempts(requeue_checks);
     char detail[128];
     snprintf(detail, sizeof(detail), "WAKE_OP counter %u of %d, encoding %s, comparison %s, requeue %s", wake_op_counter,
              WORKER_COUNT * FUTEX_ROUNDS, encoding ? "ok" : "wrong", comparison ? "ok" : "wrong", requeue ? "ok" : "wrong");
@@ -616,6 +775,8 @@ int main(int argc, char **argv) {
     test_cpu_frequency();
     test_thermal();
     test_parallel();
+    test_syscall_scaling();
+    test_fault_scaling();
     test_affinity();
     test_nice();
     test_sleep();

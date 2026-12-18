@@ -18,6 +18,7 @@ typedef struct futex_call {
     uint64_t second_address;
     uint32_t third_value;          /* bitset, compare value or encoded operation */
     int      clock;
+    int      private_word;         /* FUTEX_PRIVATE_FLAG: keyed by address space and address, with no lookup */
 } futex_call_t;
 
 /* A contended priority-inheritance word (Linux futex_pi_state): who owns it and how many wait for it. */

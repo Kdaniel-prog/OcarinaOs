@@ -9,6 +9,7 @@
 #include "compatibility/linux/process/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap.h"
 #include <stddef.h>
 
@@ -188,8 +189,15 @@ int signal_fatal_pending(linux_thread_t *thread) {
     return thread->killed || thread->process->group_exiting || (pending & SIGNAL_BIT(SIGKILL));
 }
 
+/* The fence orders the caller's flag or signal before the read of sleeping; linux_sleep_until publishes it first. */
+void linux_thread_kick(thread_t *thread) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&thread->linux_thread->sleeping, __ATOMIC_SEQ_CST)) sched_wake(thread);
+    else if (thread->on_cpu && thread != sched_current()) sched_request_reschedule(thread->cpu);
+}
+
 static void wake_for_signal(linux_thread_t *thread) {
-    if (thread->sleeping && signal_deliverable(thread)) sched_wake(thread->thread);
+    if (signal_deliverable(thread)) linux_thread_kick(thread->thread);
 }
 
 /* Tells the parent that process stopped or continued, unless it set SA_NOCLDSTOP; the waiting parent is woken either way. */
@@ -257,6 +265,22 @@ static linux_thread_t *leader_of(linux_process_t *process) {
     return any;
 }
 
+static int signal_wanted(const thread_t *thread, int signal) {
+    return thread->state != THREAD_DEAD && !(thread->linux_thread->blocked_signals & SIGNAL_BIT(signal));
+}
+
+/* Linux complete_signal: the calling thread takes it on its way out, else a sleeping thread, else a running one. */
+static thread_t *signal_receiver(linux_process_t *process, int signal) {
+    thread_t *running = NULL;
+    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+        if (!signal_wanted(thread, signal)) continue;
+        if (thread == sched_current()) return NULL;
+        if (thread->linux_thread->sleeping) return thread;
+        if (!running) running = thread;
+    }
+    return running;
+}
+
 int signal_send_process(linux_process_t *process, int signal, const signal_information_t *information) {
     prepare_signal(process, signal);
     linux_thread_t *leader = leader_of(process);
@@ -264,11 +288,8 @@ int signal_send_process(linux_process_t *process, int signal, const signal_infor
     int result = pending_add(&process->shared_pending, process, signal, information);
     if (result < 0) return result;
     signalfd_notify(process, signal);
-    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-        linux_thread_t *linux = thread->linux_thread;
-        if (thread->state == THREAD_DEAD || (linux->blocked_signals & SIGNAL_BIT(signal))) continue;
-        if (linux->sleeping) { sched_wake(thread); break; }
-    }
+    thread_t *chosen = signal_receiver(process, signal);
+    if (chosen) linux_thread_kick(chosen);
     return 0;
 }
 
@@ -415,7 +436,7 @@ static void group_stop(linux_process_t *process, int signal) {
     process->continue_unreported = 0;
     stopped_process_count++;
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-        if (thread->state != THREAD_DEAD && thread->linux_thread->sleeping) sched_wake(thread);
+        if (thread->state != THREAD_DEAD) linux_thread_kick(thread);
     report_job_control(process, CLD_STOPPED, signal);
 }
 
@@ -518,6 +539,13 @@ static void return_to_user(trap_frame_t *frame, int from_syscall) {
 
 void linux_return_to_user(trap_frame_t *frame) { return_to_user(frame, RESTART_NONE); }
 
+int linux_return_work_pending(linux_thread_t *thread, const trap_frame_t *frame) {
+    linux_process_t *process = thread->process;
+    return signal_fatal_pending(thread) || signal_deliverable(thread) || thread->restore_saved_mask ||
+           io_uring_task_work_pending(process) || process->resource_limits[RLIMIT_CPU].rlim_cur != RLIM_INFINITY ||
+           !user_register_state_valid(frame);
+}
+
 void linux_return_from_syscall(trap_frame_t *frame) {
     int restart = RESTART_NONE;
     if (frame->vector != SYSCALL_NUMBER_NONE && frame->rax == (uint64_t)-ERESTARTSYS) restart = RESTART_WITH_SA_RESTART;
@@ -541,16 +569,49 @@ static int exception_signal(uint64_t vector, int32_t *code) {
     }
 }
 
-/* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers.
-   Anything else returns 0, so exception_dispatch takes the helper's fixup (-EFAULT) or halts on a kernel bug. */
+static page_fault_t page_fault_of(const trap_frame_t *frame, uint64_t address, int no_wait) {
+    return (page_fault_t){ .address = address, .write = (frame->error_code & PAGE_FAULT_WRITE) != 0,
+                           .instruction_fetch = (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0,
+                           .no_wait = (uint8_t)no_wait };
+}
+
+/* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers. Anything else
+   returns 0, so exception_dispatch takes the helper's fixup (-EFAULT) or halts on a kernel bug. */
+static int kernel_fault_allowed(const linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    if (frame->vector != EXCEPTION_PAGE_FAULT || address >= USER_SPACE_END || !thread->process->address_space) return 0;
+    if (frame->error_code & PAGE_FAULT_INSTRUCTION) return 0;                             /* SMEP */
+    return !user_access_smap_enabled || (frame->rflags & RFLAGS_ALIGNMENT_CHECK) != 0;   /* SMAP: only inside the helpers */
+}
+
+/* The shared path first; else the kernel lock, which a lock-free system call does not hold yet. With interrupts off
+   the fault must not sleep, so without the kernel lock it fails like Linux's pagefault_disable (docs/kernel/memory.md). */
 static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
-    linux_process_t *process = thread->process;
-    if (frame->vector != EXCEPTION_PAGE_FAULT || address >= USER_SPACE_END || !process->address_space) return 0;
-    if (frame->error_code & PAGE_FAULT_INSTRUCTION) return 0;                            /* SMEP */
-    if (user_access_smap_enabled && !(frame->rflags & RFLAGS_ALIGNMENT_CHECK)) return 0;   /* SMAP: outside the helpers */
-    uint64_t swap_ins = process->address_space->swap_in_count;
-    if (address_space_handle_fault(process->address_space, address, (frame->error_code & PAGE_FAULT_WRITE) != 0, 0)) return 0;
-    accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
+    int interrupts_on = (frame->rflags & RFLAGS_INTERRUPT_ENABLE) != 0;
+    if (interrupts_on) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);
+    if (!kernel_fault_allowed(thread, frame, address)) return 0;
+    int take_lock = !kernel_lock_held();
+    if (take_lock && !interrupts_on) return 0;   /* Linux pagefault_disable: futex reads under a bucket lock */
+    address_space_t *space = thread->process->address_space;
+    page_fault_t fault = page_fault_of(frame, address, !interrupts_on);
+    if (address_space_fault_shared(space, &fault)) {
+        accounting_fault(thread, 0);
+        return 1;
+    }
+    if (take_lock) kernel_lock_acquire();
+    uint64_t swap_ins = space->swap_in_count;
+    int resolved = address_space_handle_fault(space, &fault) == 0;
+    if (resolved) accounting_fault(thread, space->swap_in_count - swap_ins);
+    if (take_lock) kernel_lock_release_all();
+    return resolved;
+}
+
+/* Most user page faults (anonymous memory, copy-on-write) end here, with no kernel lock and other CPUs faulting at once. */
+static int user_fault_shared(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    address_space_t *space = thread->process->address_space;
+    page_fault_t fault = page_fault_of(frame, address, 0);
+    if (!space || address >= USER_SPACE_END || !address_space_fault_shared(space, &fault)) return 0;
+    accounting_fault(thread, 0);
+    accounting_user_return(thread);
     return 1;
 }
 
@@ -564,11 +625,9 @@ static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     if (frame->vector == EXCEPTION_PAGE_FAULT) {
         linux_process_t *process = thread->process;
         uint64_t swap_ins = process->address_space ? process->address_space->swap_in_count : 0;
+        page_fault_t fault = page_fault_of(frame, fault_address, 0);
         int result = process->address_space && fault_address < USER_SPACE_END
-            ? address_space_handle_fault(process->address_space, fault_address,
-                                         (frame->error_code & PAGE_FAULT_WRITE) != 0,
-                                         (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0)
-            : SEGV_MAPERR;
+            ? address_space_handle_fault(process->address_space, &fault) : SEGV_MAPERR;
         if (result == 0) {
             accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
             accounting_user_return(thread);
@@ -595,10 +654,17 @@ static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     return 1;
 }
 
-/* A user-mode exception is kernel time of its thread from here to the return. */
+/* A user-mode exception is kernel time of its thread from here to the return. The entry stub takes the kernel lock
+   for every user-mode exception but a page fault: that one tries the shared path first and takes it here if needed. */
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
-    if (thread && TRAP_FRAME_USER_MODE(frame)) accounting_kernel_enter(thread);
+    int user_mode = TRAP_FRAME_USER_MODE(frame);
+    if (thread && user_mode) accounting_kernel_enter(thread);
+    if (user_mode && frame->vector == EXCEPTION_PAGE_FAULT) {
+        interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
+        if (thread && user_fault_shared(thread, frame, fault_address)) return 1;
+        kernel_lock_acquire();
+    }
     return handle_exception(frame, fault_address);
 }
 

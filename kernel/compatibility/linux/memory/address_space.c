@@ -32,6 +32,28 @@ static void flush_all(const address_space_t *space) {
     tlb_shootdown_all((uint64_t)space->pagemap);
 }
 
+/* ── The space lock: shared for page faults and reclaim, exclusive for changes to the region tree ── */
+
+static int shared_acquire(address_space_t *space, int no_wait) {
+    if (no_wait) return read_write_lock_read_try(&space->lock);
+    read_write_lock_read(&space->lock);
+    return 1;
+}
+
+static int exclusive_acquire(address_space_t *space, int no_wait) {
+    if (no_wait) return read_write_lock_write_try(&space->lock);
+    read_write_lock_write(&space->lock);
+    return 1;
+}
+
+static void exclusive_begin(address_space_t *space) { exclusive_acquire(space, 0); }
+static void exclusive_end(address_space_t *space)   { read_write_lock_write_release(&space->lock); }
+
+/* Under the shared lock other faults and reclaim change PTEs too, so a PTE only changes from the value just read. */
+static int pte_replace(uint64_t *pte, uint64_t expected, uint64_t entry) {
+    return __atomic_compare_exchange_n(pte, &expected, entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 static uint64_t protection_to_pte_flags(uint32_t protection) {
     uint64_t flags = VMM_PRESENT;
     if (protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) flags |= VMM_USER;
@@ -47,15 +69,17 @@ static uint64_t pte_with_protection(uint64_t pte, uint32_t protection) {
     return (pte & (VMM_ADDRESS_MASK | PTE_SOFTWARE_BITS | VMM_DIRTY)) | flags;
 }
 
-static void *new_page(uint64_t *physical_out) {
-    uint64_t physical = (uint64_t)(uintptr_t)page_allocate_reclaiming(MEMORY_TAG);
+/* Only a caller holding the kernel lock may reclaim, throttle or wait for the OOM killer. */
+static void *new_page(uint64_t *physical_out, int kernel_lock) {
+    void *allocated = kernel_lock ? page_allocate_reclaiming(MEMORY_TAG) : page_allocate_without_waiting(MEMORY_TAG);
+    uint64_t physical = (uint64_t)(uintptr_t)allocated;
     if (!physical) return NULL;
     *physical_out = physical;
     return phys_to_virt(physical);
 }
 
-static void *zeroed_page(uint64_t *physical_out) {
-    void *page = new_page(physical_out);
+static void *zeroed_page(uint64_t *physical_out, int kernel_lock) {
+    void *page = new_page(physical_out, kernel_lock);
     if (page) memory_set(page, 0, USER_PAGE_SIZE);
     return page;
 }
@@ -116,6 +140,7 @@ address_space_t *address_space_create(pagemap_t *pagemap) {
     if (!space) return NULL;
     memory_set(space, 0, sizeof(address_space_t));
     space->reference_count = 1;
+    read_write_lock_initialize(&space->lock);
     space->pagemap = pagemap;
     range_tree_initialize(&space->regions, 0);
     space->limits = (address_space_limits_t){ RLIM_INFINITY, RLIM_INFINITY, RLIM_INFINITY, RLIM_INFINITY };
@@ -359,7 +384,7 @@ static void sample_high_water(address_space_t *space, uint64_t length) {
     if (length >= HIGH_WATER_SAMPLE_BYTES) address_space_note_high_water(space);
 }
 
-int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length) {
+static int unmap_held(address_space_t *space, uint64_t start, uint64_t length) {
     if (start & (USER_PAGE_SIZE - 1)) return -EINVAL;
     uint64_t end = page_up(start + length);
     if (end <= start || end > USER_SPACE_END) return -EINVAL;
@@ -387,7 +412,7 @@ int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length)
     return result;
 }
 
-int address_space_discard(address_space_t *space, uint64_t start, uint64_t end) {
+static int discard_held(address_space_t *space, uint64_t start, uint64_t end) {
     sample_high_water(space, end - start);
     tlb_gather_t gather;
     gather_begin(&gather, space);
@@ -414,7 +439,7 @@ static void lazy_free_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t add
 }
 
 /* Linux madvise_free: private anonymous, unlocked mappings only (EINVAL), holes give ENOMEM. */
-int address_space_lazy_free(address_space_t *space, uint64_t start, uint64_t end) {
+static int lazy_free_held(address_space_t *space, uint64_t start, uint64_t end) {
     sample_high_water(space, end - start);
     uint64_t covered = start;
     for (memory_region_t *region = region_first_ending_above(space, start); region && region->range.start < end;
@@ -456,6 +481,8 @@ static void region_set_locked(address_space_t *space, memory_region_t *region, i
     region_account(space, region, 1);
 }
 
+static int fault_held(address_space_t *space, uint64_t address, int write);
+
 /* Faults every accessible page in: writes for private writable mappings, so copy-on-write is resolved up front. */
 static void lock_populate(address_space_t *space, uint64_t start, uint64_t end) {
     for (uint64_t cursor = start; cursor < end; ) {
@@ -465,12 +492,12 @@ static void lock_populate(address_space_t *space, uint64_t start, uint64_t end) 
         int write = (region->protection & PROT_WRITE) && region->kind != REGION_FILE_SHARED;
         int accessible = (region->protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) != 0;
         for (uint64_t address = maximum(cursor, region->range.start); accessible && address < region_end; address += USER_PAGE_SIZE)
-            address_space_handle_fault(space, address, write, 0);
+            fault_held(space, address, write);
         cursor = region_end;   /* faults never change the tree beyond growing a stack downwards */
     }
 }
 
-int address_space_lock(address_space_t *space, uint64_t start, uint64_t end, lock_mode_t mode) {
+static int memory_lock_held(address_space_t *space, uint64_t start, uint64_t end, lock_mode_t mode) {
     int result = lock_allowed(space, start, end, mode);
     if (result < 0) return result;
     memory_region_t *region = region_first_ending_above(space, start);
@@ -489,7 +516,7 @@ int address_space_lock(address_space_t *space, uint64_t start, uint64_t end, loc
     return 0;
 }
 
-int address_space_lock_all(address_space_t *space, lock_mode_t mode, int current, int future) {
+static int memory_lock_all_held(address_space_t *space, lock_mode_t mode, int current, int future) {
     if (mode != LOCK_NONE && !space->limits.locked) return -EPERM;
     if (mode != LOCK_NONE && current && !within_limit(0, space->total_bytes, space->limits.locked)) return -ENOMEM;
     space->lock_future = mode != LOCK_NONE && future;
@@ -527,7 +554,8 @@ void address_space_note_high_water(address_space_t *space) {
     if (usage.resident_pages > space->resident_high_water) space->resident_high_water = usage.resident_pages;
 }
 
-/* ── Reclaim: a clock over the page tables; the accessed bit gives every page a second chance ── */
+/* ── Reclaim: a clock over the page tables; the accessed bit gives every page a second chance ──
+   It holds the space shared, like a fault: each PTE only changes from the value its decision was made on. */
 
 #define SWAP_OUT_BATCH 32   /* pages whose PTE became a swap entry, written after one TLB flush */
 
@@ -550,19 +578,19 @@ static int file_page_droppable(const memory_region_t *region, uint64_t entry, ui
 }
 
 /* MADV_FREE page still clean: freed; a write since then keeps it as a normal page. */
-static void lazy_free_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
-    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+static void lazy_free_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t entry, uint64_t address) {
     if (entry & VMM_DIRTY) {
-        *pte = entry & ~PTE_LAZY_FREE;
+        __atomic_fetch_and(pte, ~PTE_LAZY_FREE, __ATOMIC_ACQ_REL);
         return;
     }
+    if (!pte_replace(pte, entry, 0)) return;   /* written or changed meanwhile */
     gather_address(context->gather, address);
     gather_page(context->gather, entry & VMM_ADDRESS_MASK);
     context->scan->freed++;
 }
 
-static void file_page_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
-    uint64_t entry = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+static void file_page_drop(reclaim_walk_t *context, uint64_t *pte, uint64_t entry, uint64_t address) {
+    if (!pte_replace(pte, entry, 0)) return;
     if ((entry & VMM_DIRTY) && region_writes_back(context->region))
         page_cache_mark_dirty(context->region->vnode, region_file_page(context->region, address));
     gather_address(context->gather, address);
@@ -577,8 +605,8 @@ static int page_swappable(const memory_region_t *region, uint64_t entry) {
 }
 
 /* The swap cache holds the page from now on, so a fault before the write finds it there (Linux add_to_swap). */
-static void page_swap_out(reclaim_walk_t *context, uint64_t *pte, uint64_t address) {
-    uint64_t physical = *pte & VMM_ADDRESS_MASK;
+static void page_swap_out(reclaim_walk_t *context, uint64_t *pte, uint64_t entry, uint64_t address) {
+    uint64_t physical = entry & VMM_ADDRESS_MASK;
     uint32_t owner = pmm_page_owner(physical);
     if (!swap_owner_reserve(owner)) return;   /* the page's cgroup is at memory.swap.max */
     swap_entry_t swap = swap_allocate();
@@ -593,7 +621,10 @@ static void page_swap_out(reclaim_walk_t *context, uint64_t *pte, uint64_t addre
         return;
     }
     swap_slot_owner_set(swap, owner);
-    __atomic_store_n(pte, swap_entry_to_pte(swap), __ATOMIC_RELEASE);
+    if (!pte_replace(pte, entry, swap_entry_to_pte(swap))) {   /* used or changed meanwhile: the slot goes back */
+        swap_free(swap);
+        return;
+    }
     gather_address(context->gather, address);
     gather_page(context->gather, physical);
     context->swapped[context->swapped_count++] = swap;
@@ -617,12 +648,12 @@ static void reclaim_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t addre
     const memory_region_t *region = context->region;
     if (region->kind == REGION_ANONYMOUS) {
         int exclusive = (entry & VMM_OWNED_PAGE) && pmm_page_references(entry & VMM_ADDRESS_MASK) == 1;
-        if (exclusive && (entry & PTE_LAZY_FREE)) lazy_free_drop(context, pte, address);
-        else if (scan->swap && page_swappable(region, entry)) page_swap_out(context, pte, address);
+        if (exclusive && (entry & PTE_LAZY_FREE)) lazy_free_drop(context, pte, entry, address);
+        else if (scan->swap && page_swappable(region, entry)) page_swap_out(context, pte, entry, address);
         return;
     }
-    if (file_page_droppable(region, entry, address)) file_page_drop(context, pte, address);
-    else if (scan->swap && page_swappable(region, entry)) page_swap_out(context, pte, address);
+    if (file_page_droppable(region, entry, address)) file_page_drop(context, pte, entry, address);
+    else if (scan->swap && page_swappable(region, entry)) page_swap_out(context, pte, entry, address);
 }
 
 /* After the flush no CPU can write the pages any more, so their contents go to swap. */
@@ -631,8 +662,10 @@ static void swapped_pages_write(reclaim_walk_t *context) {
     context->swapped_count = 0;
 }
 
-/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. */
+/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. A space whose
+   tree is being changed is skipped too: the caller may hold its lock (a fault that reclaims), so waiting could deadlock. */
 void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
+    if (!read_write_lock_read_try(&space->lock)) return;
     tlb_gather_t gather;
     gather_begin(&gather, space);
     reclaim_walk_t context = { .space = space, .gather = &gather, .scan = scan };
@@ -650,11 +683,13 @@ void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
         if (!region) space->reclaim_cursor = 0;
     }
     gather_flush(&gather);
-    swapped_pages_write(&context);
+    read_write_lock_read_release(&space->lock);
+    swapped_pages_write(&context);   /* may sleep on the disk; the swap cache holds the pages meanwhile */
 }
 
 /* msync: the dirty bits of shared file pages go to the page cache; synchronous also writes those files back. */
 int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous) {
+    exclusive_begin(space);
     tlb_gather_t gather;
     gather_begin(&gather, space);
     int result = 0;
@@ -668,6 +703,7 @@ int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int
         region_walk(&context, maximum(start, region->range.start), minimum(end, region->range.end), sync_visit);
     }
     gather_flush(&gather);
+    exclusive_end(space);
     if (covered < end) result = -ENOMEM;
     for (uint64_t cursor = start; synchronous && cursor < end; ) {   /* the region tree may change while a sync sleeps */
         region = region_first_ending_above(space, cursor);
@@ -739,7 +775,7 @@ static memory_region_t *region_from_request(const region_request_t *request, uin
     return region;
 }
 
-int64_t address_space_map(address_space_t *space, const region_request_t *request) {
+static int64_t map_held(address_space_t *space, const region_request_t *request) {
     uint64_t length = page_up(request->length);
     if (!length) return -EINVAL;
     uint64_t start = page_down(request->address);
@@ -753,7 +789,7 @@ int64_t address_space_map(address_space_t *space, const region_request_t *reques
         if (!limits_allow(space, &shape, length - mapped_bytes(space, start, start + length))) return -ENOMEM;
         if (!range_is_free(space, start, start + length)) {
             if (request->no_replace) return -EEXIST;
-            int result = address_space_unmap(space, start, length);
+            int result = unmap_held(space, start, length);
             if (result < 0) return result;
         }
     } else if (!limits_allow(space, &shape, length)) {
@@ -789,7 +825,7 @@ static int protection_allowed(address_space_t *space, uint64_t start, uint64_t e
     return within_limit(space->data_bytes, new_data, space->limits.data) ? 0 : -ENOMEM;
 }
 
-int address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection) {
+static int protect_held(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection) {
     if (start & (USER_PAGE_SIZE - 1)) return -EINVAL;
     uint64_t end = page_up(start + length);
     if (end < start) return -ENOMEM;
@@ -893,14 +929,14 @@ static int fixed_destination_prepare(address_space_t *space, const remap_request
     if (destination < USER_MMAP_MINIMUM_ADDRESS) return -EPERM;
     if (destination < remap->old_address + remap->old_length && remap->old_address < destination + remap->new_length)
         return -EINVAL;
-    return address_space_unmap(space, destination, remap->new_length);
+    return unmap_held(space, destination, remap->new_length);
 }
 
 static int64_t remap_fixed(address_space_t *space, remap_request_t *remap) {
     int prepared = fixed_destination_prepare(space, remap);
     if (prepared < 0) return prepared;
     if (remap->old_length > remap->new_length) {
-        address_space_unmap(space, remap->old_address + remap->new_length, remap->old_length - remap->new_length);
+        unmap_held(space, remap->old_address + remap->new_length, remap->old_length - remap->new_length);
         remap->old_length = remap->new_length;
     }
     return remap->old_length ? region_move(space, remap, remap->new_address) : region_copy(space, remap, remap->new_address);
@@ -922,7 +958,7 @@ static int grow_in_place(address_space_t *space, memory_region_t *region, uint64
     return 1;
 }
 
-int64_t address_space_remap(address_space_t *space, const remap_request_t *request) {
+static int64_t remap_held(address_space_t *space, const remap_request_t *request) {
     remap_request_t remap = *request;
     remap.old_length = page_up(request->old_length);
     remap.new_length = page_up(request->new_length);
@@ -936,7 +972,7 @@ int64_t address_space_remap(address_space_t *space, const remap_request_t *reque
     if (remap.fixed) return remap_fixed(space, &remap);
     uint64_t old_end = remap.old_address + remap.old_length;
     if (remap.new_length <= remap.old_length) {
-        if (remap.new_length < remap.old_length) address_space_unmap(space, remap.old_address + remap.new_length,
+        if (remap.new_length < remap.old_length) unmap_held(space, remap.old_address + remap.new_length,
                                                                      remap.old_length - remap.new_length);
         return (int64_t)remap.old_address;
     }
@@ -948,12 +984,28 @@ int64_t address_space_remap(address_space_t *space, const remap_request_t *reque
     return destination ? region_move(space, &remap, destination) : -ENOMEM;
 }
 
-/* ── Demand paging ───────────────────────────────────────────────────── */
+/* ── Demand paging (docs/kernel/memory.md, "Address-space lock") ──────── */
 
-/* Page behind page_address and its PTE software bits; see docs/kernel/memory.md ("User memory"). */
-static int region_fill_page(memory_region_t *region, uint64_t page_address, int write, uint64_t *physical_out,
-                            uint64_t *software_bits) {
-    uint64_t offset = page_address - region->range.start;
+#define FAULT_NEEDS_KERNEL_LOCK (-1)   /* a file, swap or low-memory fault: done again under the kernel lock */
+#define FAULT_NO_REGION         (-2)   /* nothing mapped there: a stack may grow down to it */
+
+/* One fault, under the space lock (shared or exclusive), so the region stays as it is. */
+typedef struct {
+    address_space_t *space;
+    memory_region_t *region;
+    uint64_t         page_address;
+    uint8_t          write;
+    uint8_t          kernel_lock;   /* held: the fault may sleep, reclaim and read files */
+} fault_context_t;
+
+static int fault_without_memory(const fault_context_t *fault) {
+    return fault->kernel_lock ? SEGV_MAPERR : FAULT_NEEDS_KERNEL_LOCK;
+}
+
+/* Page behind the faulting address and its PTE software bits; see docs/kernel/memory.md ("User memory"). */
+static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out, uint64_t *software_bits) {
+    const memory_region_t *region = fault->region;
+    uint64_t offset = fault->page_address - region->range.start;
     vnode_ops_t *operations = region->vnode ? region->vnode->ops : NULL;
     *software_bits = VMM_OWNED_PAGE;
     if (region->kind == REGION_DEVICE) {
@@ -968,7 +1020,7 @@ static int region_fill_page(memory_region_t *region, uint64_t page_address, int 
         return 0;
     }
     uint64_t file_position = region->file_offset + offset;
-    if (region->kind == REGION_FILE_PRIVATE && !write && operations && operations->read_page &&
+    if (region->kind == REGION_FILE_PRIVATE && !fault->write && operations && operations->read_page &&
         offset + USER_PAGE_SIZE <= region->file_bytes && !(file_position & (USER_PAGE_SIZE - 1))) {
         uint64_t physical = operations->read_page(region->vnode, file_position / USER_PAGE_SIZE);
         if (physical) {
@@ -977,7 +1029,7 @@ static int region_fill_page(memory_region_t *region, uint64_t page_address, int 
             return 0;
         }
     }
-    uint8_t *page = zeroed_page(physical_out);
+    uint8_t *page = zeroed_page(physical_out, fault->kernel_lock);
     if (!page) return -ENOMEM;
     if (region->kind != REGION_ANONYMOUS && offset < region->file_bytes) {
         uint64_t bytes = region->file_bytes - offset;
@@ -987,28 +1039,32 @@ static int region_fill_page(memory_region_t *region, uint64_t page_address, int 
     return 0;
 }
 
-static int map_region_page(address_space_t *space, memory_region_t *region, uint64_t page_address, int write) {
+/* An absent page: anonymous and device memory need no kernel lock, file pages do. Another thread may map it first. */
+static int fill_absent_page(const fault_context_t *fault, uint64_t *pte, uint64_t absent) {
+    region_kind_t kind = fault->region->kind;
+    if (!fault->kernel_lock && kind != REGION_ANONYMOUS && kind != REGION_DEVICE) return FAULT_NEEDS_KERNEL_LOCK;
     uint64_t physical, software_bits;
-    if (region_fill_page(region, page_address, write, &physical, &software_bits) < 0) return -ENOMEM;
-    vmm_map_page(space->pagemap, page_address, physical, pte_with_protection(software_bits, region->protection));
+    if (region_fill_page(fault, &physical, &software_bits) < 0) return fault_without_memory(fault);
+    uint64_t entry = (physical & VMM_ADDRESS_MASK) | pte_with_protection(software_bits, fault->region->protection);
+    if (!pte_replace(pte, absent, entry) && (software_bits & VMM_OWNED_PAGE)) pmm_free((void *)physical);
     return 0;
 }
 
 /* Gives the space its own copy of a copy-on-write page, or just makes it writable when no one else holds it. */
-static int copy_on_write_break(address_space_t *space, uint64_t *pte, uint64_t page_address, uint32_t protection) {
-    uint64_t physical = *pte & VMM_ADDRESS_MASK;
-    uint64_t dropped = 0;
-    if (!(*pte & VMM_OWNED_PAGE) || pmm_page_references(physical) > 1) {
-        uint64_t copy;
-        void *page = new_page(&copy);
-        if (!page) return -ENOMEM;
+static int copy_on_write_break(const fault_context_t *fault, uint64_t *pte, uint64_t entry) {
+    uint64_t physical = entry & VMM_ADDRESS_MASK, copy = physical;
+    if (!(entry & VMM_OWNED_PAGE) || pmm_page_references(physical) > 1) {
+        void *page = new_page(&copy, fault->kernel_lock);
+        if (!page) return fault_without_memory(fault);
         memory_copy(page, phys_to_virt(physical), USER_PAGE_SIZE);
-        if (*pte & VMM_OWNED_PAGE) dropped = physical;
-        physical = copy;
     }
-    *pte = physical | VMM_OWNED_PAGE | protection_to_pte_flags(protection);
-    flush_page(space, page_address);
-    if (dropped) pmm_free((void *)dropped);   /* only after no CPU can still reach it through this space */
+    uint64_t updated = copy | VMM_OWNED_PAGE | protection_to_pte_flags(fault->region->protection);
+    if (!pte_replace(pte, entry, updated)) {   /* changed meanwhile: the instruction runs again and faults if it must */
+        if (copy != physical) pmm_free((void *)copy);
+        return 0;
+    }
+    flush_page(fault->space, fault->page_address);
+    if (copy != physical && (entry & VMM_OWNED_PAGE)) pmm_free((void *)physical);   /* no CPU can reach it any more */
     return 0;
 }
 
@@ -1028,14 +1084,13 @@ static memory_region_t *grow_stack_region(address_space_t *space, uint64_t addre
 }
 
 /* A swapped-out page comes back as a private page of this PTE; swap_in may sleep, so the PTE is looked up again. */
-static int swap_fault(address_space_t *space, const memory_region_t *region, uint64_t page_address, uint64_t swapped) {
+static int swap_fault(const fault_context_t *fault, uint64_t swapped) {
     uint64_t physical = swap_in(swap_entry_from_pte(swapped));
-    uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
+    uint64_t *pte = vmm_get_pte(fault->space->pagemap, fault->page_address, 0);
     if (!physical) return pte && *pte != swapped ? 0 : SEGV_MAPERR;   /* another thread swapped it in meanwhile */
-    uint64_t entry = physical | pte_with_protection(VMM_OWNED_PAGE | VMM_DIRTY, region->protection);
-    uint64_t expected = swapped;
-    space->swap_in_count++;
-    if (!pte || !__atomic_compare_exchange_n(pte, &expected, entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    uint64_t entry = physical | pte_with_protection(VMM_OWNED_PAGE | VMM_DIRTY, fault->region->protection);
+    __atomic_fetch_add(&fault->space->swap_in_count, 1, __ATOMIC_RELAXED);
+    if (!pte || !pte_replace(pte, swapped, entry)) {
         pmm_free((void *)physical);
         return 0;
     }
@@ -1043,25 +1098,67 @@ static int swap_fault(address_space_t *space, const memory_region_t *region, uin
     return 0;
 }
 
-int address_space_handle_fault(address_space_t *space, uint64_t address, int write, int instruction_fetch) {
-    memory_region_t *region = address_space_find(space, address);
-    if (!region) region = grow_stack_region(space, address);
-    if (!region) return SEGV_MAPERR;
+/* A present page: copy-on-write on a write, else a stale TLB entry or protection the PTE does not show yet. */
+static int present_page_fault(const fault_context_t *fault, uint64_t *pte, uint64_t entry) {
+    if (fault->write && (entry & PTE_COPY_ON_WRITE)) return copy_on_write_break(fault, pte, entry);
+    uint64_t updated = pte_with_protection(entry, fault->region->protection);
+    if (updated == entry || pte_replace(pte, entry, updated)) flush_page(fault->space, fault->page_address);
+    return 0;
+}
+
+static int fault_access_error(const memory_region_t *region, const page_fault_t *request) {
     uint32_t protection = region->protection;
     if (!(protection & (PROT_READ | PROT_WRITE | PROT_EXEC))) return SEGV_ACCERR;
-    if (write && !(protection & PROT_WRITE)) return SEGV_ACCERR;
-    if (instruction_fetch && !(protection & PROT_EXEC)) return SEGV_ACCERR;
-    uint64_t page_address = page_down(address);
-    uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
-    if (pte && swap_pte_is_entry(*pte)) return swap_fault(space, region, page_address, *pte);
-    if (pte && (*pte & VMM_PRESENT)) {
-        if (write && (*pte & PTE_COPY_ON_WRITE))
-            return copy_on_write_break(space, pte, page_address, protection) < 0 ? SEGV_MAPERR : 0;
-        *pte = pte_with_protection(*pte, protection);
-        flush_page(space, page_address);
-        return 0;
-    }
-    return map_region_page(space, region, page_address, write) < 0 ? SEGV_MAPERR : 0;
+    if (request->write && !(protection & PROT_WRITE)) return SEGV_ACCERR;
+    if (request->instruction_fetch && !(protection & PROT_EXEC)) return SEGV_ACCERR;
+    return 0;
+}
+
+/* The caller holds the space lock; 0, SEGV_ACCERR, SEGV_MAPERR, FAULT_NO_REGION or FAULT_NEEDS_KERNEL_LOCK. */
+static int fault_in_region(address_space_t *space, const page_fault_t *request, int kernel_lock) {
+    memory_region_t *region = address_space_find(space, request->address);
+    if (!region) return FAULT_NO_REGION;
+    int denied = fault_access_error(region, request);
+    if (denied) return denied;
+    fault_context_t fault = { .space = space, .region = region, .page_address = page_down(request->address),
+                              .write = request->write, .kernel_lock = (uint8_t)kernel_lock };
+    uint64_t *pte = vmm_try_create_pte(space->pagemap, fault.page_address);
+    if (!pte) return fault_without_memory(&fault);
+    uint64_t entry = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+    if (swap_pte_is_entry(entry)) return kernel_lock ? swap_fault(&fault, entry) : FAULT_NEEDS_KERNEL_LOCK;
+    if (entry & VMM_PRESENT) return present_page_fault(&fault, pte, entry);
+    return fill_absent_page(&fault, pte, entry);
+}
+
+/* The caller holds the space exclusively and the kernel lock (mlock, the kernel writing into a space, pinning). */
+static int fault_held(address_space_t *space, uint64_t address, int write) {
+    page_fault_t request = { .address = address, .write = (uint8_t)write };
+    if (!address_space_find(space, address) && !grow_stack_region(space, address)) return SEGV_MAPERR;
+    return fault_in_region(space, &request, 1);
+}
+
+void address_space_exclusive_acquire(address_space_t *space) { exclusive_begin(space); }
+void address_space_exclusive_release(address_space_t *space) { exclusive_end(space); }
+void address_space_shared_acquire(address_space_t *space) { shared_acquire(space, 0); }
+void address_space_shared_release(address_space_t *space) { read_write_lock_read_release(&space->lock); }
+
+int address_space_fault_shared(address_space_t *space, const page_fault_t *fault) {
+    if (!shared_acquire(space, fault->no_wait)) return 0;
+    int result = fault_in_region(space, fault, 0);
+    read_write_lock_read_release(&space->lock);
+    return result == 0;
+}
+
+/* A fault below every region may grow a stack, which changes the region tree: that part runs exclusively. */
+int address_space_handle_fault(address_space_t *space, const page_fault_t *fault) {
+    if (!shared_acquire(space, fault->no_wait)) return SEGV_MAPERR;
+    int result = fault_in_region(space, fault, 1);
+    read_write_lock_read_release(&space->lock);
+    if (result != FAULT_NO_REGION) return result;
+    if (!exclusive_acquire(space, fault->no_wait)) return SEGV_MAPERR;
+    result = fault_held(space, fault->address, fault->write);
+    exclusive_end(space);
+    return result;
 }
 
 typedef struct {
@@ -1078,7 +1175,7 @@ static void swap_find_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t add
 }
 
 /* swapoff: finds the next entry of the area, then swaps it in outside the walk, because swap-in may sleep. */
-int address_space_swap_in_area(address_space_t *space, uint32_t area) {
+static int swap_in_area_shared(address_space_t *space, uint32_t area) {
     for (uint64_t address = 0; address < USER_SPACE_END; address += USER_PAGE_SIZE) {
         swap_find_t find = { .area = area };
         page_table_walk_t walk = { .pagemap = space->pagemap, .start = address, .end = USER_SPACE_END,
@@ -1086,20 +1183,21 @@ int address_space_swap_in_area(address_space_t *space, uint32_t area) {
         vmm_walk_range(&walk);
         if (!walk.stopped) return 0;
         address = find.address;
-        memory_region_t *region = address_space_find(space, address);
-        if (!region || swap_fault(space, region, address, find.pte) != 0) return -ENOMEM;
+        fault_context_t fault = { .space = space, .region = address_space_find(space, address), .page_address = address,
+                                  .write = 0, .kernel_lock = 1 };
+        if (!fault.region || swap_fault(&fault, find.pte) != 0) return -ENOMEM;
     }
     return 0;
 }
 
 /* A page the kernel may write: present and writable, or made so by the fault path, which checks PROT_WRITE. */
-int address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length) {
+static int write_held(address_space_t *space, uint64_t address, const void *data, uint64_t length) {
     const uint8_t *source = data;
     while (length) {
         uint64_t page_address = page_down(address);
         uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
         if (!pte || (*pte & (VMM_PRESENT | VMM_WRITABLE)) != (VMM_PRESENT | VMM_WRITABLE)) {
-            if (address_space_handle_fault(space, address, 1, 0) != 0) return -EFAULT;
+            if (fault_held(space, address, 1) != 0) return -EFAULT;
             pte = vmm_get_pte(space->pagemap, page_address, 0);
         }
         uint64_t in_page = address - page_address;
@@ -1111,7 +1209,7 @@ int address_space_write(address_space_t *space, uint64_t address, const void *da
     return 0;
 }
 
-uint64_t address_space_read(address_space_t *space, uint64_t address, void *buffer, uint64_t length) {
+static uint64_t read_held(address_space_t *space, uint64_t address, void *buffer, uint64_t length) {
     uint8_t *destination = buffer;
     uint64_t done = 0;
     while (done < length && address + done < USER_SPACE_END) {
@@ -1132,13 +1230,13 @@ int address_space_pin_allowed(address_space_t *space, uint64_t pinned_bytes) {
 }
 
 /* Linux pin_user_pages(FOLL_WRITE | FOLL_LONGTERM): the pages are made present and private-writable, then held until pmm_page_unpin. */
-int address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical) {
+static int pin_held(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical) {
     uint64_t first = page_down(address);
     for (uint64_t index = 0; index < page_count; index++) {
         uint64_t page_address = first + index * USER_PAGE_SIZE;
         uint64_t *pte = vmm_get_pte(space->pagemap, page_address, 0);
         if (!pte || (*pte & (VMM_PRESENT | VMM_WRITABLE)) != (VMM_PRESENT | VMM_WRITABLE)) {
-            if (address_space_handle_fault(space, page_address, 1, 0) != 0) { address_space_unpin(physical, index); return -EFAULT; }
+            if (fault_held(space, page_address, 1) != 0) { address_space_unpin(physical, index); return -EFAULT; }
             pte = vmm_get_pte(space->pagemap, page_address, 0);
         }
         physical[index] = *pte & VMM_ADDRESS_MASK;
@@ -1161,7 +1259,7 @@ typedef struct {
 /* A pinned page stays with the parent (the device or ring writes to it): the child gets a copy (Linux page_needs_cow_for_dma). */
 static int pinned_page_copy(const clone_walk_t *clone, uint64_t pte, uint64_t address) {
     uint64_t copy;
-    void *page = new_page(&copy);
+    void *page = new_page(&copy, 1);
     if (!page) return 0;
     memory_copy(page, phys_to_virt(pte & VMM_ADDRESS_MASK), USER_PAGE_SIZE);
     vmm_map_page(clone->target, address, copy, (pte & ~VMM_ADDRESS_MASK) | VMM_OWNED_PAGE);
@@ -1185,7 +1283,8 @@ static void clone_visit(page_table_walk_t *walk, uint64_t *pte, uint64_t address
     vmm_map_page(clone->target, address, physical, *pte & ~VMM_ADDRESS_MASK);
 }
 
-address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_pagemap) {
+/* The source is held exclusively: its threads must not fault while their pages turn copy-on-write. */
+static address_space_t *clone_held(address_space_t *source, pagemap_t *target_pagemap) {
     address_space_t *copy = address_space_create(target_pagemap);
     if (!copy) return NULL;
     copy->brk_start = source->brk_start;
@@ -1211,6 +1310,13 @@ address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_
     return copy;
 }
 
+address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_pagemap) {
+    exclusive_begin(source);
+    address_space_t *copy = clone_held(source, target_pagemap);
+    exclusive_end(source);
+    return copy;
+}
+
 void address_space_release(address_space_t *space) {
     if (--space->reference_count > 0) return;
     tlb_gather_t gather;
@@ -1227,3 +1333,92 @@ void address_space_release(address_space_t *space) {
     commit_add(-(int64_t)(space->committed_bytes / USER_PAGE_SIZE));
     kfree(space);
 }
+
+/* ── Entry points that change the region tree or write into a space: exclusive, so no fault runs meanwhile ── */
+
+int address_space_unmap(address_space_t *space, uint64_t start, uint64_t length) {
+    exclusive_begin(space);
+    int result = unmap_held(space, start, length);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_discard(address_space_t *space, uint64_t start, uint64_t end) {
+    exclusive_begin(space);
+    int result = discard_held(space, start, end);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_lazy_free(address_space_t *space, uint64_t start, uint64_t end) {
+    exclusive_begin(space);
+    int result = lazy_free_held(space, start, end);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_lock(address_space_t *space, uint64_t start, uint64_t end, lock_mode_t mode) {
+    exclusive_begin(space);
+    int result = memory_lock_held(space, start, end, mode);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_lock_all(address_space_t *space, lock_mode_t mode, int current, int future) {
+    exclusive_begin(space);
+    int result = memory_lock_all_held(space, mode, current, future);
+    exclusive_end(space);
+    return result;
+}
+
+int64_t address_space_map(address_space_t *space, const region_request_t *request) {
+    exclusive_begin(space);
+    int64_t result = map_held(space, request);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection) {
+    exclusive_begin(space);
+    int result = protect_held(space, start, length, protection);
+    exclusive_end(space);
+    return result;
+}
+
+int64_t address_space_remap(address_space_t *space, const remap_request_t *request) {
+    exclusive_begin(space);
+    int64_t result = remap_held(space, request);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_write(address_space_t *space, uint64_t address, const void *data, uint64_t length) {
+    exclusive_begin(space);
+    int result = write_held(space, address, data, length);
+    exclusive_end(space);
+    return result;
+}
+
+/* Exclusive too: a copy-on-write fault in another thread could free a page between the PTE read and the copy. */
+uint64_t address_space_read(address_space_t *space, uint64_t address, void *buffer, uint64_t length) {
+    exclusive_begin(space);
+    uint64_t result = read_held(space, address, buffer, length);
+    exclusive_end(space);
+    return result;
+}
+
+int address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical) {
+    exclusive_begin(space);
+    int result = pin_held(space, address, page_count, physical);
+    exclusive_end(space);
+    return result;
+}
+
+/* Swap-in changes PTEs like a fault does, so the shared lock is enough. */
+int address_space_swap_in_area(address_space_t *space, uint32_t area) {
+    read_write_lock_read(&space->lock);
+    int result = swap_in_area_shared(space, area);
+    read_write_lock_read_release(&space->lock);
+    return result;
+}
+

@@ -153,6 +153,16 @@ void *page_allocate_reclaiming(memory_tag_t tag) {
     return page;
 }
 
+void *page_allocate_without_waiting(memory_tag_t tag) {
+    if (pmm_free_pages() < watermark_low) return NULL;
+    uint32_t owner = page_owner_charge_without_waiting(tag);
+    if (owner == PAGE_OWNER_REFUSED) return NULL;
+    void *page = pmm_allocate_page(tag);
+    if (!page && owner != PAGE_OWNER_NONE) page_owner_uncharge(owner, tag);
+    else if (owner != PAGE_OWNER_NONE) pmm_page_owner_set((uint64_t)(uintptr_t)page, owner);
+    return page;
+}
+
 void reclaim_initialize(void) {
     watermarks_compute();
     serial_puts("[MEM] watermarks: min ");

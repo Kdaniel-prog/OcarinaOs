@@ -5,6 +5,7 @@
 
 /* Recursive; sleeps (FIFO hand-off) while another thread holds it. Thread context only, never in interrupt handlers. */
 void     kernel_lock_acquire(void);
+int      kernel_lock_held(void);
 /* Drops every level; called on the way back to user mode. */
 void     kernel_lock_release_all(void);
 /* The scheduler drops the lock while a thread is switched out and takes it back with the same depth. */

@@ -40,6 +40,7 @@ static uint64_t counter_at_base;                 /* TSC or HPET value at nanosec
 static uint64_t tsc_at_base;
 static uint64_t nanoseconds_at_base;
 static uint64_t counter_to_nanoseconds;          /* 32.32 fixed point */
+static uint64_t tsc_to_nanoseconds;              /* 32.32 fixed point, for the CPU clock */
 static uint64_t nanoseconds_to_tsc;              /* 32.32 fixed point, for TSC-deadline mode */
 static uint64_t nanoseconds_to_local_apic_counts; /* 32.32 fixed point, for count mode */
 static volatile uint64_t clock_floor;            /* largest time handed out, survives a counter reset */
@@ -68,6 +69,10 @@ static uint64_t read_clock_counter(void) {
 
 uint64_t system_timer_nanoseconds(void) {
     return nanoseconds_at_base + fixed_point_multiply(read_clock_counter() - counter_at_base, counter_to_nanoseconds);
+}
+
+uint64_t system_timer_cpu_clock(void) {
+    return nanoseconds_at_base + fixed_point_multiply(read_tsc() - tsc_at_base, tsc_to_nanoseconds);
 }
 
 int system_timer_ready(void) {
@@ -192,6 +197,7 @@ void system_timer_initialize(void) {
     uint64_t counter_delta = clock_source == CLOCK_SOURCE_TSC ? calibration.tsc_delta : calibration.hpet_delta;
     counter_to_nanoseconds = (calibration.elapsed_nanoseconds << FIXED_POINT_SHIFT) / counter_delta;
     nanoseconds_to_tsc = (calibration.tsc_delta << FIXED_POINT_SHIFT) / calibration.elapsed_nanoseconds;
+    tsc_to_nanoseconds = (calibration.elapsed_nanoseconds << FIXED_POINT_SHIFT) / calibration.tsc_delta;
     nanoseconds_to_local_apic_counts = (calibration.local_apic_counts << FIXED_POINT_SHIFT) / calibration.elapsed_nanoseconds;
     tsc_deadline_available = tsc_deadline_supported && invariant_tsc;
     system_timer_resynchronize();

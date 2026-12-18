@@ -314,6 +314,35 @@ mappings cannot grow (Linux `VM_DONTEXPAND`).
 obeys `PROT_WRITE`. A shared mapping of a file opened without write access is marked `write_denied` (Linux without
 `VM_MAYWRITE`), and `mprotect(PROT_WRITE)` on it fails with `EACCES`.
 
+## Address-space lock
+Each address space has a sleeping reader-writer lock (`address_space_t.lock`, `kernel/lib/read_write_lock.h`, like
+Linux's `mmap_lock`). A waiting writer keeps new readers out, so a stream of faults cannot starve `munmap`.
+
+| Holder | Mode | Why |
+|--------|------|-----|
+| Page faults (user and `copy_to_user`), swap-in, `swapoff` | shared | they only fill or change PTEs |
+| Reclaim | shared, try-lock only | the allocating thread may hold the lock of the space reclaim reaches; a busy space is skipped |
+| `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`, `mlock`, `msync`, fork (the parent), stack growth | exclusive | they change the region tree or turn pages copy-on-write |
+| `address_space_write` and `_read` (execve stack, `CLONE_CHILD_SETTID`, `/proc/<pid>/cmdline`), pinning | exclusive | the kernel copies through a PTE it read itself |
+| A cgroup move (`process_migrate`) | exclusive | faults charge `process->cgroup` without the kernel lock |
+
+Rules under the shared lock:
+- **A PTE changes only by compare-and-swap** from the value just read (`pte_replace`): a fault that fills a page,
+  breaks copy-on-write or swaps a page in, and reclaim that unmaps, frees or swaps one out. The loser undoes its work
+  (frees its page, gives the swap slot back) and the instruction runs again. Page tables are linked by
+  compare-and-swap too (`vmm.c`) and freed only with the whole page map; a fault that finds no page for a new
+  table fails like one without memory (`vmm_try_create_pte`) instead of stopping the kernel.
+- **Without the kernel lock** (`address_space_fault_shared`): anonymous pages, copy-on-write breaks, device memory and
+  stale TLB entries. Pages come from `page_allocate_without_waiting`: no reclaim, no sleep, and a cgroup charge that
+  never reclaims or throttles. Below the low watermark, over `memory.high` or at `memory.max` the fault goes to the
+  locked path. A user page fault enables interrupts first, because a TLB shootdown waits for the other CPUs.
+- **With the kernel lock** (`address_space_handle_fault`): file pages, swap entries, low memory, and a fault below
+  every region, which may grow a stack and so takes the lock exclusively. Swap and the page cache still rely on the
+  kernel lock.
+- Region lookups outside `address_space.c` (procfs, `madvise` checks, futex keys) run under the kernel lock, which
+  every change to the tree also holds. Page-table walks that only count (`address_space_usage` for the OOM score)
+  take no lock: they read PTEs once and tables are never freed while the space lives.
+
 ## Limits
 
 Each Linux process keeps its 16 rlimits (`prlimit64`, inherited by fork, kept across execve; raising a hard limit

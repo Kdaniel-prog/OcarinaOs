@@ -54,6 +54,7 @@ void       vmm_unmap_page(pagemap_t *pml4, uint64_t virt);
 void       vmm_switch_pagemap(pagemap_t *pml4);
 /* Returns a pointer to the last-level PTE for virt, creating tables if create != 0 (NULL if absent). */
 uint64_t  *vmm_get_pte(pagemap_t *pml4, uint64_t virt, int create);
+uint64_t  *vmm_try_create_pte(pagemap_t *pml4, uint64_t virt);   /* NULL when no page is free for a table */
 
 /* ioremap: maps device memory uncached into the MMIO window (2 MiB pages where aligned); NULL when out of space or memory. */
 void *vmm_map_mmio(uint64_t physical, uint64_t size);

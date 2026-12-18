@@ -6,16 +6,23 @@
 #include "hal/cpu/spinlock.h"
 #include <stddef.h>
 
-int linux_sleep_until(uint64_t deadline) {
-    linux_thread_t *self = linux_current_thread();
-    if (self && (signal_deliverable(self) || self->killed)) return WAIT_INTERRUPTED;
-    if (deadline && system_timer_nanoseconds() >= deadline) return WAIT_TIMED_OUT;
-    if (self) self->sleeping = 1;
-    sched_block_current(deadline);
-    if (self) self->sleeping = 0;
+static int wake_reason(linux_thread_t *self, uint64_t deadline) {
     if (self && (signal_deliverable(self) || self->killed)) return WAIT_INTERRUPTED;
     if (deadline && system_timer_nanoseconds() >= deadline) return WAIT_TIMED_OUT;
     return WAIT_WOKEN;
+}
+
+/* sleeping is published before the checks; linux_thread_kick pairs with it (docs/kernel/scheduler.md, "Kicking a thread"). */
+int linux_sleep_until(uint64_t deadline) {
+    linux_thread_t *self = linux_current_thread();
+    if (self) __atomic_store_n(&self->sleeping, 1, __ATOMIC_SEQ_CST);
+    int reason = wake_reason(self, deadline);
+    if (reason == WAIT_WOKEN) {
+        sched_block_current(deadline);
+        reason = wake_reason(self, deadline);
+    }
+    if (self) __atomic_store_n(&self->sleeping, 0, __ATOMIC_RELEASE);
+    return reason;
 }
 
 int linux_sleep(uint64_t deadline_tick) {
@@ -80,9 +87,9 @@ int linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick) {
 int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue) {
     linux_thread_t *self = linux_current_thread();
     linux_wait_entry_t *entry = queue_current_thread(queue);
-    self->sleeping = 1;
+    __atomic_store_n(&self->sleeping, 1, __ATOMIC_SEQ_CST);
     if (!signal_fatal_pending(self)) sched_block_current(0);
-    self->sleeping = 0;
+    __atomic_store_n(&self->sleeping, 0, __ATOMIC_RELEASE);
     linux_wait_queue_remove(queue, entry);
     return signal_fatal_pending(self) ? WAIT_INTERRUPTED : WAIT_WOKEN;
 }

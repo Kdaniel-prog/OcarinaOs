@@ -15,6 +15,8 @@ void system_timer_initialize(void);
 void system_timer_initialize_application_processor(void);
 
 uint64_t system_timer_nanoseconds(void);             /* monotonic, starts near 0 at boot */
+/* Linux local_clock: the TSC in nanoseconds, cheap even when the clock source is the HPET; steady on one CPU only. */
+uint64_t system_timer_cpu_clock(void);
 int      system_timer_ready(void);                   /* the clock runs (calibration is done) */
 int64_t  system_timer_realtime_offset(void);         /* Unix time in nanoseconds at monotonic 0 */
 void     system_timer_set_realtime_offset(int64_t offset);   /* clock_settime, adjtimex (kernel/compatibility/linux/system/time.c) */

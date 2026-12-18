@@ -7,6 +7,7 @@ TRAP_FRAME_CS_OFFSET        equ 144    ; 15 registers, vector, error_code, RIP, 
 TRAP_FRAME_VECTOR_OFFSET    equ 120
 EXCEPTION_NMI               equ 2
 EXCEPTION_DOUBLE_FAULT      equ 8
+EXCEPTION_PAGE_FAULT        equ 14
 EXCEPTION_MACHINE_CHECK     equ 18
 
 extern trap_return
@@ -164,13 +165,15 @@ isr_common:
     test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
     jz .dispatch
     mov rax, [rsp + TRAP_FRAME_VECTOR_OFFSET]
+    cmp rax, EXCEPTION_PAGE_FAULT   ; the Linux hook resolves most page faults without the kernel lock
+    je .dispatch
     cmp rax, EXCEPTION_NMI          ; NMI, #DF and #MC are fatal and never sleep on the kernel lock
     je .dispatch
     cmp rax, EXCEPTION_DOUBLE_FAULT
     je .dispatch
     cmp rax, EXCEPTION_MACHINE_CHECK
     je .dispatch
-    call kernel_lock_acquire        ; user-mode faults run personality code (page faults, signals)
+    call kernel_lock_acquire        ; user-mode exceptions run personality code (signals)
 .dispatch:
     mov rdi, rsp
     mov rsi, rbx

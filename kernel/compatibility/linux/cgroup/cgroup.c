@@ -257,7 +257,7 @@ static int destination_vet(const cgroup_t *destination) {
 }
 
 /* Every thread of the process moves at once, with its pids charge and its CPU group. */
-static void process_migrate(linux_process_t *process, cgroup_t *destination) {
+static void process_move(linux_process_t *process, cgroup_t *destination) {
     cgroup_t *source = process->cgroup;
     if (source == destination) return;
     cgroup_get(destination);
@@ -273,6 +273,42 @@ static void process_migrate(linux_process_t *process, cgroup_t *destination) {
     cgroup_put(source);
 }
 
+static void faults_resume(address_space_t *space) {
+    if (!space) return;
+    address_space_exclusive_release(space);
+    address_space_release(space);
+}
+
+/* Takes the address space of process exclusively. That may sleep, and the process may exit or execve meanwhile, so the
+   space is pinned and the process found again by pid: NULL once it is gone. */
+static linux_process_t *faults_stop(linux_process_t *process, address_space_t **space) {
+    int32_t pid = linux_pid(process);
+    for (;;) {
+        *space = process->address_space;
+        if (!*space) return process;
+        (*space)->reference_count++;
+        address_space_exclusive_acquire(*space);
+        linux_process_t *found = linux_process_find(pid);
+        if (found && found->address_space == *space) return found;
+        faults_resume(*space);
+        *space = NULL;
+        if (!found) return NULL;
+        process = found;
+    }
+}
+
+/* Page faults charge process->cgroup without the kernel lock, so the move holds the address space. The checks run
+   after taking it, because the process or the destination may change while it is taken. */
+static int process_migrate(linux_process_t *process, cgroup_t *destination) {
+    address_space_t *space;
+    process = faults_stop(process, &space);
+    int result = !process || process->zombie ? -ESRCH : destination_vet(destination);
+    if (result == 0) result = cgroup_migration_permitted(process, destination);
+    if (result == 0) process_move(process, destination);
+    faults_resume(space);
+    return result;
+}
+
 void cgroup_process_create(linux_process_t *process, linux_process_t *parent) {
     cgroup_t *cgroup = parent ? parent->cgroup : &root_cgroup;
     cgroup_get(cgroup);
@@ -286,11 +322,7 @@ int cgroup_process_clone_into(linux_process_t *process, int descriptor, int same
     cgroup_t *destination = cgroup_from_descriptor(descriptor);
     if (!destination) return -EBADF;
     if (same_process) return destination == process->cgroup ? 0 : -EOPNOTSUPP;   /* no threaded cgroups */
-    int vetted = destination_vet(destination);
-    if (vetted < 0) return vetted;
-    if ((vetted = cgroup_migration_permitted(process, destination)) < 0) return vetted;
-    process_migrate(process, destination);
-    return 0;
+    return process_migrate(process, destination);
 }
 
 void cgroup_process_exit(linux_process_t *process) {
@@ -358,11 +390,8 @@ void cgroup_freeze_park(linux_thread_t *thread) {
 /* Sleeping threads end their call early and running ones are interrupted, so every thread reaches its park. */
 static void freeze_kick(const cgroup_t *cgroup) {
     for (const linux_process_t *process = cgroup->processes; process; process = process->cgroup_next)
-        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-            if (thread->state == THREAD_DEAD || !thread->linux_thread) continue;
-            if (thread->linux_thread->sleeping) sched_wake(thread);
-            else if (thread->on_cpu) sched_request_reschedule(thread->cpu);
-        }
+        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
+            if (thread->state != THREAD_DEAD && thread->linux_thread) linux_thread_kick(thread);
 }
 
 /* PM uses the same return-to-user barrier without changing any cgroup.freeze request. */
@@ -451,11 +480,7 @@ static int procs_write(cgroup_t *cgroup, char *command) {
     if (cgroup_parse_decimal(command, &pid) < 0) return -EINVAL;
     linux_process_t *process = process_named(pid);
     if (!process || process->zombie) return -ESRCH;
-    int vetted = destination_vet(cgroup);
-    if (vetted < 0) return vetted;
-    if ((vetted = cgroup_migration_permitted(process, cgroup)) < 0) return vetted;
-    process_migrate(process, cgroup);
-    return 0;
+    return process_migrate(process, cgroup);
 }
 
 static void threads_show(cgroup_t *cgroup, cgroup_text_t *text) {

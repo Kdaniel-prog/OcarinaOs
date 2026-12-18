@@ -199,6 +199,9 @@ int64_t          linux_exec(linux_process_t *process, const char *path, const ch
 
 /* Signals (signal.c) */
 int              signal_deliverable(linux_thread_t *thread);
+/* Linux signal_wake_up: a sleeping thread wakes, one running on another CPU gets an interrupt, so both reach their
+   user-return work (signals, stops, kills) now and not at some later tick. */
+void             linux_thread_kick(thread_t *thread);
 /* The thread is going to die: killed by exit_group or execve, or SIGKILL is pending (Linux fatal_signal_pending). */
 int              signal_fatal_pending(linux_thread_t *thread);
 /* 0, or -EAGAIN when a sigqueue-style real-time signal finds the queue full. */
@@ -237,6 +240,8 @@ void             signal_mask_finish_temporary(int64_t result);
 void             linux_return_to_user(trap_frame_t *frame);
 /* The same after a syscall: -ERESTARTSYS restarts it or becomes EINTR, -ERESTARTNOINTR always restarts (frame->vector holds the syscall number). */
 void             linux_return_from_syscall(trap_frame_t *frame);
+/* Read without the kernel lock: work the return path must do before this thread may go back to user mode. */
+int              linux_return_work_pending(linux_thread_t *thread, const trap_frame_t *frame);
 void             linux_signal_initialize(void);   /* installs the exception hook */
 
 /* Futex helpers used by thread exit and exec (futex.c) */
