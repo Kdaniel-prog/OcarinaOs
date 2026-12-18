@@ -589,8 +589,9 @@ static void hda_stream_self_test(hda_codec_t *codec, int direction) {
     dma_buffer_t buffer;
     if (!dma_allocate(HDA_SELF_TEST_PERIODS, codec->controller->dma_limit, &buffer)) return;
     hda_zero(buffer.virtual_address, HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES);
-    sound_stream_setup_t setup = { 48000, buffer.physical_address, HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES,
-                                   HDA_SELF_TEST_PERIOD_BYTES };
+    sound_stream_setup_t setup = { .rate = 48000, .channels = SOUND_CHANNELS, .frame_bytes = SOUND_FRAME_BYTES,
+                                   .buffer_physical = buffer.physical_address,
+                                   .buffer_bytes = HDA_SELF_TEST_PERIODS * HDA_SELF_TEST_PERIOD_BYTES, .period_bytes = HDA_SELF_TEST_PERIOD_BYTES };
     const hda_stream_t *stream = &codec->streams[direction];
     int advanced = 0;
     if (hda_stream_prepare(&codec->card, direction, &setup) == 0) {
@@ -633,7 +634,8 @@ static void hda_card_register(hda_codec_t *codec) {
     card->mixer_name = "HDA codec";
     card->operations = &hda_card_operations;
     card->driver_data = codec;
-    card->rates = SOUND_RATE_44100 | SOUND_RATE_48000;
+    for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++)
+        sound_capabilities_set_stereo(&card->capabilities[direction], SOUND_RATE_44100 | SOUND_RATE_48000);
     card->dma_limit = codec->controller->dma_limit;
     card->can_pause = 1;
     card->parent = codec->controller->device;

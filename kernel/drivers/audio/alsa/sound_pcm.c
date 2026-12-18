@@ -15,8 +15,7 @@
 #define PCM_PERIOD_FRAMES_STEP      32          /* 128 bytes: the HDA BDL alignment, also applied to virtio-snd */
 #define PCM_PERIOD_FRAMES_MINIMUM   64
 #define PCM_PERIODS_MINIMUM         2
-#define PCM_SAMPLE_BITS             16
-#define PCM_FRAME_BITS              (SOUND_FRAME_BYTES * 8)
+#define PCM_BITS_PER_BYTE           8
 #define PCM_REFINE_ROUNDS           16
 #define PCM_MICROSECONDS_PER_SECOND 1000000ull
 #define PCM_NANOSECONDS_PER_SECOND  1000000000ull
@@ -24,6 +23,8 @@
 #define PCM_BOUNDARY_LIMIT          0x7FFFFFFFFFFFFFFFull
 #define PCM_INTERVAL_COUNT          (SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL + 1)
 #define PCM_NAME_LENGTH             16
+#define PCM_FORMAT_WORDS            2           /* format mask words the core looks at: SNDRV_PCM_FORMAT_* below 64 */
+#define PCM_BITS_PER_WORD           32
 
 typedef struct {
     sound_card_t *card;
@@ -38,6 +39,10 @@ typedef struct {
     volatile struct snd_pcm_mmap_control *control;
     uint32_t  access;
     uint32_t  rate;
+    uint32_t  format;
+    uint32_t  channels;
+    uint32_t  sample_bits;
+    uint32_t  frame_bytes;
     uint64_t  period_size;
     uint64_t  buffer_size;
     uint64_t  boundary;
@@ -51,6 +56,7 @@ typedef struct {
     uint64_t  avail_max;
     uint64_t  trigger_nanoseconds;
     linux_wait_queue_t queue;        /* woken by the services thread after a period interrupt and on state changes */
+    uint32_t  wake_sequence;         /* counts those wake-ups, so a waiter that dropped the card lock misses none */
 } sound_pcm_t;
 
 /* Closed integer range used while refining; hw_params intervals convert to and from it. */
@@ -58,7 +64,7 @@ typedef struct { uint64_t minimum, maximum; } pcm_range_t;
 
 typedef struct {
     uint32_t    access_bits;
-    uint32_t    format_bits;
+    uint64_t    format_bits;
     uint32_t    subformat_bits;
     pcm_range_t intervals[PCM_INTERVAL_COUNT];
 } pcm_constraints_t;
@@ -75,10 +81,15 @@ static void timespec_set(volatile struct alsa_timespec *timespec, uint64_t nanos
     timespec->tv_nsec = (int64_t)(nanoseconds % PCM_NANOSECONDS_PER_SECOND);
 }
 
+static void pcm_wake(sound_pcm_t *pcm) {
+    __atomic_add_fetch(&pcm->wake_sequence, 1, __ATOMIC_RELEASE);
+    linux_wait_queue_wake_all(&pcm->queue);
+}
+
 static void state_set(sound_pcm_t *pcm, int state) {
     pcm->state = state;
     pcm->status->state = state;
-    linux_wait_queue_wake_all(&pcm->queue);
+    pcm_wake(pcm);
 }
 
 /* Frames the application may write (playback) or read (capture) now. */
@@ -104,7 +115,7 @@ static int pcm_running(const sound_pcm_t *pcm) {
 static void pcm_stop(sound_pcm_t *pcm, int new_state) {
     int was_active = pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED;
     state_set(pcm, new_state);
-    if (!was_active) return;
+    if (!was_active || pcm->card->disconnected) return;
     pcm->card->operations->stream_stop(pcm->card, pcm->direction);
     serial_puts("[ALSA] ");
     serial_puts(pcm->node_name);
@@ -115,10 +126,21 @@ static void pcm_stop(sound_pcm_t *pcm, int new_state) {
     serial_puts("\n");
 }
 
+typedef struct {
+    sound_pcm_t *pcm;
+    uint32_t     sequence;
+} pcm_waiter_t;
+
+static int pcm_woken(void *context) {
+    const pcm_waiter_t *waiter = context;
+    return __atomic_load_n(&waiter->pcm->wake_sequence, __ATOMIC_ACQUIRE) != waiter->sequence;
+}
+
 /* Waits for the services thread's wake-up without the card lock, which that thread needs to update the pointers. */
 static int pcm_wait(sound_pcm_t *pcm, uint64_t deadline_tick) {
+    pcm_waiter_t waiter = { pcm, __atomic_load_n(&pcm->wake_sequence, __ATOMIC_ACQUIRE) };
     sleep_lock_release(&pcm->card->lock);
-    int result = linux_wait_queue_sleep(&pcm->queue, deadline_tick);
+    int result = linux_wait_queue_sleep_unless(&pcm->queue, deadline_tick, pcm_woken, &waiter);
     sleep_lock_acquire(&pcm->card->lock);
     return result;
 }
@@ -126,7 +148,8 @@ static int pcm_wait(sound_pcm_t *pcm, uint64_t deadline_tick) {
 /* Linux snd_pcm_update_hw_ptr: position register plus the period interrupt count, so a missed buffer wrap is still counted. */
 static void pcm_update_hardware_pointer(sound_pcm_t *pcm) {
     if (!pcm_running(pcm)) return;
-    uint32_t position = pcm->card->operations->stream_position(pcm->card, pcm->direction) / SOUND_FRAME_BYTES;
+    if (pcm->card->disconnected) return;
+    uint32_t position = pcm->card->operations->stream_position(pcm->card, pcm->direction) / pcm->frame_bytes;
     if (position >= pcm->buffer_size) position = 0;
     uint64_t interrupts = __atomic_load_n(&pcm->period_interrupts, __ATOMIC_SEQ_CST);
     uint64_t new_periods = interrupts - pcm->interrupts_seen;
@@ -152,7 +175,7 @@ void sound_period_elapsed(sound_card_t *card, int direction) {
 void sound_pcm_service(sound_card_t *card, int direction) {
     sound_pcm_t *pcm = card->streams[direction];
     pcm_update_hardware_pointer(pcm);
-    linux_wait_queue_wake_all(&pcm->queue);
+    pcm_wake(pcm);
 }
 
 static void application_moved(sound_pcm_t *pcm) {
@@ -176,8 +199,9 @@ static int pcm_prepare(sound_pcm_t *pcm) {
     if (pcm_running(pcm)) return -EBUSY;
     if (pcm->state == SNDRV_PCM_STATE_PAUSED) pcm_stop(pcm, SNDRV_PCM_STATE_SETUP);
     sound_stream_setup_t setup = {
-        .rate = pcm->rate, .buffer_physical = pcm->buffer.physical_address,
-        .buffer_bytes = (uint32_t)(pcm->buffer_size * SOUND_FRAME_BYTES), .period_bytes = (uint32_t)(pcm->period_size * SOUND_FRAME_BYTES),
+        .rate = pcm->rate, .format = pcm->format, .channels = pcm->channels, .frame_bytes = pcm->frame_bytes,
+        .buffer = pcm->buffer.virtual_address, .buffer_physical = pcm->buffer.physical_address, .buffer_bytes = (uint32_t)(pcm->buffer_size * pcm->frame_bytes),
+        .period_bytes = (uint32_t)(pcm->period_size * pcm->frame_bytes),
     };
     if (pcm->card->operations->stream_prepare(pcm->card, pcm->direction, &setup) != 0) return -EIO;
     pcm->status->hw_ptr = 0;
@@ -205,14 +229,14 @@ static void range_intersect(pcm_range_t *range, uint64_t minimum, uint64_t maxim
 
 static uint64_t divide_up(uint64_t value, uint64_t divisor) { return divisor ? (value + divisor - 1) / divisor : value; }
 
-static const uint32_t pcm_rates[] = { 44100, 48000 };
-
-static void rate_round(const sound_card_t *card, pcm_range_t *rate) {
+/* Narrows rate to the smallest and largest rate of the direction's rates inside it. */
+static void rate_round(const sound_stream_capabilities_t *capabilities, pcm_range_t *rate) {
     uint64_t minimum = UINT64_MAX, maximum = 0;
-    for (unsigned index = 0; index < sizeof(pcm_rates) / sizeof(pcm_rates[0]); index++) {
-        if (!(card->rates & (1u << index)) || pcm_rates[index] < rate->minimum || pcm_rates[index] > rate->maximum) continue;
-        if (pcm_rates[index] < minimum) minimum = pcm_rates[index];
-        if (pcm_rates[index] > maximum) maximum = pcm_rates[index];
+    for (unsigned index = 0; index < SOUND_RATE_COUNT; index++) {
+        uint32_t value = sound_rate_values[index];
+        if (!(capabilities->rates & (1u << index)) || value < rate->minimum || value > rate->maximum) continue;
+        if (value < minimum) minimum = value;
+        if (value > maximum) maximum = value;
     }
     rate->minimum = minimum;
     rate->maximum = maximum;
@@ -220,61 +244,106 @@ static void rate_round(const sound_card_t *card, pcm_range_t *rate) {
 
 #define RANGE(parameter) constraints->intervals[(parameter) - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL]
 
-/* Narrows every range until the relations size = bytes / 4 = time * rate and buffer = period * periods hold; 0 or -EINVAL. */
-static int constraints_refine(const sound_card_t *card, pcm_constraints_t *constraints) {
-    constraints->access_bits &= (1u << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) | (1u << SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-    constraints->format_bits &= 1u << SNDRV_PCM_FORMAT_S16_LE;
-    constraints->subformat_bits &= 1u << SNDRV_PCM_SUBFORMAT_STD;
-    if (!constraints->access_bits || !constraints->format_bits || !constraints->subformat_bits) return -EINVAL;
-    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_SAMPLE_BITS), PCM_SAMPLE_BITS, PCM_SAMPLE_BITS);
-    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_FRAME_BITS), PCM_FRAME_BITS, PCM_FRAME_BITS);
-    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_CHANNELS), SOUND_CHANNELS, SOUND_CHANNELS);
-    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_PERIODS), PCM_PERIODS_MINIMUM, SOUND_PERIODS_MAXIMUM);
-    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_BUFFER_BYTES), PCM_PERIOD_FRAMES_MINIMUM * PCM_PERIODS_MINIMUM * SOUND_FRAME_BYTES,
-                    SOUND_BUFFER_BYTES_MAXIMUM);
-    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_PERIOD_BYTES), PCM_PERIOD_FRAMES_MINIMUM * SOUND_FRAME_BYTES,
-                    SOUND_BUFFER_BYTES_MAXIMUM / PCM_PERIODS_MINIMUM);
-    pcm_range_t *rate = &RANGE(SNDRV_PCM_HW_PARAM_RATE), *periods = &RANGE(SNDRV_PCM_HW_PARAM_PERIODS);
+/* The format mask and the sample width range narrow each other (Linux snd_pcm_hw_rule_format and _sample_bits). */
+static int format_refine(const sound_stream_capabilities_t *capabilities, pcm_constraints_t *constraints) {
+    constraints->format_bits &= capabilities->formats;
+    pcm_range_t *sample_bits = &RANGE(SNDRV_PCM_HW_PARAM_SAMPLE_BITS);
+    uint64_t minimum = UINT64_MAX, maximum = 0, kept = 0;
+    for (uint32_t format = 0; format < PCM_FORMAT_WORDS * PCM_BITS_PER_WORD; format++) {
+        uint32_t width = sound_format_width(format);
+        if (!(constraints->format_bits & SOUND_FORMAT_BIT(format)) || width < sample_bits->minimum || width > sample_bits->maximum) continue;
+        kept |= SOUND_FORMAT_BIT(format);
+        if (width < minimum) minimum = width;
+        if (width > maximum) maximum = width;
+    }
+    constraints->format_bits = kept;
+    range_intersect(sample_bits, minimum, maximum);
+    return kept ? 0 : -EINVAL;
+}
+
+/* frame bits = sample bits x channels, in both directions. */
+static void frame_refine(pcm_constraints_t *constraints) {
+    pcm_range_t *sample_bits = &RANGE(SNDRV_PCM_HW_PARAM_SAMPLE_BITS), *channels = &RANGE(SNDRV_PCM_HW_PARAM_CHANNELS);
+    pcm_range_t *frame_bits = &RANGE(SNDRV_PCM_HW_PARAM_FRAME_BITS);
+    range_intersect(frame_bits, sample_bits->minimum * channels->minimum, sample_bits->maximum * channels->maximum);
+    if (sample_bits->maximum && sample_bits->minimum)
+        range_intersect(channels, divide_up(frame_bits->minimum, sample_bits->maximum), frame_bits->maximum / sample_bits->minimum);
+}
+
+/* bytes = frames x frame bits / 8 for the period and the buffer. */
+static void bytes_refine(pcm_constraints_t *constraints, int frames_parameter, int bytes_parameter) {
+    const pcm_range_t *frame_bits = &RANGE(SNDRV_PCM_HW_PARAM_FRAME_BITS);
+    pcm_range_t *frames = &RANGE(frames_parameter), *bytes = &RANGE(bytes_parameter);
+    if (!frame_bits->minimum) return;
+    range_intersect(frames, divide_up(bytes->minimum * PCM_BITS_PER_BYTE, frame_bits->maximum), bytes->maximum * PCM_BITS_PER_BYTE / frame_bits->minimum);
+    range_intersect(bytes, frames->minimum * frame_bits->minimum / PCM_BITS_PER_BYTE, divide_up(frames->maximum * frame_bits->maximum, PCM_BITS_PER_BYTE));
+}
+
+/* time (microseconds) = frames / rate for the period and the buffer. */
+static void time_refine(pcm_constraints_t *constraints, int frames_parameter, int time_parameter) {
+    const pcm_range_t *rate = &RANGE(SNDRV_PCM_HW_PARAM_RATE);
+    pcm_range_t *frames = &RANGE(frames_parameter), *time = &RANGE(time_parameter);
+    range_intersect(frames, divide_up(time->minimum * rate->minimum, PCM_MICROSECONDS_PER_SECOND), time->maximum * rate->maximum / PCM_MICROSECONDS_PER_SECOND);
+    if (rate->maximum)
+        range_intersect(time, frames->minimum * PCM_MICROSECONDS_PER_SECOND / rate->maximum,
+                        divide_up(frames->maximum * PCM_MICROSECONDS_PER_SECOND, rate->minimum));
+}
+
+/* buffer = period x periods, with the period a multiple of PCM_PERIOD_FRAMES_STEP. */
+static void periods_refine(pcm_constraints_t *constraints) {
+    pcm_range_t *periods = &RANGE(SNDRV_PCM_HW_PARAM_PERIODS);
     pcm_range_t *period = &RANGE(SNDRV_PCM_HW_PARAM_PERIOD_SIZE), *buffer = &RANGE(SNDRV_PCM_HW_PARAM_BUFFER_SIZE);
-    pcm_range_t *period_bytes = &RANGE(SNDRV_PCM_HW_PARAM_PERIOD_BYTES), *buffer_bytes = &RANGE(SNDRV_PCM_HW_PARAM_BUFFER_BYTES);
-    pcm_range_t *period_time = &RANGE(SNDRV_PCM_HW_PARAM_PERIOD_TIME), *buffer_time = &RANGE(SNDRV_PCM_HW_PARAM_BUFFER_TIME);
+    period->minimum = divide_up(period->minimum, PCM_PERIOD_FRAMES_STEP) * PCM_PERIOD_FRAMES_STEP;
+    period->maximum = period->maximum / PCM_PERIOD_FRAMES_STEP * PCM_PERIOD_FRAMES_STEP;
+    range_intersect(buffer, period->minimum * periods->minimum, period->maximum * periods->maximum);
+    range_intersect(period, divide_up(buffer->minimum, periods->maximum), periods->minimum ? buffer->maximum / periods->minimum : buffer->maximum);
+    range_intersect(periods, divide_up(buffer->minimum, period->maximum), period->minimum ? buffer->maximum / period->minimum : periods->maximum);
+}
+
+static int ranges_empty(const pcm_constraints_t *constraints) {
+    for (int index = 0; index < PCM_INTERVAL_COUNT; index++)
+        if (constraints->intervals[index].minimum > constraints->intervals[index].maximum) return 1;
+    return 0;
+}
+
+static int ranges_changed(const pcm_constraints_t *before, const pcm_constraints_t *after) {
+    int changed = before->format_bits != after->format_bits;
+    for (int index = 0; index < PCM_INTERVAL_COUNT; index++)
+        changed |= before->intervals[index].minimum != after->intervals[index].minimum ||
+                   before->intervals[index].maximum != after->intervals[index].maximum;
+    return changed;
+}
+
+/* Narrows every range until the relations between format, channels, bytes, frames, time and periods hold; 0 or -EINVAL. */
+static int constraints_refine(const sound_stream_capabilities_t *capabilities, pcm_constraints_t *constraints) {
+    constraints->access_bits &= (1u << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) | (1u << SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    constraints->subformat_bits &= 1u << SNDRV_PCM_SUBFORMAT_STD;
+    if (!constraints->access_bits || !constraints->subformat_bits) return -EINVAL;
+    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_CHANNELS), capabilities->channels_minimum, capabilities->channels_maximum);
+    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_PERIODS), PCM_PERIODS_MINIMUM, SOUND_PERIODS_MAXIMUM);
+    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_BUFFER_BYTES), 0, SOUND_BUFFER_BYTES_MAXIMUM);
+    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_PERIOD_BYTES), 0, SOUND_BUFFER_BYTES_MAXIMUM / PCM_PERIODS_MINIMUM);
+    range_intersect(&RANGE(SNDRV_PCM_HW_PARAM_PERIOD_SIZE), PCM_PERIOD_FRAMES_MINIMUM, UINT64_MAX);
     for (int round = 0; round < PCM_REFINE_ROUNDS; round++) {
         pcm_constraints_t before = *constraints;
-        rate_round(card, rate);
-        if (rate->minimum > rate->maximum) return -EINVAL;
-        range_intersect(period, divide_up(period_bytes->minimum, SOUND_FRAME_BYTES), period_bytes->maximum / SOUND_FRAME_BYTES);
-        range_intersect(buffer, divide_up(buffer_bytes->minimum, SOUND_FRAME_BYTES), buffer_bytes->maximum / SOUND_FRAME_BYTES);
-        range_intersect(period, divide_up(period_time->minimum * rate->minimum, PCM_MICROSECONDS_PER_SECOND),
-                        period_time->maximum * rate->maximum / PCM_MICROSECONDS_PER_SECOND);
-        range_intersect(buffer, divide_up(buffer_time->minimum * rate->minimum, PCM_MICROSECONDS_PER_SECOND),
-                        buffer_time->maximum * rate->maximum / PCM_MICROSECONDS_PER_SECOND);
-        period->minimum = divide_up(period->minimum, PCM_PERIOD_FRAMES_STEP) * PCM_PERIOD_FRAMES_STEP;
-        period->maximum = period->maximum / PCM_PERIOD_FRAMES_STEP * PCM_PERIOD_FRAMES_STEP;
-        range_intersect(buffer, period->minimum * periods->minimum, period->maximum * periods->maximum);
-        range_intersect(period, divide_up(buffer->minimum, periods->maximum), periods->minimum ? buffer->maximum / periods->minimum : buffer->maximum);
-        range_intersect(periods, divide_up(buffer->minimum, period->maximum), period->minimum ? buffer->maximum / period->minimum : periods->maximum);
-        range_intersect(period_bytes, period->minimum * SOUND_FRAME_BYTES, period->maximum * SOUND_FRAME_BYTES);
-        range_intersect(buffer_bytes, buffer->minimum * SOUND_FRAME_BYTES, buffer->maximum * SOUND_FRAME_BYTES);
-        if (rate->maximum) {
-            range_intersect(period_time, period->minimum * PCM_MICROSECONDS_PER_SECOND / rate->maximum,
-                            divide_up(period->maximum * PCM_MICROSECONDS_PER_SECOND, rate->minimum));
-            range_intersect(buffer_time, buffer->minimum * PCM_MICROSECONDS_PER_SECOND / rate->maximum,
-                            divide_up(buffer->maximum * PCM_MICROSECONDS_PER_SECOND, rate->minimum));
-        }
-        for (int index = 0; index < PCM_INTERVAL_COUNT; index++)
-            if (constraints->intervals[index].minimum > constraints->intervals[index].maximum) return -EINVAL;
-        int changed = 0;
-        for (int index = 0; index < PCM_INTERVAL_COUNT; index++)
-            changed |= before.intervals[index].minimum != constraints->intervals[index].minimum ||
-                       before.intervals[index].maximum != constraints->intervals[index].maximum;
-        if (!changed) break;
+        rate_round(capabilities, &RANGE(SNDRV_PCM_HW_PARAM_RATE));
+        if (format_refine(capabilities, constraints) != 0) return -EINVAL;
+        frame_refine(constraints);
+        bytes_refine(constraints, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SNDRV_PCM_HW_PARAM_PERIOD_BYTES);
+        bytes_refine(constraints, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, SNDRV_PCM_HW_PARAM_BUFFER_BYTES);
+        time_refine(constraints, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SNDRV_PCM_HW_PARAM_PERIOD_TIME);
+        time_refine(constraints, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, SNDRV_PCM_HW_PARAM_BUFFER_TIME);
+        periods_refine(constraints);
+        if (ranges_empty(constraints)) return -EINVAL;
+        if (!ranges_changed(&before, constraints)) break;
     }
     return 0;
 }
 
 static void constraints_read(pcm_constraints_t *constraints, const struct snd_pcm_hw_params *params) {
     constraints->access_bits = params->masks[SNDRV_PCM_HW_PARAM_ACCESS].bits[0];
-    constraints->format_bits = params->masks[SNDRV_PCM_HW_PARAM_FORMAT].bits[0];
+    const uint32_t *format_words = params->masks[SNDRV_PCM_HW_PARAM_FORMAT].bits;
+    constraints->format_bits = format_words[0] | (uint64_t)format_words[1] << PCM_BITS_PER_WORD;
     constraints->subformat_bits = params->masks[SNDRV_PCM_HW_PARAM_SUBFORMAT].bits[0];
     for (int index = 0; index < PCM_INTERVAL_COUNT; index++) constraints->intervals[index] = interval_to_range(&params->intervals[index]);
 }
@@ -284,18 +353,26 @@ static int interval_inexact(int parameter) {
            parameter == SNDRV_PCM_HW_PARAM_TICK_TIME;
 }
 
+/* Writes one refined mask (two words for formats) and reports whether it changed. */
+static int mask_write(struct snd_mask *mask, uint64_t value, int words) {
+    int differs = 0;
+    for (int word = 0; word < 8; word++) {
+        uint32_t refined = word < words ? (uint32_t)(value >> (word * PCM_BITS_PER_WORD)) : 0;
+        differs |= mask->bits[word] != refined;
+        mask->bits[word] = refined;
+    }
+    return differs;
+}
+
+static uint32_t constraints_sample_bits(const pcm_constraints_t *constraints) {
+    return (uint32_t)constraints->intervals[SNDRV_PCM_HW_PARAM_SAMPLE_BITS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].maximum;
+}
+
 static void constraints_write(const pcm_constraints_t *constraints, struct snd_pcm_hw_params *params, const sound_card_t *card) {
     uint32_t changed = 0;
-    uint32_t *masks[] = { &params->masks[SNDRV_PCM_HW_PARAM_ACCESS].bits[0], &params->masks[SNDRV_PCM_HW_PARAM_FORMAT].bits[0],
-                          &params->masks[SNDRV_PCM_HW_PARAM_SUBFORMAT].bits[0] };
-    uint32_t values[] = { constraints->access_bits, constraints->format_bits, constraints->subformat_bits };
-    for (int mask = 0; mask < 3; mask++) {
-        int differs = *masks[mask] != values[mask];
-        for (int word = 1; word < 8; word++) differs |= params->masks[mask].bits[word] != 0;
-        if (differs) changed |= 1u << mask;
-        sound_bytes_zero(&params->masks[mask], sizeof(params->masks[mask]));
-        *masks[mask] = values[mask];
-    }
+    if (mask_write(&params->masks[SNDRV_PCM_HW_PARAM_ACCESS], constraints->access_bits, 1)) changed |= 1u << SNDRV_PCM_HW_PARAM_ACCESS;
+    if (mask_write(&params->masks[SNDRV_PCM_HW_PARAM_FORMAT], constraints->format_bits, PCM_FORMAT_WORDS)) changed |= 1u << SNDRV_PCM_HW_PARAM_FORMAT;
+    if (mask_write(&params->masks[SNDRV_PCM_HW_PARAM_SUBFORMAT], constraints->subformat_bits, 1)) changed |= 1u << SNDRV_PCM_HW_PARAM_SUBFORMAT;
     for (int index = 0; index < PCM_INTERVAL_COUNT; index++) {
         int parameter = index + SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
         struct snd_interval *interval = &params->intervals[index];
@@ -311,57 +388,81 @@ static void constraints_write(const pcm_constraints_t *constraints, struct snd_p
     params->info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
                    (card->can_pause ? SNDRV_PCM_INFO_PAUSE : 0) |
                    (card->operations->stream_application_moved ? SNDRV_PCM_INFO_SYNC_APPLPTR : 0);
-    params->msbits = PCM_SAMPLE_BITS;
+    params->msbits = constraints_sample_bits(constraints);
     pcm_range_t rate = constraints->intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
     params->rate_num = rate.minimum == rate.maximum ? (uint32_t)rate.minimum : 0;
     params->rate_den = rate.minimum == rate.maximum ? 1 : 0;
     params->fifo_size = 0;
 }
 
+static const sound_stream_capabilities_t *pcm_capabilities(const sound_pcm_t *pcm) { return &pcm->card->capabilities[pcm->direction]; }
+
 static int64_t pcm_hw_refine(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_pcm_hw_params params;
     if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
     pcm_constraints_t constraints;
     constraints_read(&constraints, &params);
-    if (constraints_refine(pcm->card, &constraints) != 0) return -EINVAL;
+    if (constraints_refine(pcm_capabilities(pcm), &constraints) != 0) return -EINVAL;
     constraints_write(&constraints, &params, pcm->card);
     return copy_to_user(argument, &params, sizeof(params));
 }
 
 static void range_fix(pcm_range_t *range, uint64_t value) { range->minimum = range->maximum = value; }
 
-/* Linux snd_pcm_hw_params_choose: first access, smallest rate and period, then the largest buffer. */
+/* Linux snd_pcm_hw_params_choose: first access and format, fewest channels, smallest rate and period, then the largest buffer. */
+static int constraints_choose(const sound_stream_capabilities_t *capabilities, pcm_constraints_t *choice) {
+    if (constraints_refine(capabilities, choice) != 0) return -EINVAL;
+    choice->access_bits &= -choice->access_bits;
+    choice->format_bits &= -choice->format_bits;
+    static const int fixed_to_minimum[] = { SNDRV_PCM_HW_PARAM_CHANNELS, SNDRV_PCM_HW_PARAM_RATE, SNDRV_PCM_HW_PARAM_PERIOD_SIZE };
+    for (unsigned index = 0; index < sizeof(fixed_to_minimum) / sizeof(fixed_to_minimum[0]); index++) {
+        pcm_range_t *range = &choice->intervals[fixed_to_minimum[index] - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+        range_fix(range, range->minimum);
+        if (constraints_refine(capabilities, choice) != 0) return -EINVAL;
+    }
+    pcm_range_t *buffer = &choice->intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+    range_fix(buffer, buffer->maximum);
+    return constraints_refine(capabilities, choice);
+}
+
+static uint32_t chosen_value(const pcm_constraints_t *choice, int parameter) {
+    return (uint32_t)choice->intervals[parameter - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].minimum;
+}
+
+/* The chosen geometry, or -EINVAL when the driver has no stream for this rate, format and channel count. */
+static int pcm_geometry_set(sound_pcm_t *pcm, const pcm_constraints_t *choice) {
+    uint32_t format = (uint32_t)__builtin_ctzll(choice->format_bits);
+    uint32_t channels = chosen_value(choice, SNDRV_PCM_HW_PARAM_CHANNELS);
+    sound_stream_setup_t setup = { .rate = chosen_value(choice, SNDRV_PCM_HW_PARAM_RATE), .format = format, .channels = channels,
+                                   .frame_bytes = sound_format_width(format) / PCM_BITS_PER_BYTE * channels };
+    if (pcm->card->operations->stream_supported && !pcm->card->operations->stream_supported(pcm->card, pcm->direction, &setup)) return -EINVAL;
+    pcm->access = choice->access_bits == (1u << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) ? SNDRV_PCM_ACCESS_MMAP_INTERLEAVED : SNDRV_PCM_ACCESS_RW_INTERLEAVED;
+    pcm->rate = setup.rate;
+    pcm->format = format;
+    pcm->channels = channels;
+    pcm->sample_bits = sound_format_width(format);
+    pcm->frame_bytes = setup.frame_bytes;
+    pcm->period_size = chosen_value(choice, SNDRV_PCM_HW_PARAM_PERIOD_SIZE);
+    pcm->buffer_size = chosen_value(choice, SNDRV_PCM_HW_PARAM_BUFFER_SIZE);
+    return 0;
+}
+
 static int64_t pcm_hw_params(sound_pcm_t *pcm, uint64_t argument) {
     if (pcm_running(pcm) || pcm->state == SNDRV_PCM_STATE_PAUSED) return -EBADFD;
     struct snd_pcm_hw_params params;
     if (copy_from_user(&params, argument, sizeof(params))) return -EFAULT;
-    pcm_constraints_t chosen;
-    pcm_constraints_t *choice = &chosen;
-    constraints_read(choice, &params);
-    if (constraints_refine(pcm->card, choice) != 0) return -EINVAL;
-    choice->access_bits &= -choice->access_bits;
-    pcm_range_t *rate = &choice->intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
-    pcm_range_t *period = &choice->intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
-    pcm_range_t *buffer = &choice->intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
-    range_fix(rate, rate->minimum);
-    if (constraints_refine(pcm->card, choice) != 0) return -EINVAL;
-    range_fix(period, period->minimum);
-    if (constraints_refine(pcm->card, choice) != 0) return -EINVAL;
-    range_fix(buffer, buffer->maximum);
-    if (constraints_refine(pcm->card, choice) != 0) return -EINVAL;
+    pcm_constraints_t choice;
+    constraints_read(&choice, &params);
+    if (constraints_choose(pcm_capabilities(pcm), &choice) != 0 || pcm_geometry_set(pcm, &choice) != 0) return -EINVAL;
     if (!pcm->buffer.virtual_address && !dma_allocate(PCM_BUFFER_PAGES, pcm->card->dma_limit, &pcm->buffer)) return -ENOMEM;
     sound_bytes_zero(pcm->buffer.virtual_address, SOUND_BUFFER_BYTES_MAXIMUM);
-    pcm->access = choice->access_bits == (1u << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) ? SNDRV_PCM_ACCESS_MMAP_INTERLEAVED : SNDRV_PCM_ACCESS_RW_INTERLEAVED;
-    pcm->rate = (uint32_t)rate->minimum;
-    pcm->period_size = period->minimum;
-    pcm->buffer_size = buffer->minimum;
     pcm->boundary = pcm->buffer_size;
     while (pcm->boundary * 2 <= PCM_BOUNDARY_LIMIT - pcm->buffer_size) pcm->boundary *= 2;
     pcm->start_threshold = 1;
     pcm->stop_threshold = pcm->buffer_size;
     pcm->control->avail_min = pcm->period_size;
     state_set(pcm, SNDRV_PCM_STATE_SETUP);
-    constraints_write(choice, &params, pcm->card);
+    constraints_write(&choice, &params, pcm->card);
     return copy_to_user(argument, &params, sizeof(params));
 }
 
@@ -429,6 +530,7 @@ static int pcm_transfer_allowed(const sound_pcm_t *pcm) {
     case SNDRV_PCM_STATE_RUNNING:
     case SNDRV_PCM_STATE_PAUSED: return 0;
     case SNDRV_PCM_STATE_XRUN:   return -EPIPE;
+    case SNDRV_PCM_STATE_DISCONNECTED: return -ENODEV;
     default:                     return -EBADFD;
     }
 }
@@ -458,10 +560,10 @@ static int64_t pcm_transfer(sound_pcm_t *pcm, uint64_t argument) {
         uint64_t chunk = transfer.frames - done;
         if (chunk > avail) chunk = avail;
         if (chunk > pcm->buffer_size - offset) chunk = pcm->buffer_size - offset;
-        uint8_t *ring = (uint8_t *)pcm->buffer.virtual_address + offset * SOUND_FRAME_BYTES;
-        uint64_t user = transfer.buf + done * SOUND_FRAME_BYTES;
-        if ((is_playback ? copy_from_user(ring, user, chunk * SOUND_FRAME_BYTES)
-                         : copy_to_user(user, ring, chunk * SOUND_FRAME_BYTES)) < 0) { error = -EFAULT; break; }
+        uint8_t *ring = (uint8_t *)pcm->buffer.virtual_address + offset * pcm->frame_bytes;
+        uint64_t user = transfer.buf + done * pcm->frame_bytes;
+        if ((is_playback ? copy_from_user(ring, user, chunk * pcm->frame_bytes)
+                         : copy_to_user(user, ring, chunk * pcm->frame_bytes)) < 0) { error = -EFAULT; break; }
         pcm->control->appl_ptr = (pcm->control->appl_ptr + chunk) % pcm->boundary;
         done += chunk;
         application_moved(pcm);
@@ -484,7 +586,7 @@ static int64_t pcm_drain(sound_pcm_t *pcm) {
         if (pcm->state != SNDRV_PCM_STATE_DRAINING) break;
         if (pcm_wait(pcm, tick_count + PCM_WRITE_TIMEOUT_TICKS) == WAIT_INTERRUPTED) return -EINTR;
     }
-    return 0;
+    return pcm->state == SNDRV_PCM_STATE_DISCONNECTED ? -ENODEV : 0;
 }
 
 /* REWIND and FORWARD move appl_ptr and write the frames actually moved back through the pointer. */
@@ -529,10 +631,10 @@ static int64_t pcm_channel_info(sound_pcm_t *pcm, uint64_t argument) {
     struct snd_pcm_channel_info channel;
     if (copy_from_user(&channel, argument, sizeof(channel))) return -EFAULT;
     if (pcm->state == SNDRV_PCM_STATE_OPEN) return -EBADFD;
-    if (channel.channel >= SOUND_CHANNELS) return -EINVAL;
+    if (channel.channel >= pcm->channels) return -EINVAL;
     channel.offset = SNDRV_PCM_MMAP_OFFSET_DATA;
-    channel.first = channel.channel * PCM_SAMPLE_BITS;
-    channel.step = PCM_FRAME_BITS;
+    channel.first = channel.channel * pcm->sample_bits;
+    channel.step = pcm->frame_bytes * PCM_BITS_PER_BYTE;
     return copy_to_user(argument, &channel, sizeof(channel));
 }
 
@@ -623,7 +725,7 @@ static int64_t pcm_ioctl_locked(sound_pcm_t *pcm, uint64_t request, uint64_t arg
 static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
     sound_pcm_t *pcm = vnode->private;
     sleep_lock_acquire(&pcm->card->lock);
-    int64_t result = pcm_ioctl_locked(pcm, request, argument);
+    int64_t result = pcm->card->disconnected ? -ENODEV : pcm_ioctl_locked(pcm, request, argument);
     sleep_lock_release(&pcm->card->lock);
     return result;
 }
@@ -631,6 +733,7 @@ static int64_t pcm_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
 /* Linux snd_pcm_poll: ready once avail_min frames can move; error outside the running states. */
 static int pcm_poll_events(sound_pcm_t *pcm) {
     int ready = pcm->direction == SOUND_DIRECTION_PLAYBACK ? POLLOUT | POLLWRNORM : POLLIN | POLLRDNORM;
+    if (pcm->card->disconnected) return ready | POLLERR | POLLHUP;
     pcm_update_hardware_pointer(pcm);
     switch (pcm->state) {
     case SNDRV_PCM_STATE_RUNNING:
@@ -653,6 +756,7 @@ static int pcm_poll(vnode_t *vnode, int events, poll_table_t *table) {
 
 static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *size) {
     sound_pcm_t *pcm = vnode->private;
+    if (pcm->card->disconnected) return 0;
     if (offset == SNDRV_PCM_MMAP_OFFSET_STATUS_OLD || offset == SNDRV_PCM_MMAP_OFFSET_STATUS_NEW) {
         *size = PCM_PAGE_SIZE;
         return pcm->status_page.physical_address;
@@ -669,6 +773,7 @@ static uint64_t pcm_mmap_physical(vnode_t *vnode, uint64_t offset, uint64_t *siz
 }
 
 static int pcm_open_locked(sound_pcm_t *pcm) {
+    if (pcm->card->disconnected) return -ENODEV;
     if (pcm->open) return -EBUSY;
     if (!pcm->status_page.virtual_address) {
         if (!dma_allocate(1, DMA_LIMIT_64_BIT, &pcm->status_page)) return -ENOMEM;
@@ -701,14 +806,22 @@ static void pcm_close(vnode_t *vnode, struct open_file *file) {
     (void)file;
     sound_pcm_t *pcm = vnode->private;
     sleep_lock_acquire(&pcm->card->lock);
-    pcm_stop(pcm, SNDRV_PCM_STATE_OPEN);
-    if (pcm->card->operations->stream_close) pcm->card->operations->stream_close(pcm->card, pcm->direction);
+    if (!pcm->card->disconnected) {
+        pcm_stop(pcm, SNDRV_PCM_STATE_OPEN);
+        if (pcm->card->operations->stream_close) pcm->card->operations->stream_close(pcm->card, pcm->direction);
+    }
     pcm->open = 0;
     sleep_lock_release(&pcm->card->lock);
 }
 
+static void pcm_release(vnode_t *vnode) {
+    sound_pcm_t *pcm = vnode->private;
+    sound_node_release(vnode, pcm->card);
+}
+
 static vnode_ops_t pcm_operations = {
-    .open = pcm_open, .close = pcm_close, .poll = pcm_poll, .ioctl = pcm_ioctl, .mmap_phys = pcm_mmap_physical,
+    .open = pcm_open, .close = pcm_close, .release = pcm_release, .poll = pcm_poll, .ioctl = pcm_ioctl,
+    .mmap_phys = pcm_mmap_physical,
 };
 
 int sound_pcm_create(sound_card_t *card, int direction, void *directory) {
@@ -728,4 +841,29 @@ int sound_pcm_create(sound_card_t *card, int direction, void *directory) {
     }
     card->streams[direction] = pcm;
     return 0;
+}
+
+void sound_pcm_disconnect(sound_card_t *card, int direction) {
+    sound_pcm_t *pcm = card->streams[direction];
+    if (pcm->open) state_set(pcm, SNDRV_PCM_STATE_DISCONNECTED);
+    pcm_wake(pcm);
+}
+
+/* The last card reference is gone: no file, mapping or service pass can reach the stream. */
+void sound_pcm_free(sound_card_t *card, int direction) {
+    sound_pcm_t *pcm = card->streams[direction];
+    if (!pcm) return;
+    if (pcm->buffer.virtual_address) dma_free(pcm->buffer.physical_address, PCM_BUFFER_PAGES);
+    if (pcm->status_page.virtual_address) {
+        dma_free(pcm->status_page.physical_address, 1);
+        dma_free(pcm->control_page.physical_address, 1);
+    }
+    linux_wait_queue_destroy(&pcm->queue);
+    kfree(pcm);
+    card->streams[direction] = NULL;
+}
+
+uint64_t sound_pcm_application_pointer(sound_card_t *card, int direction) {
+    sound_pcm_t *pcm = card->streams[direction];
+    return pcm->control->appl_ptr;
 }

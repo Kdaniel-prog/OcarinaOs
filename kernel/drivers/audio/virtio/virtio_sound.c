@@ -268,7 +268,7 @@ static int streams_discover(virtio_sound_device_t *device) {
     if (control_request(device, &query, sizeof(query), sizeof(uint32_t) + stream_count * sizeof(virtio_sound_pcm_info_t)) != 0) return 0;
     const virtio_sound_pcm_info_t *infos =
         (const virtio_sound_pcm_info_t *)((uint8_t *)device->control_page.virtual_address + CONTROL_RESPONSE_OFFSET + sizeof(uint32_t));
-    device->card.rates = 0;
+    int found = 0;
     for (uint32_t stream_id = 0; stream_id < stream_count; stream_id++) {
         const virtio_sound_pcm_info_t *info = &infos[stream_id];
         int direction = info->direction == VIRTIO_SOUND_DIRECTION_OUTPUT ? SOUND_DIRECTION_PLAYBACK : SOUND_DIRECTION_CAPTURE;
@@ -277,10 +277,11 @@ static int streams_discover(virtio_sound_device_t *device) {
         if (device->card.has_direction[direction] || !((info->formats >> VIRTIO_SOUND_FORMAT_S16) & 1) || !rates ||
             info->channels_minimum > SOUND_CHANNELS || info->channels_maximum < SOUND_CHANNELS) continue;
         device->card.has_direction[direction] = 1;
-        device->card.rates = device->card.rates ? device->card.rates & rates : rates;
+        sound_capabilities_set_stereo(&device->card.capabilities[direction], rates);
         device->streams[direction].stream_id = stream_id;
+        found = 1;
     }
-    return device->card.rates != 0;
+    return found;
 }
 
 static int virtio_sound_setup(virtio_sound_device_t *device) {

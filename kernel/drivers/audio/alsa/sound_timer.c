@@ -125,8 +125,12 @@ void sound_timer_pcm_period(sound_card_t *card, int direction, uint64_t period_n
 /* Timers in Linux sort order: the global system timer, then one PCM timer per card stream. */
 static int timer_list_length(void) {
     int length = 1;
-    for (int index = 0; index < sound_card_count(); index++)
-        for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) length += sound_card_at(index)->streams[direction] != NULL;
+    for (int index = 0; index < SOUND_CARD_MAXIMUM; index++) {
+        sound_card_t *card = sound_card_get(index);
+        if (!card) continue;
+        for (int direction = 0; direction < SOUND_DIRECTION_COUNT; direction++) length += card->streams[direction] != NULL;
+        sound_card_put(card);
+    }
     return length;
 }
 
@@ -134,13 +138,24 @@ static void timer_list_entry(int position, struct snd_timer_id *id, sound_card_t
     *id = (struct snd_timer_id){ SNDRV_TIMER_CLASS_GLOBAL, SNDRV_TIMER_SCLASS_NONE, -1, SNDRV_TIMER_GLOBAL_SYSTEM, 0 };
     *card = NULL;
     *direction = 0;
-    for (int index = 0; index < sound_card_count(); index++)
+    for (int index = 0; index < SOUND_CARD_MAXIMUM; index++) {
+        sound_card_t *candidate = sound_card_get(index);
+        if (!candidate) continue;
         for (int stream = 0; stream < SOUND_DIRECTION_COUNT; stream++) {
-            if (!sound_card_at(index)->streams[stream] || --position > 0 || position < 0) continue;
+            if (!candidate->streams[stream] || --position > 0 || position < 0) continue;
             *id = (struct snd_timer_id){ SNDRV_TIMER_CLASS_PCM, SNDRV_TIMER_SCLASS_NONE, index, 0, stream };
-            *card = sound_card_at(index);
+            *card = candidate;   /* no reference: sound_timer_card_removed clears it at the unplug */
             *direction = stream;
         }
+        sound_card_put(candidate);
+    }
+}
+
+void sound_timer_card_removed(sound_card_t *card) {
+    if (timer.card != card) return;
+    timer.card = NULL;
+    timer.running = 0;
+    timer.source = TIMER_SOURCE_NONE;
 }
 
 static int timer_list_find(const struct snd_timer_id *wanted) {

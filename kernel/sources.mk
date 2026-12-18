@@ -66,6 +66,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/bluetooth/bluetooth.c \
             kernel/drivers/network/network_driver.c \
             kernel/drivers/audio/alsa/sound_card.c \
+            kernel/drivers/audio/alsa/sound_format.c \
             kernel/drivers/audio/alsa/sound_pcm.c \
             kernel/drivers/audio/alsa/sound_control.c \
             kernel/drivers/audio/alsa/sound_timer.c \
