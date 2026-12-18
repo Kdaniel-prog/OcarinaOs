@@ -1,13 +1,13 @@
 /* kernel/core/boot_parameters.c — parses the kernel command line of the Limine boot entry (see docs/boot.md). */
 #include "boot_parameters.h"
-#include "platform/limine_requests.h"
-#include "platform/serial.h"
+#include "hal/platform/limine_requests.h"
+#include "hal/platform/serial.h"
 #include "log.h"
 #include <stddef.h>
 
 #define COMMAND_LINE_SIZE 512   /* Linux allows 2048 on x86; our entries use a few words */
 #define WORD_SIZE         128
-#define RAMOOPS_PREFIX    "ramoops."   /* read by kernel/vfs/pstore_ram.c through boot_parameters_integer */
+#define RAMOOPS_PREFIX    "ramoops."   /* read by kernel/vfs/pstore/pstore_ram.c through boot_parameters_integer */
 
 boot_parameters_t boot_parameters;
 static char command_line[COMMAND_LINE_SIZE];   /* the bootloader's copy lives in reclaimable memory */

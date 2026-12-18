@@ -4,8 +4,8 @@
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
-#include "lib/range_allocator.h"
-#include "platform/serial.h"
+#include "lib/data_structures/range_allocator.h"
+#include "hal/platform/serial.h"
 
 #define PIPE_TEXTURE_2D            2
 #define VIRTGPU_MAX_RINGS          64

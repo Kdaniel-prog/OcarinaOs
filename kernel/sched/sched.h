@@ -1,8 +1,8 @@
 /* kernel/sched/sched.h — SMP EEVDF scheduler, blocking and wait queues (see docs/scheduler.md). */
 #pragma once
 #include "process.h"
-#include "cpu/spinlock.h"
-#include "cpu/trap_frame.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/cpu/trap_frame.h"
 #include "pressure_group.h"
 
 #define SCHED_NICE_MINIMUM (-20)

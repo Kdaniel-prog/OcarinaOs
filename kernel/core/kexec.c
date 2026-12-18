@@ -1,16 +1,16 @@
 /* kernel/core/kexec.c — Linux kexec_core.c and machine_kexec_64.c for one normal image (see docs/crash-capture.md). */
 #include "kexec.h"
 #include "log.h"
-#include "bus/pci.h"
-#include "cpu/smp.h"
-#include "cpu/spinlock.h"
+#include "hal/bus/pci.h"
+#include "hal/cpu/smp.h"
+#include "hal/cpu/spinlock.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/user_memory.h"
-#include "platform/limine_requests.h"
-#include "platform/serial.h"
-#include "linux/linux_uapi.h"
+#include "hal/platform/limine_requests.h"
+#include "hal/platform/serial.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stddef.h>
 
 #define PAGE_SIZE              4096ULL

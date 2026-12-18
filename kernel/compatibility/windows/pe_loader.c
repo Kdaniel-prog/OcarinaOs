@@ -1,8 +1,8 @@
 /* kernel/compatibility/windows/pe_loader.c — maps a PE32+ image into a new page map; every section must lie in user space (SEC-4). */
 #include "pe_loader.h"
 #include "pe.h"
-#include "../../mm/user_memory.h"
-#include "platform/serial.h"
+#include "mm/user_memory.h"
+#include "hal/platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
 

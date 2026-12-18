@@ -1,13 +1,13 @@
 /* kernel/drm/drm.c — DRM core: device nodes, open files, ioctl dispatch, events. See docs/drivers/graphics.md */
 #include "drm.h"
 #include "drm_private.h"
-#include "vfs/ramfs.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
 #include "device/device.h"
 #include "mm/heap.h"
 #include "mm/user_memory.h"
-#include "linux/fd.h"
-#include "linux/task.h"
-#include "platform/serial.h"
+#include "compatibility/linux/file/fd.h"
+#include "compatibility/linux/process/task.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define DRM_NODE_PRIMARY        0

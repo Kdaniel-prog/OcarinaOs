@@ -1,6 +1,6 @@
 /* kernel/drivers/wifi/wifi.c — Wi-Fi adapter detection only; drivers come through the Linux driver compatibility layer in phase H7 (see docs/drivers/network.md). */
-#include "network_driver.h"
-#include "platform/serial.h"
+#include "drivers/network/network_driver.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define PCI_CLASS_NETWORK         0x02

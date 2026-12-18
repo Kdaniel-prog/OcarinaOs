@@ -1,6 +1,6 @@
 /* kernel/device/cpu.c — /sys/devices/system/cpu: online/possible/present and per-CPU topology from the APIC IDs (drivers/base/topology.c names). */
 #include "device.h"
-#include "cpu/per_cpu.h"
+#include "hal/cpu/per_cpu.h"
 #include "mm/heap.h"
 #include "lib/memory.h"
 #include <stddef.h>

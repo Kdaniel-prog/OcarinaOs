@@ -1,10 +1,10 @@
 /* tools/fuzz/host_kernel.c — the other kernel services the block layer and the filesystems call, on the host (docs/testing.md, "Fuzzing"). */
 #include "core/kernel_services.h"
-#include "linux/task.h"
+#include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
 #include "vfs/page_cache.h"
-#include "vfs/procfs.h"
-#include "platform/serial.h"
+#include "vfs/pseudo_filesystems/procfs.h"
+#include "hal/platform/serial.h"
 
 void wait_queue_wait(wait_queue_t *queue, int (*condition)(void *context), void *context) {
     (void)queue;

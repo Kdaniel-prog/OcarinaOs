@@ -2,7 +2,7 @@
 #include "macho_loader.h"
 #include "macho.h"
 #include "mm/user_memory.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 typedef struct macho_load_state {

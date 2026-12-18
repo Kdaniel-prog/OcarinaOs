@@ -1,8 +1,8 @@
 #include "gdt.h"
 #include "smp.h"
 #include "core/panic.h"
-#include "platform/serial.h"
-#include "../../mm/kernel_stack.h"
+#include "hal/platform/serial.h"
+#include "mm/kernel_stack.h"
 #include <stdint.h>
 
 // ── 8-byte GDT entry ──────────────────────────────────────────────────────────

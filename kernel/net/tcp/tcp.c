@@ -2,10 +2,10 @@
 #include "tcp.h"
 #include "tcp_cubic.h"
 #include "tcp_ranges.h"
-#include "core/network_timer.h"
-#include "linux/linux_uapi.h"
-#include "platform/system_timer.h"
-#include "../../kernel/mm/heap.h"
+#include "net/core/network_timer.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/platform/time/system_timer.h"
+#include "mm/heap.h"
 
 #define TCP_FLAG_FIN  0x01
 #define TCP_FLAG_SYN  0x02

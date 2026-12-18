@@ -1,7 +1,7 @@
 /* kernel/core/panic.h — fatal errors: kernel panics with registers and a call trace, killing faulting user threads (docs/logging.md). */
 #pragma once
 #include <stdint.h>
-#include "cpu/trap_frame.h"
+#include "hal/cpu/trap_frame.h"
 
 /* The one panic path: stops every CPU, prints the reason, task, control registers and call trace, saves the log to pstore, then halts or reboots (panic=N); see docs/logging.md and docs/crash-capture.md. */
 void kernel_panic(const char *format, ...) __attribute__((noreturn, format(printf, 1, 2)));

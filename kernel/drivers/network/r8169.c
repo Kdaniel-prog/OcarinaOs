@@ -1,8 +1,8 @@
 /* kernel/drivers/network/r8169.c — Realtek RTL8111/8168 and RTL8125 (Linux r8169 register layout), interrupt driven; untested (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "core/net.h"
-#include "network_interface.h"
-#include "../../mm/heap.h"
+#include "net/core/net.h"
+#include "net/core/network_interface.h"
+#include "mm/heap.h"
 #include "lib/memory.h"
 #include <stddef.h>
 

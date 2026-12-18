@@ -1,6 +1,6 @@
 /* kernel/net/core/network_device.c — /sys/class/net/<name>: the net class device of an interface (drivers/net net-sysfs.c formats). */
 #include "network_interface.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define HEX_DIGITS_BYTE  2

@@ -3,11 +3,11 @@
 #include "cpuid.h"
 #include "per_cpu.h"
 #include "port_io.h"
-#include "platform/acpi_interpreter.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
-#include "vfs/ramfs.h"
-#include "vfs/sysfs.h"
+#include "hal/platform/acpi/acpi_interpreter.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "vfs/pseudo_filesystems/sysfs.h"
 #include "mm/heap.h"
 #include <uacpi/acpi.h>
 #include <uacpi/tables.h>

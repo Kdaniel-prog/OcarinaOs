@@ -1,10 +1,10 @@
 /* kernel/drivers/network/virtio_net.c — virtio-net over the shared modern virtio-pci transport, interrupt-driven receive queue (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "network_interface.h"
-#include "bus/virtio.h"
-#include "../../mm/heap.h"
-#include "core/net.h"
-#include "linux/linux_uapi.h"
+#include "net/core/network_interface.h"
+#include "hal/bus/virtio.h"
+#include "mm/heap.h"
+#include "net/core/net.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stddef.h>
 
 #define VIRTIO_NET_FEATURE_MAC             (1u << 5)

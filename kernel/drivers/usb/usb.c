@@ -1,10 +1,10 @@
 /* kernel/drivers/usb/usb.c — USB core: enumeration, configuration, class driver dispatch, hotplug (see docs/drivers/usb.md). */
 #include "usb.h"
 #include "hid_report.h"
-#include "platform/serial.h"
-#include "../../mm/heap.h"
-#include "../../sched/process.h"
-#include "../../core/kernel_services.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
+#include "sched/process.h"
+#include "core/kernel_services.h"
 
 #define USB_MAXIMUM_DEVICES             32
 #define USB_ROUTE_PORT_LIMIT            15

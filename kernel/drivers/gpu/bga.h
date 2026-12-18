@@ -1,5 +1,5 @@
 /*
- * kernel/hal/bga.h — Bochs Display Adapter (BGA / VBE Dispi) driver
+ * kernel/drivers/gpu/bga.h — Bochs Display Adapter (BGA / VBE Dispi) driver
  *
  * The BGA VBE extension is built into every QEMU -vga std device and
  * VirtualBox.  It lets the kernel set any arbitrary resolution and bit

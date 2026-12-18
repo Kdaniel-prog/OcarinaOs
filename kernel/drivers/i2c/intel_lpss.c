@@ -1,12 +1,12 @@
 /* kernel/drivers/i2c/intel_lpss.c — Intel LPSS I2C controllers (PCI from Skylake on, ACPI on Haswell/Broadwell) driving the DesignWare core (see docs/drivers/i2c.md). */
 #include "designware.h"
-#include "bus/pci.h"
+#include "hal/bus/pci.h"
 #include "mm/heap.h"
 #include "mm/vmm.h"
 #include "lib/memory.h"
-#include "linux/linux_uapi.h"
-#include "platform/acpi_bus.h"
-#include "platform/serial.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/platform/acpi/acpi_bus.h"
+#include "hal/platform/serial.h"
 #include <uacpi/acpi.h>
 #include <uacpi/resources.h>
 #include <uacpi/uacpi.h>

@@ -1,8 +1,8 @@
 /* kernel/net/tcp/tcp.h — TCP (RFC 9293) connections for AF_INET and AF_INET6 stream sockets (see docs/network-stack.md, "TCP"). */
 #pragma once
-#include "core/net.h"
-#include "core/ip.h"
-#include "core/icmp.h"
+#include "net/core/net.h"
+#include "net/ip/ip.h"
+#include "net/ipv4/icmp.h"
 
 typedef enum {
     TCP_CLOSED, TCP_LISTEN, TCP_SYN_SENT, TCP_SYN_RECEIVED, TCP_ESTABLISHED, TCP_FIN_WAIT_1, TCP_FIN_WAIT_2,

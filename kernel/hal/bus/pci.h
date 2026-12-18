@@ -1,7 +1,7 @@
 /* kernel/hal/bus/pci.h — shared PCI bus driver: enumeration, configuration space, BARs, capabilities, MSI/MSI-X (see docs/drivers/platform.md). */
 #pragma once
 #include <stdint.h>
-#include "cpu/idt.h"
+#include "hal/cpu/interrupts/idt.h"
 #include "device/device.h"
 
 #define PCI_COMMAND_IO_SPACE      0x0001

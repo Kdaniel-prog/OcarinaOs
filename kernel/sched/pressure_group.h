@@ -1,7 +1,7 @@
 /* kernel/sched/pressure_group.h — pressure stall information (Linux PSI) of one CPU group; see docs/scheduler.md ("Pressure"). */
 #pragma once
 #include <stdint.h>
-#include "cpu/spinlock.h"
+#include "hal/cpu/spinlock.h"
 
 typedef enum { PRESSURE_CPU, PRESSURE_MEMORY, PRESSURE_IO, PRESSURE_RESOURCE_COUNT } pressure_resource_t;
 typedef enum { PRESSURE_SOME, PRESSURE_FULL, PRESSURE_KIND_COUNT } pressure_kind_t;

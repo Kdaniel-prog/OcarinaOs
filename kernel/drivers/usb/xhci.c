@@ -1,13 +1,13 @@
 /* kernel/drivers/usb/xhci.c — xHCI host controller: reset, command/event/transfer rings, slots, ports (see docs/drivers/usb.md). */
 #include "xhci.h"
-#include "bus/pci.h"
-#include "platform/serial.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
+#include "hal/bus/pci.h"
+#include "hal/platform/serial.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
 #include "mm/dma.h"
-#include "../../mm/heap.h"
-#include "../../sched/sched.h"
-#include "platform/system_timer.h"
+#include "mm/heap.h"
+#include "sched/sched.h"
+#include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
 #define ENODEV 19

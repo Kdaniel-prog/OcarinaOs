@@ -1,10 +1,10 @@
 /* kernel/sched/timer.c — per-CPU timer queues: an AVL tree ordered by deadline, one one-shot interrupt per earliest event. */
 #include "timer.h"
 #include "sched.h"
-#include "cpu/idt.h"
-#include "cpu/per_cpu.h"
-#include "cpu/spinlock.h"
-#include "platform/system_timer.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/per_cpu.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
 typedef struct {

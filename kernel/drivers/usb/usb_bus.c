@@ -5,7 +5,7 @@
 #include "usb_storage.h"
 #include "usb_stream_self_test.h"
 #include "drivers/bluetooth/bluetooth.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define ENODEV               19

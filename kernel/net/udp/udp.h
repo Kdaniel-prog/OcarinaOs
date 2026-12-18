@@ -1,8 +1,8 @@
 /* kernel/net/udp/udp.h — UDP (RFC 768) endpoints of both IP versions in a port hash table, for sockets and kernel users (see docs/network-stack.md, "UDP"). */
 #pragma once
-#include "core/net.h"
-#include "core/ip.h"
-#include "core/icmp.h"
+#include "net/core/net.h"
+#include "net/ip/ip.h"
+#include "net/ipv4/icmp.h"
 
 #define UDP_HEADER_LENGTH        8
 #define UDP_MAXIMUM_PAYLOAD      (IPV4_MAXIMUM_LENGTH - IPV4_HEADER_LENGTH - UDP_HEADER_LENGTH)

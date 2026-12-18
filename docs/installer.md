@@ -8,7 +8,7 @@ There is no installer UI yet (the OOBE disk page waits for the UI phase); the in
 | Part | Where | Why there |
 |------|-------|-----------|
 | Partitioning, FAT32 and ext4 creation, tree copy | `distribution/installer/` (freestanding C, no libc) | The kernel only exposes devices ([architecture.md](architecture.md)); the formatters need no kernel internals, only `/dev/<disk>` and the Linux block ioctls |
-| `mount(2)` | `kernel/compatibility/linux/filesystem_syscalls.c` | The installer fills the new volumes through the existing kernel FAT32 and ext4 drivers, so no second file writer exists |
+| `mount(2)` | `kernel/compatibility/linux/file/filesystem_syscalls.c` | The installer fills the new volumes through the existing kernel FAT32 and ext4 drivers, so no second file writer exists |
 | `root=PARTUUID=` | `kernel/vfs/root_mount.c`, `kernel/core/boot_parameters.c` | The kernel must find `/` before init starts |
 | Partition GUIDs | `kernel/block/partition.c` | `block_device_t.partition_guid` holds the GPT unique GUID |
 

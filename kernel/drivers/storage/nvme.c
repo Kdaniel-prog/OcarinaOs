@@ -1,14 +1,14 @@
 /* kernel/drivers/storage/nvme.c — NVMe driver: controller reset, admin queues, Identify, one interrupt-driven I/O queue pair (see docs/drivers/storage.md). */
 #include "nvme.h"
 #include "block/block.h"
-#include "bus/pci.h"
-#include "cpu/poll.h"
+#include "hal/bus/pci.h"
+#include "hal/cpu/poll.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
 #include "core/boot_parameters.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include "sched/sched.h"
-#include "linux/linux_uapi.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stddef.h>
 
 #define NVME_PCI_CLASS_STORAGE         0x01

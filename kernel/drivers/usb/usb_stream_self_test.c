@@ -2,8 +2,8 @@
 #include "usb_stream_self_test.h"
 #include "usb_stream.h"
 #include "core/boot_parameters.h"
-#include "platform/serial.h"
-#include "../../mm/heap.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
 
 #define USB_CLASS_AUDIO            1
 #define AUDIO_SUBCLASS_STREAMING   2

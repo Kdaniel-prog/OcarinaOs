@@ -3,10 +3,10 @@
 #include "pmm.h"
 #include "heap.h"
 #include "vfs/page_cache.h"
-#include "platform/serial.h"
-#include "lib/text.h"
-#include "overcommit.h"
-#include "swap.h"
+#include "hal/platform/serial.h"
+#include "lib/text/text.h"
+#include "mm/reclaim/overcommit.h"
+#include "mm/reclaim/swap.h"
 
 #define KILOBYTES_PER_PAGE   4
 #define BYTES_PER_KILOBYTE   1024

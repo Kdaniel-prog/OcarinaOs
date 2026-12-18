@@ -1,9 +1,9 @@
 # Diagnostics: kernel log, console, panics and fatal faults
 
 Code: `kernel/core/log.c` (kernel log ring and console sinks), `kernel/hal/platform/serial.c` (COM1), `kernel/core/console.c`
-(system console of user programs), `kernel/compatibility/linux/kmsg.c` (`/dev/kmsg`, `syslog(2)`), `kernel/core/panic.c` (panics,
+(system console of user programs), `kernel/compatibility/linux/system/kmsg.c` (`/dev/kmsg`, `syslog(2)`), `kernel/core/panic.c` (panics,
 fatal user faults, sysrq), `kernel/core/kernel_symbols.c` (function names), `tools/link_kernel.sh` (symbol table),
-`kernel/hal/cpu/nmi.c` and `nmi_entry` in `kernel/arch/x86_64/irq.asm` (NMI), `kernel/lib/format.c` (printf-style formatting).
+`kernel/hal/cpu/interrupts/nmi.c` and `nmi_entry` in `kernel/arch/x86_64/irq.asm` (NMI), `kernel/lib/text/format.c` (printf-style formatting).
 
 ## Kernel log
 Every kernel message is a record in one 128 KiB ring (`LOG_BUFFER_SIZE`, Linux's default size): sequence number,
@@ -127,7 +127,7 @@ the kernel lock and returns with `IRETQ`, not through `trap_return`. `nmi_dispat
 and `#MC` run on their own IST stacks ([security.md](security.md#kernel-stacks-sec-7)); `#DF` and `#MC` always panic.
 
 ## Machine check
-`machine_check_initialize()` (`kernel/hal/cpu/machine_check.c`, called by `cpu_initialize_current` on every CPU) reads `MCG_CAP`,
+`machine_check_initialize()` (`kernel/hal/cpu/interrupts/machine_check.c`, called by `cpu_initialize_current` on every CPU) reads `MCG_CAP`,
 enables every error-reporting bank (`MCi_CTL` all ones), logs and clears the errors an earlier boot or the firmware left
 in the banks (`[MCE] CPU n bank b: earlier error, status ... address ... misc ...`) and sets `CR4.MCE`; the bootstrap CPU
 logs `[MCE] N banks, machine-check exception on`. Without it a machine check shuts the CPU down silently. `#MC` (vector

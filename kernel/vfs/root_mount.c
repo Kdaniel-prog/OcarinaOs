@@ -2,9 +2,9 @@
 #include "root_mount.h"
 #include "disk_mount.h"
 #include "dentry.h"
-#include "ramfs.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
 #include "core/boot_parameters.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define ROOT_ARGUMENT           "root"

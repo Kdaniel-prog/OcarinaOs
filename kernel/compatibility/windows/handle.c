@@ -1,7 +1,7 @@
 /* kernel/compatibility/windows/handle.c — per-process NT handle table (see docs/security.md, "NT and Mach personalities"). */
 #include "handle.h"
-#include "../../sched/sched.h"
-#include "../../mm/heap.h"
+#include "sched/sched.h"
+#include "mm/heap.h"
 #include <stddef.h>
 
 #define HANDLE_TABLE_NO_FREE_SLOT    UINT32_MAX

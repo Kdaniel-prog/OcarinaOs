@@ -59,6 +59,10 @@ Prefix public functions with their subsystem's full name: `virtual_filesystem_op
   does too much or the values belong together: split the function or pass one struct (`const framebuffer_rectangle_t *`).
   Aim for functions that fit on one screen (about 40 lines) and at most 3 levels of nesting; use early returns.
   External ABI signatures (syscalls, Linux shim callbacks, NT calls) are exempt because their shape is fixed.
+- **Folders by topic (owner, 2026-12-18).** One folder holds one subsystem or topic. A folder that passes about 20 files
+  or mixes topics is split into subfolders by logic (`compatibility/linux/process/`, `net/ipv6/`, `vfs/disk_filesystems/`);
+  a new file goes into its topic's folder, never dumped at the top. Includes: another folder's header by its path from
+  `kernel/` (`#include "mm/heap.h"`), the same folder's by name, never `../`. The kernel builds with `-Ikernel` only.
 
 ## 5. Algorithms and data structures (owner, 2026-12-13)
 Always pick the best known algorithm and data structure for the job, and check this in every review.
@@ -91,7 +95,8 @@ Always pick the best known algorithm and data structure for the job, and check t
 ## 7. Finish checklist (run before saying a task is done)
 1. `make test` prints `ALL TESTS PASSED` (build with 0 warnings, all QEMU boot steps).
 2. Diff review: there are no abbreviated new names, no unused code, no multi-line comments, no function with more than
-   4 parameters, and no linear scan or quadratic loop where a better algorithm fits (section 5).
+   4 parameters, no linear scan or quadratic loop where a better algorithm fits (section 5), and every new file sits in
+   its topic's folder with `kernel/`-rooted includes (section 4).
    `make analyze` reports no new warnings once it exists.
 3. Review `docs/`: update every doc your change affects, delete docs that are out of date, and keep `docs/README.md`'s index current.
 4. Delete garbage: temp files, logs, screenshots, test images, scratch scripts and stale worktrees.

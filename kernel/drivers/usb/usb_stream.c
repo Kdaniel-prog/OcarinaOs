@@ -1,7 +1,7 @@
 /* kernel/drivers/usb/usb_stream.c — isochronous streams on xHCI: packet ring, in-order completion, bounded stop (see docs/drivers/usb.md). */
 #include "usb_stream.h"
-#include "platform/serial.h"
-#include "../../mm/heap.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
 
 #define STREAM_PAGE_SIZE           4096u
 #define STREAM_BOUNDARY            65536u   /* an xHCI TRB buffer must not cross a 64 KiB boundary */

@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "network_driver.h"
-#include "core/net.h"
+#include "net/core/net.h"
 
 #define E1000_CTRL           0x0000
 #define E1000_STATUS         0x0008

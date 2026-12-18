@@ -1,11 +1,11 @@
 /* kernel/drivers/storage/virtio_block.c — virtio-blk over the shared modern virtio-pci transport, one interrupt-driven request queue (see docs/drivers/storage.md). */
 #include "virtio_block.h"
 #include "block/block.h"
-#include "bus/virtio.h"
+#include "hal/bus/virtio.h"
 #include "mm/dma.h"
-#include "../../compatibility/linux/linux_uapi.h"
-#include "platform/serial.h"
-#include "../../sched/sched.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/platform/serial.h"
+#include "sched/sched.h"
 #include <stddef.h>
 
 #define VIRTIO_BLOCK_FEATURE_READ_ONLY    (1u << 5)

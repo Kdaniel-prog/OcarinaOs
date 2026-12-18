@@ -1,14 +1,14 @@
 /* kernel/hal/bus/pci.c — PCI enumeration, configuration access (PCIe ECAM, port 0xCF8/0xCFC fallback), MSI/MSI-X, INTx; see docs/drivers/platform.md. */
 #include "pci.h"
-#include "cpu/port_io.h"
-#include "cpu/local_apic.h"
-#include "platform/acpi.h"
-#include "platform/serial.h"
-#include "platform/io_apic.h"
-#include "platform/acpi_interpreter.h"
-#include "platform/system_timer.h"
-#include "../../mm/vmm.h"
-#include "../../sched/sched.h"
+#include "hal/cpu/port_io.h"
+#include "hal/cpu/interrupts/local_apic.h"
+#include "hal/platform/acpi/acpi.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/io_apic.h"
+#include "hal/platform/acpi/acpi_interpreter.h"
+#include "hal/platform/time/system_timer.h"
+#include "mm/vmm.h"
+#include "sched/sched.h"
 #include <stddef.h>
 
 #define PCI_CONFIGURATION_ADDRESS_PORT 0xCF8

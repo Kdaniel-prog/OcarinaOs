@@ -25,8 +25,7 @@ CFLAGS  := -std=c11 -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) \
            -fno-pic -fno-pie \
            -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
            -mcmodel=kernel -fno-omit-frame-pointer \
-           -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/bus -Ikernel/hal/cpu -Ikernel/drivers/gpu -Ikernel/drivers/input -Ikernel/drivers/audio -Ikernel/drivers/network -Ikernel/drivers/storage -Ikernel/hal/platform \
-           -Ikernel/net -Ikernel/net/core \
+           -Ikernel \
            -Ithird_party/uacpi/include -DUACPI_USE_BUILTIN_STRING
 
 LD      := x86_64-linux-gnu-ld

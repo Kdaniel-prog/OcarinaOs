@@ -1,13 +1,13 @@
 /* kernel/core/console.c — the system console: serial plus the recovery screen, input from the keyboard and serial (docs/logging.md). */
 #include "console.h"
 #include "log.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include "drivers/gpu/fb.h"
 #include "drivers/input/kbd.h"
-#include "cpu/spinlock.h"
+#include "hal/cpu/spinlock.h"
 #include "lib/sleep_lock.h"
-#include "linux/linux_uapi.h"
-#include "linux/wait.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "compatibility/linux/process/wait.h"
 
 #define CONSOLE_INPUT_SIZE    256   /* bytes typed ahead of the reader */
 #define ESCAPE                0x1B

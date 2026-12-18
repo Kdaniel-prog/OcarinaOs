@@ -1,8 +1,8 @@
 /* kernel/drivers/network/e1000.c — Intel 8254x (e1000) driver plus the legacy-descriptor core shared with e1000e (see docs/drivers/network.md). */
 #include "e1000.h"
-#include "network_interface.h"
-#include "../../mm/heap.h"
-#include "core/net.h"
+#include "net/core/network_interface.h"
+#include "mm/heap.h"
+#include "net/core/net.h"
 #include "lib/memory.h"
 #include <stddef.h>
 

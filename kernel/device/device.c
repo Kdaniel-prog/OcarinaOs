@@ -2,7 +2,7 @@
 #include "device.h"
 #include "power/device_cycle.h"
 #include "sched/sched.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define ENODEV 19

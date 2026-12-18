@@ -1,8 +1,8 @@
 /* kernel/mm/pmm.c — binary buddy allocator for physical pages, with reference counts and accounting tags (see docs/memory.md). */
 #include "pmm.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include "core/panic.h"
-#include "cpu/spinlock.h"
+#include "hal/cpu/spinlock.h"
 #include "page_owner.h"
 
 #define PAGE_SIZE      4096ULL

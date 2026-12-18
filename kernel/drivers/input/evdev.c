@@ -1,12 +1,12 @@
 /* kernel/drivers/input/evdev.c — per-device /dev/input/eventN nodes with the Linux evdev ABI (see docs/drivers/input.md). */
 #include "evdev.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
 #include "vfs/vfs.h"
-#include "vfs/ramfs.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
 #include "mm/heap.h"
-#include "linux/linux_uapi.h"
-#include "linux/wait.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "compatibility/linux/process/wait.h"
 #include "mm/user_memory.h"
 #include "device/device.h"
 #include <stddef.h>

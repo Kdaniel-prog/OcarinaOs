@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "mm/vmm.h"
-#include "../lib/balanced_tree.h"
+#include "lib/data_structures/balanced_tree.h"
 #include "timer.h"
 
 /* Kernel stack: 16 KiB, the bottom 512 bytes hold the thread's FXSAVE area. */
@@ -107,9 +107,9 @@ typedef struct process {
     struct process *identifier_next; // process-ID hash chain (process.c)
 
     union {
-        struct linux_process *linux; // kernel/linux/task.h
+        struct linux_process *linux; // kernel/compatibility/linux/process/task.h
         struct {
-            struct handle_table *handle_table; // kernel/windows/handle.h, created by the first open
+            struct handle_table *handle_table; // kernel/compatibility/windows/handle.h, created by the first open
         } windows;
     } pdata;
 } process_t;

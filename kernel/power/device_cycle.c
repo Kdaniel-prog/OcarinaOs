@@ -1,6 +1,6 @@
 /* Device suspend, rollback and resume ordering. See docs/drivers/driver-model.md. */
 #include "device_cycle.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 static int power_failure(const char *message, device_t *device, int error) {

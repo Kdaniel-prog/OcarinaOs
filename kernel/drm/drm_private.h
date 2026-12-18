@@ -2,13 +2,13 @@
 #pragma once
 #include <stdint.h>
 #include "vfs/vfs.h"
-#include "lib/id_table.h"
+#include "lib/data_structures/id_table.h"
 #include "lib/sleep_lock.h"
 #include "drm_uapi.h"
 #include "mm/page_runs.h"
 #include "device/device.h"
-#include "linux/linux_uapi.h"
-#include "linux/wait.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "compatibility/linux/process/wait.h"
 
 #define DRM_FILE_OBJECT_MAX   65536            /* objects one open file may create, and handles it may hold */
 #define DRM_OBJECT_SIZE_MAX   0xFFFFF000ULL    /* virtio memory entries carry 32-bit lengths */

@@ -1,10 +1,10 @@
 /* kernel/drivers/storage/ata.c — legacy ATA PIO driver for the primary IDE channel, 28-bit LBA (see docs/drivers/storage.md). */
 #include "ata.h"
 #include "block/block.h"
-#include "cpu/poll.h"
-#include "cpu/port_io.h"
+#include "hal/cpu/poll.h"
+#include "hal/cpu/port_io.h"
 #include "mm/vmm.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define ATA_PORT_DATA            0x1F0

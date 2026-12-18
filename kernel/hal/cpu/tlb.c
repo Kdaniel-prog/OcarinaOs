@@ -1,10 +1,10 @@
 /* kernel/hal/cpu/tlb.c — TLB shootdown: an IPI to every busy CPU, each one compares its CR3; see docs/scheduler.md. */
 #include "tlb.h"
-#include "idt.h"
-#include "local_apic.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/interrupts/local_apic.h"
 #include "per_cpu.h"
 #include "spinlock.h"
-#include "../../mm/vmm.h"
+#include "mm/vmm.h"
 #include <stddef.h>
 
 #define EVERY_PAGEMAP     0            /* shootdown_pagemap value: a kernel-half change, every CPU flushes */

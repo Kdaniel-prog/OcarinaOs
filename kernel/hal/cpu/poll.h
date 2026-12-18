@@ -1,8 +1,8 @@
 /* kernel/hal/cpu/poll.h — bounded polling and tick sleeping for driver waits that have no interrupt (see docs/drivers/storage.md). */
 #pragma once
 #include <stdint.h>
-#include "platform/system_timer.h"
-#include "../../sched/sched.h"
+#include "hal/platform/time/system_timer.h"
+#include "sched/sched.h"
 
 static inline void poll_delay_microseconds(uint32_t microseconds) { system_timer_delay_microseconds(microseconds); }
 

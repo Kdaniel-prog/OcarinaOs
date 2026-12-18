@@ -4,8 +4,8 @@
 #include "drivers/input/mouse.h"
 #include "drivers/input/evdev.h"
 #include "hid_report.h"
-#include "platform/serial.h"
-#include "../../mm/heap.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
 
 #define USB_CLASS_HID              3
 #define HID_SUBCLASS_BOOT          1

@@ -2,12 +2,12 @@
 #include "disk_mount.h"
 #include "block_device_files.h"
 #include "vfs.h"
-#include "ramfs.h"
-#include "ext2.h"
-#include "exfat.h"
-#include "ntfs.h"
-#include "fat.h"
-#include "platform/serial.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "vfs/disk_filesystems/ext2.h"
+#include "vfs/disk_filesystems/exfat.h"
+#include "vfs/disk_filesystems/ntfs.h"
+#include "vfs/disk_filesystems/fat.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define MOUNT_DIRECTORY      "/mnt/"

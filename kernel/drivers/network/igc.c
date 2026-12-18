@@ -1,8 +1,8 @@
 /* kernel/drivers/network/igc.c — Intel I225/I226 2.5G Ethernet (Linux igc register layout), advanced descriptors, interrupt driven; untested (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "core/net.h"
-#include "network_interface.h"
-#include "../../mm/heap.h"
+#include "net/core/net.h"
+#include "net/core/network_interface.h"
+#include "mm/heap.h"
 #include "lib/memory.h"
 #include <stddef.h>
 

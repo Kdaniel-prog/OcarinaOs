@@ -1,11 +1,11 @@
 #include "syscall.h"
-#include "task.h"
-#include "signalfd.h"
-#include "file_permissions.h"
-#include "platform/serial.h"
-#include "../../sched/sched.h"
-#include "../windows/nt_syscall.h"
-#include "../macos/mach_syscall.h"
+#include "compatibility/linux/process/task.h"
+#include "compatibility/linux/signal/signalfd.h"
+#include "compatibility/linux/file/file_permissions.h"
+#include "hal/platform/serial.h"
+#include "sched/sched.h"
+#include "compatibility/windows/nt_syscall.h"
+#include "compatibility/macos/mach_syscall.h"
 #include <stddef.h>
 
 static syscall_fn_t syscall_table[SYSCALL_MAX];

@@ -1,12 +1,12 @@
 /* kernel/drivers/audio/sound_timer.c — /dev/snd/timer: the ALSA system timer and the PCM period timers (see docs/drivers/audio.md). */
 #include "sound_card.h"
 #include "alsa_uapi.h"
-#include "platform/system_timer.h"
-#include "../../vfs/ramfs.h"
-#include "../../sched/sched.h"
-#include "../../core/kernel_services.h"
-#include "../../compatibility/linux/wait.h"
-#include "../../compatibility/linux/linux_uapi.h"
+#include "hal/platform/time/system_timer.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "sched/sched.h"
+#include "core/kernel_services.h"
+#include "compatibility/linux/process/wait.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stddef.h>
 
 #define TIMER_QUEUE_LENGTH       32

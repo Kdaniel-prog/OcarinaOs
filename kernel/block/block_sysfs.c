@@ -1,7 +1,7 @@
 /* kernel/block/block_sysfs.c — block class devices: /sys/class/block, /sys/block, device numbers (block/genhd.c, partitions/core.c formats). */
 #include "block.h"
 #include "vfs/block_device_files.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define SCSI_DISK_MAJOR          8      /* sd: 16 minors per disk, partitions 1-15 */

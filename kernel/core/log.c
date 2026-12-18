@@ -2,13 +2,13 @@
 #include "log.h"
 #include "console.h"
 #include "kernel_services.h"
-#include "lib/format.h"
-#include "cpu/per_cpu.h"
-#include "cpu/spinlock.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
-#include "linux/linux_uapi.h"
-#include "linux/wait.h"
+#include "lib/text/format.h"
+#include "hal/cpu/per_cpu.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "compatibility/linux/process/wait.h"
 #include <stdarg.h>
 
 #define LOG_RECORD_ALIGNMENT 8

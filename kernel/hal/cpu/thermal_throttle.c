@@ -1,11 +1,11 @@
 /* kernel/hal/cpu/thermal_throttle.c — PROCHOT throttle events like Linux therm_throt.c: high/low threshold interrupts on the LVT thermal entry. */
 #include "thermal_throttle.h"
-#include "idt.h"
-#include "local_apic.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/interrupts/local_apic.h"
 #include "msr.h"
 #include "per_cpu.h"
-#include "platform/serial.h"
-#include "vfs/sysfs.h"
+#include "hal/platform/serial.h"
+#include "vfs/pseudo_filesystems/sysfs.h"
 
 #define CPUID_FEATURES                1
 #define CPUID_EDX_LOCAL_APIC          (1U << 9)

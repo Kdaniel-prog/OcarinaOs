@@ -1,6 +1,6 @@
 /* kernel/net/core/network_random.c — stack clock and SipHash-2-4 keyed by a boot secret (see docs/drivers/network.md, "Randomness"). */
 #include "net.h"
-#include "platform/system_timer.h"
+#include "hal/platform/time/system_timer.h"
 
 static uint64_t secret_key[2];
 static int secret_ready;

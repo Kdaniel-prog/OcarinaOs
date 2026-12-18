@@ -1,13 +1,13 @@
 /* kernel/drivers/audio/sound_pcm.c — /dev/snd/pcmC<n>D0p and pcmC<n>D0c: the Linux ALSA PCM ioctl ABI over a sound card stream (see docs/drivers/audio.md). */
 #include "sound_card.h"
 #include "alsa_uapi.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
-#include "../../vfs/ramfs.h"
-#include "../../mm/heap.h"
-#include "../../compatibility/linux/linux_uapi.h"
-#include "../../compatibility/linux/task.h"
-#include "../../compatibility/linux/wait.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "mm/heap.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/wait.h"
 #include <stddef.h>
 
 #define PCM_PAGE_SIZE               4096u

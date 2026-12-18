@@ -1,5 +1,5 @@
 /*
- * kernel/hal/bga.c — Bochs Display Adapter (BGA / VBE Dispi) driver
+ * kernel/drivers/gpu/bga.c — Bochs Display Adapter (BGA / VBE Dispi) driver
  *
  * The BGA extension is accessed through two 16-bit I/O ports:
  *

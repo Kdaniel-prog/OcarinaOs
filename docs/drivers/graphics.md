@@ -151,10 +151,10 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   `kernel/mm/page_runs.c`, like a Linux `sg_table`: the runs live in page-sized chunks and a binary search finds the run
   of a page) plus one host resource; `mmap` maps them page by page, only `MAP_SHARED` and never past the object's size (`EINVAL`), with a reference count:
   every handle, framebuffer, dma-buf file, mapping and running ioctl holds one. Host blobs (`BLOB_MEM_HOST3D`) have no
-  guest pages; a mappable one gets a range in the host-visible region from `kernel/lib/range_allocator.c` (holes in an
+  guest pages; a mappable one gets a range in the host-visible region from `kernel/lib/data_structures/range_allocator.c` (holes in an
   augmented AVL tree, lowest fit in O(log n), like `drm_mm`), and `RESOURCE_MAP_BLOB` places it there before the
   object gets a handle. The range is given back after `RESOURCE_UNMAP_BLOB` has completed.
-- **Handles and ids** live in `kernel/lib/id_table.c`, a radix tree of 64-slot nodes that hands out the lowest free id
+- **Handles and ids** live in `kernel/lib/data_structures/id_table.c`, a radix tree of 64-slot nodes that hands out the lowest free id
   like Linux `idr` (O(log64 n), memory proportional to the ids in use): handles per file; objects, framebuffers
   (from 16) and virgl context ids (one per file, from 1) per device.
 - **mmap:** `MAP_DUMB` / `VIRTGPU_MAP` return the fake offset `object id << 32`. `mmap` on the DRM fd calls
@@ -192,7 +192,7 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
 libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
 - `card0` and `renderD128` report `st_rdev` 226:0 and 226:128 (`vnode_t.represented_device`, Linux's
   `new_encode_dev` packing; `stat` and `statx` fill it).
-- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/sysfs.c` ([../filesystems.md](../filesystems.md#sysfs)):
+- `drm_create_device_nodes` adds the Linux layout through `kernel/vfs/pseudo_filesystems/sysfs.c` ([../filesystems.md](../filesystems.md#sysfs)):
   the PCI function `/sys/devices/pci0000:00/0000:BB:DD.F` (`vendor`, `device`, `subsystem_*`, `revision`, `class`,
   `uevent`, `driver` → `virtio-pci`, `subsystem` → `/sys/bus/pci`), its child `virtio0` (bus `virtio`, driver
   `virtio_gpu`) and `virtio0/drm/{card0,renderD128}` with `dev`, `uevent`, `device` and `subsystem`, plus the links

@@ -1,9 +1,9 @@
 /* kernel/drivers/audio/sound_control.c — /dev/snd/controlC<n>: card info, mixer elements with dB TLVs, PCM device enumeration (see docs/drivers/audio.md). */
 #include "sound_card.h"
 #include "alsa_uapi.h"
-#include "../../vfs/ramfs.h"
-#include "../../mm/heap.h"
-#include "../../compatibility/linux/linux_uapi.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "mm/heap.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stddef.h>
 
 #define CONTROL_TLV_WORDS     4          /* type, length, minimum, step */

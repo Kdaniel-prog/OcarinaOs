@@ -1,12 +1,12 @@
 /* kernel/core/stack_protector.c — one canary for every CPU (threads migrate), seeded by SEC-5; see docs/security.md. */
 #include "stack_protector.h"
-#include "lib/random.h"
+#include "lib/crypto/random.h"
 #include "mm/kernel_stack.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 #include "boot_parameters.h"
 #include "panic.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stdint.h>
 
 #define SMASH_BUFFER_BYTES     16

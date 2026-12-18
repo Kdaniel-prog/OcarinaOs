@@ -1,9 +1,9 @@
 #include "firmware.h"
 #include "serial.h"
 #include "limine_requests.h"
-#include "cpu/spinlock.h"
-#include "../../mm/vmm.h"
-#include "../../compatibility/linux/linux_uapi.h"
+#include "hal/cpu/spinlock.h"
+#include "mm/vmm.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stdint.h>
 
 #define FIRMWARE_IDENTITY_MINIMUM 0x100000000ULL   /* the first 4 GiB, like Limine's old identity map */

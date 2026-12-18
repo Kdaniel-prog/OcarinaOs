@@ -1,8 +1,8 @@
 /* kernel/compatibility/windows/handle.h — per-process NT handle table: growable array with a free list, O(1) (see docs/security.md). */
 #pragma once
 #include <stdint.h>
-#include "../linux/fd.h"
-#include "../../sched/process.h"
+#include "compatibility/linux/file/fd.h"
+#include "sched/process.h"
 
 // Pseudo-handles are 32-bit values, zero-extended by "mov r10d, imm32"; no table slot ever has these values.
 #define NT_CURRENT_PROCESS ((uint64_t)(uint32_t)(-1))

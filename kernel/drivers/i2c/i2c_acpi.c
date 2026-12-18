@@ -2,8 +2,8 @@
 #include "i2c_acpi.h"
 #include "mm/heap.h"
 #include "lib/memory.h"
-#include "lib/text.h"
-#include "platform/serial.h"
+#include "lib/text/text.h"
+#include "hal/platform/serial.h"
 #include <uacpi/acpi.h>
 #include <uacpi/namespace.h>
 #include <uacpi/resources.h>

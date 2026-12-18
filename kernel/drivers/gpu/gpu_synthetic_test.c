@@ -1,11 +1,11 @@
 /* kernel/drivers/gpu/gpu_synthetic_test.c — QEMU edu and ivshmem devices stand in for the GPU paths QEMU cannot emulate (see docs/drivers/gpu-testing.md). */
 #include "gpu_self_test.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
 #include "sched/sched.h"
-#include "../../lib/memory.h"
+#include "lib/memory.h"
 #include <stddef.h>
 
 /* QEMU docs/specs/edu.rst */

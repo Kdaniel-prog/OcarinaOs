@@ -1,11 +1,11 @@
 /* kernel/hal/bus/virtio.c — modern virtio-pci transport (virtio 1.x) and split virtqueues, shared by the virtio drivers. */
 #include "virtio.h"
-#include "cpu/idt.h"
-#include "cpu/poll.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/poll.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "lib/memory.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define VIRTIO_CAPABILITY_TYPE_OFFSET     3

@@ -1,15 +1,15 @@
 /* kernel/core/kernel_services.c — kernel threads and the deferred-work service thread (see docs/drivers/platform.md, "Kernel services thread"). */
 #include "kernel_services.h"
-#include "../sched/sched.h"
-#include "../sched/process.h"
-#include "../compatibility/linux/task.h"
-#include "../compatibility/linux/cgroup.h"
-#include "../mm/pmm.h"
-#include "../mm/heap.h"
-#include "platform/serial.h"
+#include "sched/sched.h"
+#include "sched/process.h"
+#include "compatibility/linux/process/task.h"
+#include "compatibility/linux/cgroup/cgroup.h"
+#include "mm/pmm.h"
+#include "mm/heap.h"
+#include "hal/platform/serial.h"
 #include "log.h"
 #include "drivers/audio/sound_card.h"
-#include "platform/thermal.h"
+#include "hal/platform/cpu_power/thermal.h"
 
 static volatile uint32_t pending_services = 0;
 static wait_queue_t services_wait_queue = WAIT_QUEUE_INITIALIZER;

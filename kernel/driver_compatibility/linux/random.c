@@ -1,4 +1,4 @@
-/* kernel/driver_compatibility/linux/random.c — get_random_*: the kernel ChaCha20 generator (kernel/lib/random.c) through the bridge. */
+/* kernel/driver_compatibility/linux/random.c — get_random_*: the kernel ChaCha20 generator (kernel/lib/crypto/random.c) through the bridge. */
 #include <linux/random.h>
 #include <linux/math64.h>
 #include "kernel_bridge.h"

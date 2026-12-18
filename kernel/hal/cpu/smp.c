@@ -1,16 +1,16 @@
 /* kernel/hal/cpu/smp.c — bring-up of the application processors; see docs/scheduler.md. */
 #include "smp.h"
 #include "cpu.h"
-#include "idt.h"
+#include "hal/cpu/interrupts/idt.h"
 #include "per_cpu.h"
-#include "local_apic.h"
+#include "hal/cpu/interrupts/local_apic.h"
 #include "spinlock.h"
-#include "platform/limine_requests.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
-#include "cpu/poll.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
+#include "hal/platform/limine_requests.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "poll.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
 #include <stddef.h>
 
 #define APPLICATION_PROCESSOR_STACK_PAGES 4

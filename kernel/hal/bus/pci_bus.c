@@ -1,9 +1,9 @@
 /* kernel/hal/bus/pci_bus.c — the PCI bus in the driver model: devices, ID matching, sysfs attributes, uevents, config save/restore and D-states. */
 #include "pci.h"
-#include "cpu/poll.h"
+#include "hal/cpu/poll.h"
 #include "mm/heap.h"
 #include "lib/memory.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define EIO 5

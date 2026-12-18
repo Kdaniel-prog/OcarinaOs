@@ -2,7 +2,7 @@
 #include "dma.h"
 #include "pmm.h"
 #include "vmm.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 
 #define DMA_PAGE_SIZE 4096
 

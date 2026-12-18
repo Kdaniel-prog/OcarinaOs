@@ -2,8 +2,8 @@
 #include "usb_storage.h"
 #include "block/block.h"
 #include "core/boot_parameters.h"
-#include "platform/serial.h"
-#include "../../mm/heap.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
 
 #define USB_CLASS_MASS_STORAGE       8
 #define STORAGE_SUBCLASS_SCSI        6

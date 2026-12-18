@@ -1,7 +1,7 @@
 /* kernel/net/udp/udp.c — UDP over IPv4 and IPv6: port hash table, demultiplexing, checksums, receive queues (see docs/network-stack.md, "UDP"). */
 #include "udp.h"
-#include "linux/linux_uapi.h"
-#include "../../kernel/mm/heap.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "mm/heap.h"
 
 #define UDP_BUCKETS               64
 #define EPHEMERAL_PORT_FIRST      32768

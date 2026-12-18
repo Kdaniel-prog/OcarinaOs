@@ -2,7 +2,7 @@ kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before lim
 kernel/block/block.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/drivers/gpu/virtio/virtio_gpu.c|arrayIndexThenCheck|Array index 'length' is used before limits check.
 kernel/drivers/input/evdev.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
-kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
-kernel/hal/cpu/exception_table.c|comparePointers|Subtracting pointers that point to different objects
-kernel/vfs/ramfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
+kernel/hal/cpu/interrupts/exception_table.c|comparePointers|Subtracting pointers that point to different objects
+kernel/hal/cpu/interrupts/exception_table.c|comparePointers|Subtracting pointers that point to different objects
+kernel/vfs/pseudo_filesystems/ramfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.
 kernel/vfs/vfs.c|arrayIndexThenCheck|Array index 'index' is used before limits check.

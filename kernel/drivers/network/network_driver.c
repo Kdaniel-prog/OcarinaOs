@@ -1,7 +1,7 @@
 /* kernel/drivers/network/network_driver.c — helpers shared by the Ethernet drivers, and the driver probe list (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "network_interface.h"
-#include "platform/serial.h"
+#include "net/core/network_interface.h"
+#include "hal/platform/serial.h"
 #include "mm/vmm.h"
 #include <stddef.h>
 

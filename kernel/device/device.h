@@ -1,7 +1,7 @@
 /* kernel/device/device.h — the driver model: buses, devices, drivers, binding, hot-plug, power hooks (see docs/drivers/driver-model.md). */
 #pragma once
 #include <stdint.h>
-#include "vfs/sysfs.h"
+#include "vfs/pseudo_filesystems/sysfs.h"
 
 #define DEVICE_NAME_LENGTH 32
 

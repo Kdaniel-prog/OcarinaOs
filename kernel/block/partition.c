@@ -4,7 +4,7 @@
 #include "lib/crc32.h"
 #include "lib/memory.h"
 #include "mm/heap.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define MBR_SIGNATURE_OFFSET        510

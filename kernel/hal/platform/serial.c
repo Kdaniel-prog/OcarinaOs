@@ -2,9 +2,9 @@
 #include "serial.h"
 #include "io_apic.h"
 #include "core/log.h"
-#include "cpu/idt.h"
-#include "cpu/port_io.h"
-#include "cpu/spinlock.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/port_io.h"
+#include "hal/cpu/spinlock.h"
 #include "sched/sched.h"
 #include <stddef.h>
 

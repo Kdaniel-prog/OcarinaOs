@@ -5,8 +5,8 @@
 #include "mm/vmm.h"
 #include "mm/user_memory.h"
 #include "core/kernel_services.h"
-#include "platform/system_timer.h"
-#include "platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "hal/platform/serial.h"
 #include "sched/sched.h"
 #include "sched/timer.h"
 

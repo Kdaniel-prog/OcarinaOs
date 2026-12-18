@@ -1,5 +1,5 @@
 #pragma once
-#include "cpu/trap_frame.h"
+#include "hal/cpu/trap_frame.h"
 
 /* Registers the NT personality's process release hook (it closes the handle table). */
 void nt_syscall_init(void);

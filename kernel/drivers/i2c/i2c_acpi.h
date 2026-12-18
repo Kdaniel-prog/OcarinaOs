@@ -1,7 +1,7 @@
 /* kernel/drivers/i2c/i2c_acpi.h — between the I2C core files: the ACPI connection table (see docs/drivers/i2c.md). */
 #pragma once
 #include "i2c.h"
-#include "platform/acpi_bus.h"
+#include "hal/platform/acpi/acpi_bus.h"
 
 /* Walks the namespace once and records every present device's first I2cSerialBus connection by controller node. */
 void i2c_acpi_scan(void);

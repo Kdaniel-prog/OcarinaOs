@@ -5,8 +5,8 @@
 #include "lib/sleep_lock.h"
 #include "mm/dma.h"
 #include "mm/heap.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
 #define BLOCK_BOUNCE_PAGES          16

@@ -1,7 +1,7 @@
 /* kernel/drivers/gpu/virtio/virtio_gpu.h — VirtIO-GPU driver: 2D scanout and virgl 3D commands (see docs/drivers/graphics.md). */
 #pragma once
 #include <stdint.h>
-#include "bus/pci.h"
+#include "hal/bus/pci.h"
 #include "mm/page_runs.h"
 
 #define VIRTIO_GPU_FIRMWARE_RESOURCE_ID 1   /* resource backed by the firmware (GOP) framebuffer */

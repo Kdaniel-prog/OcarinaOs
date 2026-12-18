@@ -1,11 +1,11 @@
 /* kernel/hal/platform/io_apic.c — IOAPIC driver and 8259 PIC shutdown; see docs/drivers/platform.md. */
 #include "io_apic.h"
-#include "acpi.h"
+#include "hal/platform/acpi/acpi.h"
 #include "serial.h"
-#include "cpu/port_io.h"
-#include "cpu/local_apic.h"
-#include "cpu/spinlock.h"
-#include "../../mm/vmm.h"
+#include "hal/cpu/port_io.h"
+#include "hal/cpu/interrupts/local_apic.h"
+#include "hal/cpu/spinlock.h"
+#include "mm/vmm.h"
 
 #define IO_APIC_REGISTER_SELECT     0x00
 #define IO_APIC_REGISTER_WINDOW     0x10

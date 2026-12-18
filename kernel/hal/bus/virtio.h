@@ -1,7 +1,7 @@
 /* kernel/hal/bus/virtio.h — modern virtio-pci transport (virtio 1.x) and split virtqueues, shared by the virtio drivers. */
 #pragma once
 #include <stdint.h>
-#include "bus/pci.h"
+#include "pci.h"
 #include "mm/dma.h"
 
 #define VIRTIO_PCI_VENDOR           0x1AF4

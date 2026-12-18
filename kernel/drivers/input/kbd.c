@@ -2,12 +2,12 @@
 
 #include "kbd.h"
 #include "kbd_layout.h"
-#include "cpu/idt.h"
-#include "cpu/port_io.h"
-#include "cpu/spinlock.h"
-#include "platform/io_apic.h"
-#include "platform/serial.h"
-#include "vfs/devfs.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/port_io.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/platform/io_apic.h"
+#include "hal/platform/serial.h"
+#include "vfs/pseudo_filesystems/devfs.h"
 #include <stdint.h>
 #include <stddef.h>
 

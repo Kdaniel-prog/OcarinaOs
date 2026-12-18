@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-#include "cpu/trap_frame.h"
+#include "hal/cpu/trap_frame.h"
 
 /* Fills the Linux syscall table; the SYSCALL MSRs are set per CPU by cpu_initialize_current(). */
 void linux_syscall_init(void);

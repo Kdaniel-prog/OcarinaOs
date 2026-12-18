@@ -1,7 +1,7 @@
 # Memory management
 
 Kernel memory lives in `kernel/mm/`. User address spaces (regions, page faults, `fork`) live in
-`kernel/compatibility/linux/address_space.c` and are described in [linux-abi.md](linux-abi.md#memory).
+`kernel/compatibility/linux/memory/address_space.c` and are described in [linux-abi.md](linux-abi.md#memory).
 
 | File | What |
 |------|------|
@@ -70,7 +70,7 @@ with 6 GiB, so most buffers really lie above 4 GiB).
   entry 5, which is WC in Limine's PAT layout (WB, WT, UC-, UC, WP, WC; Limine maps the framebuffer with it too). The
   shim's `ioremap` and `ioremap_wc` call them. Both return NULL when the window or memory is exhausted, and every caller
   checks it.
-- Virtual ranges come from a **range tree** (`kernel/lib/range_tree.c`, below): the highest free gap that fits, found in
+- Virtual ranges come from a **range tree** (`kernel/lib/data_structures/range_tree.c`, below): the highest free gap that fits, found in
   O(log n). A mapping of 2 MiB or more gets a 2 MiB-aligned range shifted by the physical address's offset within
   2 MiB, so every fully covered 2 MiB block is one large page and only the edges use 4 KiB pages. A 2 GiB BAR costs one
   page directory and no page tables.
@@ -118,7 +118,7 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
 
 ## User memory: copy-on-write and the page cache
 
-User address spaces live in `kernel/compatibility/linux/address_space.c`; pages are mapped on the first fault (demand paging). Two
+User address spaces live in `kernel/compatibility/linux/memory/address_space.c`; pages are mapped on the first fault (demand paging). Two
 software bits in each PTE say what the mapping owns: `VMM_OWNED_PAGE` (the PTE holds one PMM reference, dropped on
 unmap) and `PTE_COPY_ON_WRITE` (the page is shared read-only; a write gets a private copy). The PE and Mach-O loaders
 map their pages owned too, so `vmm_release_user_pagemap` frees the user half of any personality's page map.
@@ -152,7 +152,7 @@ current), a metadata buffer cache, readahead and a writeback thread.
 
 ## Reclaim
 
-`kernel/mm/reclaim.c` (MEM-3), like Linux kswapd with direct reclaim:
+`kernel/mm/reclaim/reclaim.c` (MEM-3), like Linux kswapd with direct reclaim:
 - **Watermarks:** *min* = sqrt(16 × RAM in kB) kB (Linux `min_free_kbytes`, 128 kB to 256 MiB), *low* and *high*
   0.1 % of RAM (at least min/4) apart above it; the boot log prints them (`[MEM] watermarks: …`). One set for all
   RAM, not per zone.
@@ -165,7 +165,7 @@ current), a metadata buffer cache, readahead and a writeback thread.
   still uses goes back to the active list, a dirty one waits for write-back. A file read once never displaces pages in
   use.
 - **Mapped and anonymous pages: a clock over the page tables.** There is no reverse map. The Linux personality's
-  scanner (`kernel/compatibility/linux/memory_reclaim.c`) walks the address spaces one after another from a cursor
+  scanner (`kernel/compatibility/linux/memory/memory_reclaim.c`) walks the address spaces one after another from a cursor
   (`address_space_reclaim`); the CPU's accessed bit is the second chance: set means used since the last pass (cleared,
   no TLB flush needed on x86), clear means cold. These two generations are the active/inactive split for anonymous
   pages, as in MGLRU's page-table walk. Cold `MADV_FREE` pages that are still clean are freed; cold mapped file pages
@@ -181,7 +181,7 @@ current), a metadata buffer cache, readahead and a writeback thread.
 ## Out of memory
 
 MEM-4, like Linux:
-- **Overcommit** (`kernel/mm/overcommit.c`): private writable mappings (anonymous or private file, not
+- **Overcommit** (`kernel/mm/reclaim/overcommit.c`): private writable mappings (anonymous or private file, not
   `MAP_NORESERVE`) are *committed*: the region's `committed` flag (Linux `VM_ACCOUNT`) adds its size to the
   space's `committed_bytes` and to `Committed_AS` through the same accounting wrappers as `total_bytes`, so map,
   unmap, split, `mremap`, stack growth, fork (each mapping charged for the child) and exit keep it exact.
@@ -189,7 +189,7 @@ MEM-4, like Linux:
   `/proc/sys/vm/overcommit_memory` picks the policy: 0 (default, heuristic) refuses only one request larger than RAM
   plus swap, 1 allows everything, 2 keeps `Committed_AS` under `CommitLimit` = swap + RAM × `overcommit_ratio` %
   (`/proc/sys/vm/overcommit_ratio`, default 50) and ignores `MAP_NORESERVE`. Both values are in `/proc/meminfo`.
-- **OOM killer** (`kernel/compatibility/linux/out_of_memory.c`): when an allocation still fails after direct reclaim,
+- **OOM killer** (`kernel/compatibility/linux/memory/out_of_memory.c`): when an allocation still fails after direct reclaim,
   `page_allocate_reclaiming` calls the handler (up to 4 times). It picks the process with the highest badness
   (resident + swapped + page-table pages, plus `oom_score_adj` per mille of RAM; -1000 is never chosen), sends it
   SIGKILL, logs `[OOM] Out of memory: killed process <pid> (<name>) …` and waits (at most 1 s, on a wait queue)
@@ -198,7 +198,7 @@ MEM-4, like Linux:
   `/proc/self/oom_score_adj` (-1000..1000; lowering it needs root, Linux `CAP_SYS_RESOURCE`) are per process and
   inherited by fork. The kernel starts the compositor and the setup wizard with -1000, so an app launcher must
   give the apps it starts 0 again. `/proc/vmstat` counts the victims (`oom_kill`, as Linux) and `memory.events` counts them per cgroup ([Memory cgroups](#memory-cgroups)); the desktop notification that names the killed app is MEM-8 (it needs the compositor).
-- **Pressure stall information** (`kernel/mm/pressure.c`): direct reclaim and waiting for an OOM victim are memory
+- **Pressure stall information** (`kernel/mm/reclaim/pressure.c`): direct reclaim and waiting for an OOM victim are memory
   stalls. *some* is time with at least one stalled thread, *full* time in which no other thread was running or ready
   (sampled when a stall starts or ends). `/proc/pressure/memory` shows `avg10`, `avg60`, `avg300` (Linux decay
   factors, 2 s periods computed lazily at the next stall or read, so an idle system does no PSI work) and `total`
@@ -208,7 +208,7 @@ MEM-4, like Linux:
 
 ## Memory cgroups
 
-The cgroup v2 memory controller (`kernel/compatibility/linux/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
+The cgroup v2 memory controller (`kernel/compatibility/linux/cgroup/cgroup_memory.c`, files in [linux-abi.md](linux-abi.md#cgroup-v2)) charges
 every user and page-cache page to the cgroup of the process that allocated it.
 - **Charging:** `page_allocate_reclaiming` first asks the owner hook (`kernel/mm/page_owner.c`) to charge the calling
   process's cgroup; the PMM records the owner id (4 bytes per frame, `page_frame_t.owner`) and `pmm_free` hands the
@@ -243,7 +243,7 @@ every user and page-cache page to the cgroup of the process that allocated it.
 
 ## Swap
 
-MEM-5, the Linux design and on-disk format (`kernel/mm/swap.c`, `zram.c`, `swap_disk.c`):
+MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap.c`, `zram.c`, `swap_disk.c`):
 - **Swap entries in PTEs:** a swapped-out page's PTE is not present and holds marker bit 11, the area (bits 1-5, up
   to 32 areas) and the slot (from bit 12). The page-table walker visits such entries only when a walk asks for them
   (`non_present`): unmap, `MADV_DONTNEED` and exit free the slot, `mremap` moves the entry, fork gives the child a
@@ -280,8 +280,8 @@ MEM-5, the Linux design and on-disk format (`kernel/mm/swap.c`, `zram.c`, `swap_
 
 ## User address spaces: region tree and range operations
 
-A process's regions (`memory_region_t`, Linux's VMAs) live in a **range tree** (`kernel/lib/range_tree.c`): an AVL
-tree (`kernel/lib/balanced_tree.c`, shared with the scheduler) ordered by start address, each node augmented with the
+A process's regions (`memory_region_t`, Linux's VMAs) live in a **range tree** (`kernel/lib/data_structures/range_tree.c`): an AVL
+tree (`kernel/lib/data_structures/balanced_tree.c`, shared with the scheduler) ordered by start address, each node augmented with the
 largest free gap in its subtree, like Linux's VMA tree before the maple tree. The nodes are also linked in address
 order, so walking a range costs O(log n + regions in it).
 - **Lookup** (page fault, `address_space_find`): O(log n).
@@ -338,7 +338,7 @@ stacks) exact, because every tree change goes through `region_link`, `region_unl
   write for private writable mappings so copy-on-write is resolved; `MLOCK_ONFAULT` and `MCL_ONFAULT` skip that.
   `mlockall(MCL_FUTURE)` locks new mappings (without faulting them in). Locked pages are never reclaimed. fork does
   not inherit locks. `/proc/self/status` shows `VmSize`, `VmLck`, `VmRSS` (a page-table walk), `VmData`, `VmPTE` and
-  `VmSwap` (`kernel/compatibility/linux/process_files.c`).
+  `VmSwap` (`kernel/compatibility/linux/process/process_files.c`).
 
 ## Accounting
 

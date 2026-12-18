@@ -1,8 +1,8 @@
 /* kernel/vfs/notify.c — change notification: watches on vnodes in an AVL tree by vnode address; see docs/filesystems.md ("Change notification"). */
 #include "notify.h"
 #include "dentry.h"
-#include "../mm/heap.h"
-#include "../lib/balanced_tree.h"
+#include "mm/heap.h"
+#include "lib/data_structures/balanced_tree.h"
 
 /* One watched vnode with the watches on it (at most one per inotify instance, so the list is short). */
 typedef struct watched_node {

@@ -1,12 +1,12 @@
 /* kernel/drivers/audio/hda.c — Intel HDA: every controller and codec, one card per codec (analog first), controller reset, interrupt-driven CORB/RIRB verbs with unsolicited responses, widget graph walk, period-interrupt BDL streams (see docs/drivers/audio.md). */
 #include "hda.h"
 #include "hda_internal.h"
-#include "../../compatibility/linux/linux_uapi.h"
-#include "cpu/poll.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/cpu/poll.h"
 #include "mm/dma.h"
 #include "mm/heap.h"
 #include "mm/vmm.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define HDA_PCI_CLASS_MULTIMEDIA          0x04

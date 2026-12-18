@@ -3,8 +3,8 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
-#include "cpu/spinlock.h"
-#include "mm/reclaim.h"
+#include "hal/cpu/spinlock.h"
+#include "mm/reclaim/reclaim.h"
 #include "mm/page_owner.h"
 
 #define PAGE_SIZE              4096ULL

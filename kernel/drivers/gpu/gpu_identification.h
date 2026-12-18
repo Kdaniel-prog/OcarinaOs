@@ -1,7 +1,7 @@
 /* kernel/drivers/gpu/gpu_identification.h — display adapters: vendor profiles, known device IDs, boot log (see docs/drivers/gpu-testing.md). */
 #pragma once
 #include <stdint.h>
-#include "bus/pci.h"
+#include "hal/bus/pci.h"
 
 #define GPU_NO_BAR        (-1)
 #define PCI_CLASS_DISPLAY 0x03

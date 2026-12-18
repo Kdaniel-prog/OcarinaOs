@@ -1,8 +1,8 @@
 /* kernel/drivers/gpu/gpu_self_test.h — GPU test boot (ocarina.self_test=gpu): one GPU-TEST line per check (see docs/drivers/gpu-testing.md). */
 #pragma once
 #include <stdint.h>
-#include "bus/pci.h"
-#include "../../lib/text.h"
+#include "hal/bus/pci.h"
+#include "lib/text/text.h"
 
 #define GPU_TEST_DETAIL_CAPACITY 160
 

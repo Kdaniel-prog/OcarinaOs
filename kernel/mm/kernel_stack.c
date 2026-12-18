@@ -2,8 +2,8 @@
 #include "kernel_stack.h"
 #include "vmm.h"
 #include "pmm.h"
-#include "cpu/spinlock.h"
-#include "cpu/tlb.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/cpu/tlb.h"
 #include <stddef.h>
 
 #define AREA_BASE        0xFFFFFE0000000000ULL   /* PML4 entry 508, used by nothing else */

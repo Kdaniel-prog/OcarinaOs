@@ -1,11 +1,11 @@
 /* kernel/drivers/audio/virtio_sound.c — virtio-snd (virtio 1.2 section 5.14): PCM streams as a /dev/snd card, messages queued as the application fills the ring (see docs/drivers/audio.md). */
 #include "virtio_sound.h"
 #include "sound_card.h"
-#include "bus/virtio.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
-#include "../../mm/heap.h"
-#include "../../sched/sched.h"
+#include "hal/bus/virtio.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
+#include "mm/heap.h"
+#include "sched/sched.h"
 #include <stddef.h>
 
 #define ENODEV 19

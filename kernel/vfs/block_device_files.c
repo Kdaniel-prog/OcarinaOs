@@ -1,7 +1,7 @@
 /* kernel/vfs/block_device_files.c — /dev/sdX, /dev/sdXN, /dev/nvme0n1pN nodes with the Linux block ioctls. */
 #include "block_device_files.h"
-#include "ramfs.h"
-#include "linux/task.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "compatibility/linux/process/task.h"
 #include "lib/memory.h"
 #include "mm/heap.h"
 #include <stddef.h>

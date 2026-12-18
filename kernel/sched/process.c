@@ -1,11 +1,11 @@
 /* kernel/sched/process.c — process and thread lifecycle, hashed PID/TID lookup (see docs/scheduler.md). */
 #include "process.h"
 #include "sched.h"
-#include "../mm/vmm.h"
-#include "../mm/heap.h"
-#include "../mm/kernel_stack.h"
-#include "cpu/spinlock.h"
-#include "platform/serial.h"
+#include "mm/vmm.h"
+#include "mm/heap.h"
+#include "mm/kernel_stack.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/platform/serial.h"
 #include <stdint.h>
 #include <stddef.h>
 

@@ -1,11 +1,11 @@
 /* kernel/drivers/input/mouse.c — PS/2 mouse driver (IRQ12) plus the shared motion path (USB HID feeds it too). */
 #include "mouse.h"
-#include "cpu/idt.h"
-#include "cpu/port_io.h"
-#include "cpu/spinlock.h"
-#include "platform/io_apic.h"
-#include "platform/serial.h"
-#include "vfs/devfs.h"
+#include "hal/cpu/interrupts/idt.h"
+#include "hal/cpu/port_io.h"
+#include "hal/cpu/spinlock.h"
+#include "hal/platform/io_apic.h"
+#include "hal/platform/serial.h"
+#include "vfs/pseudo_filesystems/devfs.h"
 #include <stdint.h>
 
 #define MOUSE_IRQ                12

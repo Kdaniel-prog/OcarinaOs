@@ -1,9 +1,9 @@
 /* kernel/drivers/network/rtl8139.c — Realtek RTL8139 driver: receive ring buffer, four transmit buffers, interrupt driven (see docs/drivers/network.md). */
 #include "network_driver.h"
-#include "network_interface.h"
-#include "cpu/port_io.h"
-#include "../../mm/heap.h"
-#include "core/net.h"
+#include "net/core/network_interface.h"
+#include "hal/cpu/port_io.h"
+#include "mm/heap.h"
+#include "net/core/net.h"
 #include "lib/memory.h"
 #include <stddef.h>
 

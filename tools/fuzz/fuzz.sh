@@ -7,15 +7,15 @@ seconds=${2:-30}
 output=.tmp/fuzz
 crashes_saved=tools/fuzz/crashes
 targets="partition ext4 fat exfat ntfs"
-common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/partition.c kernel/lib/crc32.c kernel/lib/unicode.c kernel/vfs/node_hash.c kernel/vfs/cluster_cache.c"
+common_sources="tools/fuzz/memory_disk.c tools/fuzz/host_kernel.c tools/fuzz/host_memory.c kernel/block/block.c kernel/block/partition.c kernel/lib/crc32.c kernel/lib/text/unicode.c kernel/vfs/node_hash.c kernel/vfs/disk_filesystems/cluster_cache.c"
 
 target_arguments() {  # target_arguments <target>: the harness, the filesystem under test and the longest input
     case "$1" in
         partition) echo "tools/fuzz/fuzz_partition.c|262144" ;;
-        ext4)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/ext2.c -DMOUNT_FUNCTION=ext2_mount '-DMOUNT_HEADER=\"vfs/ext2.h\"'|1048576" ;;
-        fat)   echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/fat.c -DMOUNT_FUNCTION=fat_mount '-DMOUNT_HEADER=\"vfs/fat.h\"'|1048576" ;;
-        exfat) echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/exfat.c -DMOUNT_FUNCTION=exfat_mount '-DMOUNT_HEADER=\"vfs/exfat.h\"'|1048576" ;;
-        ntfs)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/ntfs.c -DMOUNT_FUNCTION=ntfs_mount '-DMOUNT_HEADER=\"vfs/ntfs.h\"'|1048576" ;;
+        ext4)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ext2.c -DMOUNT_FUNCTION=ext2_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ext2.h\"'|1048576" ;;
+        fat)   echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/fat.c -DMOUNT_FUNCTION=fat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/fat.h\"'|1048576" ;;
+        exfat) echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/exfat.c -DMOUNT_FUNCTION=exfat_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/exfat.h\"'|1048576" ;;
+        ntfs)  echo "tools/fuzz/fuzz_filesystem.c kernel/vfs/disk_filesystems/ntfs.c -DMOUNT_FUNCTION=ntfs_mount '-DMOUNT_HEADER=\"vfs/disk_filesystems/ntfs.h\"'|1048576" ;;
         *) echo "unknown target $1" >&2; exit 2 ;;
     esac
 }
@@ -25,7 +25,7 @@ build() {  # build <target>
     arguments=$(target_arguments "$1")
     mkdir -p "$output"
     eval clang -std=gnu11 -Ulinux -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
-        -DHEAP_DEBUG=0 -DMEMORY_TAG=MEMORY_TAG_FILESYSTEM -Ikernel -Ikernel/compatibility -Ikernel/hal -Ikernel/hal/cpu -Ikernel/hal/platform -Itools/fuzz \
+        -DHEAP_DEBUG=0 -DMEMORY_TAG=MEMORY_TAG_FILESYSTEM -Ikernel -Itools/fuzz \
         "${arguments%|*}" $common_sources -o "$output/$1"
 }
 

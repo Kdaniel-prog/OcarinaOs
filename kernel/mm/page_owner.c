@@ -1,7 +1,7 @@
 /* kernel/mm/page_owner.c — the hooks that charge pages to memory cgroups; see docs/memory.md ("Memory cgroups"). */
 #include "page_owner.h"
 #include "pmm.h"
-#include "reclaim.h"
+#include "mm/reclaim/reclaim.h"
 
 static page_owner_hooks_t hooks;
 

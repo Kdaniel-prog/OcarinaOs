@@ -3,7 +3,7 @@
 #include "core/panic.h"
 #include "pmm.h"
 #include "vmm.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include "core/panic.h"
 
 #define PAGE_SIZE            4096u

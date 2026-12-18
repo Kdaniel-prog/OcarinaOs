@@ -2,10 +2,10 @@
 #include "cpu.h"
 #include "per_cpu.h"
 #include "gdt.h"
-#include "idt.h"
+#include "hal/cpu/interrupts/idt.h"
 #include "msr.h"
-#include "machine_check.h"
-#include "platform/serial.h"
+#include "hal/cpu/interrupts/machine_check.h"
+#include "hal/platform/serial.h"
 
 #define EFER_SYSCALL_ENABLE    (1ULL << 0)
 #define EFER_NO_EXECUTE_ENABLE (1ULL << 11)

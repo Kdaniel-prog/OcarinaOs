@@ -1,6 +1,6 @@
 /* kernel/drivers/network/e1000e.c — Intel 82574L/82583V and PCH-integrated I217/I218/I219 on the shared e1000 core (see docs/drivers/network.md). */
 #include "e1000e_phy.h"
-#include "../../mm/heap.h"
+#include "mm/heap.h"
 #include "lib/memory.h"
 #include <stddef.h>
 

@@ -2,8 +2,8 @@
 #include "device/device.h"
 #include "block/block.h"
 #include "vfs/vfs.h"
-#include "linux/cgroup.h"
-#include "platform/system_timer.h"
+#include "compatibility/linux/cgroup/cgroup.h"
+#include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
 #define EINVAL 22

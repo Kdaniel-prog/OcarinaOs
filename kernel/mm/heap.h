@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "memory_tag.h"
-#include "cpu/spinlock.h"
+#include "hal/cpu/spinlock.h"
 
 #define HEAP_ALIGNMENT       16u
 #define HEAP_RED_ZONE_BYTES  (HEAP_DEBUG ? 16u : 0u)

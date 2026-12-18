@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "e1000.h"
-#include "core/network_timer.h"
+#include "net/core/network_timer.h"
 #include "lib/sleep_lock.h"
 
 #define E1000E_EXTENDED_CONFIG_CONTROL       0x0F00

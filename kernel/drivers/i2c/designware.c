@@ -1,8 +1,8 @@
 /* kernel/drivers/i2c/designware.c — Synopsys DesignWare I2C master: timings, FIFO transfers, aborts, timeout recovery (see docs/drivers/i2c.md). */
 #include "designware.h"
-#include "cpu/poll.h"
-#include "linux/linux_uapi.h"
-#include "platform/serial.h"
+#include "hal/cpu/poll.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 /* Register offsets (DesignWare DW_apb_i2c databook; Linux i2c-designware-core.h uses the same names). */

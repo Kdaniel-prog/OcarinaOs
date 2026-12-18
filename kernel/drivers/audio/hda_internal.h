@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include "sound_card.h"
-#include "bus/pci.h"
+#include "hal/bus/pci.h"
 
 #define HDA_VERB_GET_PARAMETER            0xF00
 #define HDA_VERB_GET_CONNECTION_ENTRY     0xF02

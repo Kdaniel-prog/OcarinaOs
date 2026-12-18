@@ -2,10 +2,10 @@
 #include "sound_card.h"
 #include "hda.h"
 #include "virtio_sound.h"
-#include "platform/serial.h"
-#include "../../vfs/ramfs.h"
-#include "../../core/kernel_services.h"
-#include "../../compatibility/linux/linux_uapi.h"
+#include "hal/platform/serial.h"
+#include "vfs/pseudo_filesystems/ramfs.h"
+#include "core/kernel_services.h"
+#include "compatibility/linux/linux_uapi.h"
 #include <stddef.h>
 
 static sound_card_t *cards[SOUND_CARD_MAXIMUM];

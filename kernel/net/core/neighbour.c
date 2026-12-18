@@ -1,9 +1,9 @@
 /* kernel/net/core/neighbour.c — the neighbour cache of ARP (RFC 826) and NDP (RFC 4861) with RFC 4861 states (see docs/network-stack.md). */
 #include "neighbour.h"
 #include "network_timer.h"
-#include "ndp.h"
-#include "platform/serial.h"
-#include "../../kernel/mm/heap.h"
+#include "net/ipv6/ndp.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
 
 #define NEIGHBOUR_BUCKETS            32
 #define NEIGHBOUR_MAXIMUM            256

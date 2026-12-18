@@ -1,7 +1,7 @@
 /* kernel/mm/user_memory.c — range checks in front of the fault-tolerant copies in kernel/arch/x86_64/user_copy.asm. */
 #include "user_memory.h"
-#include "cpu/gdt.h"
-#include "cpu/trap_frame.h"
+#include "hal/cpu/gdt.h"
+#include "hal/cpu/trap_frame.h"
 
 #define ERRNO_FAULT 14
 

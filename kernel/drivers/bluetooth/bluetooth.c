@@ -1,9 +1,9 @@
 /* kernel/drivers/bluetooth/bluetooth.c — Bluetooth HCI over USB: reset, BD_ADDR, inquiry behind the bt_* API (see docs/drivers/usb.md). */
 #include "bluetooth.h"
-#include "bus/pci.h"
+#include "hal/bus/pci.h"
 #include "drivers/usb/usb.h"
-#include "platform/serial.h"
-#include "../../mm/heap.h"
+#include "hal/platform/serial.h"
+#include "mm/heap.h"
 
 #define USB_CLASS_WIRELESS_CONTROLLER    0xE0
 #define USB_SUBCLASS_RADIO_FREQUENCY     0x01

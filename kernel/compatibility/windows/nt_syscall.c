@@ -1,13 +1,13 @@
 /* kernel/compatibility/windows/nt_syscall.c — the NT services of small PE tools (see docs/security.md, "NT and Mach personalities"). */
 #include "nt_syscall.h"
 #include "handle.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include "core/console.h"
-#include "../../sched/process.h"
-#include "../../vfs/dentry.h"
-#include "../linux/linux_uapi.h"
-#include "../../mm/heap.h"
-#include "../../mm/user_memory.h"
+#include "sched/process.h"
+#include "vfs/dentry.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "mm/heap.h"
+#include "mm/user_memory.h"
 #include <stdint.h>
 #include <stddef.h>
 

@@ -1,6 +1,6 @@
 /* kernel/drivers/audio/hda_route.c — HDA jack detection and routes: speaker/headphone automute, microphone switching, volume and mute (see docs/drivers/audio.md). */
 #include "hda_internal.h"
-#include "platform/serial.h"
+#include "hal/platform/serial.h"
 #include <stddef.h>
 
 #define HDA_SCORE_PLUGGED       64    /* a plugged, detectable jack beats every other input */

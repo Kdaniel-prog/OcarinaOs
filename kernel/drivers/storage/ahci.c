@@ -2,13 +2,13 @@
 #include "ahci.h"
 #include "ata.h"
 #include "block/block.h"
-#include "bus/pci.h"
-#include "cpu/poll.h"
-#include "linux/linux_uapi.h"
+#include "hal/bus/pci.h"
+#include "hal/cpu/poll.h"
+#include "compatibility/linux/linux_uapi.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
-#include "platform/serial.h"
-#include "platform/system_timer.h"
+#include "hal/platform/serial.h"
+#include "hal/platform/time/system_timer.h"
 #include "sched/sched.h"
 #include <stddef.h>
 

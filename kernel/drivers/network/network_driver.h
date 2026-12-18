@@ -1,9 +1,9 @@
 /* kernel/drivers/network/network_driver.h — helpers shared by the Ethernet drivers, and the driver probe list (see docs/drivers/network.md). */
 #pragma once
 #include <stdint.h>
-#include "bus/pci.h"
-#include "linux/linux_uapi.h"
-#include "cpu/poll.h"
+#include "hal/bus/pci.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/cpu/poll.h"
 #include "mm/dma.h"
 
 #define NETWORK_BUFFER_SIZE  2048

@@ -1,8 +1,8 @@
 /* HID over I2C v1.0, little-endian wire format on x86-64. */
 #include "i2c_hid.h"
 #include "core/boot_parameters.h"
-#include "linux/linux_uapi.h"
-#include "platform/serial.h"
+#include "compatibility/linux/linux_uapi.h"
+#include "hal/platform/serial.h"
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 

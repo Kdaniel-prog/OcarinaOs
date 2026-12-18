@@ -62,7 +62,7 @@ The test-only boot entry (`make iso-test` builds `ocarina-test.iso`; the UBSAN I
 autostart: a disk cannot run code at boot.
 
 ## Kernel side
-- **Reparenting** (`kernel/compatibility/linux/task.c`, Linux `find_new_reaper`/`reparent_leader`): when a process exits, its
+- **Reparenting** (`kernel/compatibility/linux/process/task.c`, Linux `find_new_reaper`/`reparent_leader`): when a process exits, its
   children go to the closest living ancestor that set `PR_SET_CHILD_SUBREAPER`, else to init. Their exit signal
   becomes `SIGCHLD`, and a child that is already a zombie is reported to the new parent at once (or freed, if the
   new parent ignores `SIGCHLD`). An orphan's `getppid()` is 1.
