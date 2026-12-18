@@ -23,6 +23,7 @@ Use `make iso` before the QEMU checks. Each check identifies its scope.
 | H03 | `bash tools/test/hardware/hardware_routes.sh` checks simulated jack selection plus QEMU HDA playback. | Confirm physical signal, gain and unplug behavior. |
 | H04 | The same script checks QEMU 82574L DHCP recovery after a link bounce. `bash tools/test/hardware/pci_resume.sh` pings the gateway before suspend and after each of two device power cycles. | Test the PCH path on actual I217/I218/I219 hardware. |
 | H24 | Smoke step 28 checks ext4 and raw handles after QEMU USB replacement and compares the replacement image byte for byte. | Removal leaves a disconnected mount. Automatic unmount is separate work. |
+| H34–H37 | Smoke step 30 runs Linux `net/bluetooth` on the shim with two BlueZ `btvirt` controllers: power, discovery, pairing with consent and rejection, L2CAP, RFCOMM, reconnect, unpairing, HIDP keyboard and mouse with release on disconnect ([drivers/bluetooth.md](drivers/bluetooth.md)). | USB adapters (`btusb`, needs a shim USB core), SCO audio, the AX201 checks (PHYSICAL HARDWARE REQUIRED). |
 
 GPU diagnostics are [documented separately](drivers/gpu-testing.md). The [power test](drivers/sleep.md)
 now freezes Linux tasks around device suspend and resume. It does not enter firmware sleep.
@@ -86,7 +87,7 @@ The USB worker owns core changes. After H01, publish the stream interface before
 | H31 | Realtek RTL8111/8168/8125, `drivers/network/realtek/r8169/r8169.c` | Validate each supported revision independently, including interrupts, cable reconnect and sustained bidirectional traffic. |
 | H32 | Intel I225/I226, `drivers/network/intel/igc/igc.c` | Check link negotiation, packet integrity, interrupt recovery and device resume at supported speeds. |
 | H33 | Wi-Fi hardware validation, `drivers/wifi/` and dedicated tests | Record firmware and IDs for Intel, Realtek and MediaTek separately. Scan, associate, DHCP, transfer and reconnect. Report driver bridge gaps to Codex. |
-| H34 | Bluetooth transport, `drivers/bluetooth/` | Power, reset, scan and remove a USB adapter. Verify firmware loading and bounded retries. |
+| H34 | Bluetooth transport, Linux `btusb` through `kernel/driver_compatibility/linux/` | Power, reset, scan and remove a USB adapter. Verify firmware loading and bounded retries. |
 | H35 | Bluetooth pairing after H34 | Implement L2CAP and pairing support with explicit consent. Verify reconnect, rejection and removal of stored bonds. |
 | H36 | Bluetooth input after H35 | Pair a keyboard and mouse and release held keys on disconnect. |
 | H37 | Bluetooth audio after H35 | Validate stereo playback and a separate two-way headset profile. Check switching and reconnect. |

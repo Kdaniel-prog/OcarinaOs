@@ -14,7 +14,7 @@ The owner's test machine (2026-12-17), so each check below names what it covers 
 | Disk | 500 GB SATA hard disk | AHCI; the installer's target |
 | Ethernet | Realtek RTL8125BG 2.5 GbE | `r8169.c` knows the 8125 registers but not the 8125B PHY setup or its `rtl_nic/rtl8125b-2.fw` PHY firmware, which Linux loads: expect no link until that is added |
 | Wi-Fi | Intel Wi-Fi 6 AX201 (CNVi, PCH function `8086:7A70`) | `iwlwifi` through the Linux driver shim, Linux-compat ISO only; needs `iwlwifi-so-a0-hr-b0-*.ucode` |
-| Bluetooth | AX201's USB part (Intel `8087:0026`) | HCI basics; Intel firmware download missing |
+| Bluetooth | AX201's USB part (Intel `8087:0026`) | Linux `net/bluetooth` through the shim; `btusb` + `btintel` wait for the shim's USB core, so no adapter is driven yet ([drivers/bluetooth.md](drivers/bluetooth.md#what-needs-a-real-adapter-h34)) |
 | Audio | Realtek codec on the PCH HDA controller (ALC897 by a review; ASUS says only "Realtek 7.1") | HDA; analog routing never checked on a real codec |
 
 ## Driver power cycle (PWR-3, PWR-6 groundwork)
@@ -100,7 +100,31 @@ contents, for example `dd if=/dev/urandom of=stick-b.img bs=1M count=64` written
 3. Expected: reads through descriptor 3 and `cat /mnt/sdX/file` fail with `EIO`, `sync` reports no write to stick B, and
    `cmp` of stick B against `stick-b.img` on another machine finds no difference. Repeat with a USB hub and with a card reader.
 
+## Bluetooth adapter (H34–H37)
+PHYSICAL HARDWARE REQUIRED. Hardware: the lab PC's AX201 (USB `8087:0026`, behind the board's internal USB 2.0 header),
+a Bluetooth keyboard and mouse, a stereo headset with a microphone, and a phone. Needs the shim's USB core with
+`btusb` and `btintel` linked ([drivers/bluetooth.md](drivers/bluetooth.md#what-needs-a-real-adapter-h34)) and the
+`intel/ibt-*.sfi` and `.ddc` files from linux-firmware in `/lib/firmware` (the AX201 asks for `ibt-19-0-4`,
+`ibt-0040-1050` or `ibt-0180-4150` depending on the platform; Linux's own `dmesg` on the lab PC names the one).
+1. Boot the Linux-compat image. Expected log: `Bluetooth: hci0: Found device firmware: intel/ibt-....sfi`,
+   `Waiting for firmware download to complete`, `Firmware loaded in ... usecs`, then `hci0` in `btmgmt info` with the
+   adapter's address.
+2. Firmware retries: rename the `.sfi` file and boot: `btintel` reports the missing file once and the adapter stays
+   down, no retry loop (`top` idle). Restore the file and replug (or `echo 1 > /sys/bus/usb/devices/<port>/remove`
+   and rescan): firmware loads.
+3. Power and reset: `btmgmt power off`, `btmgmt power on` ten times; `hciconfig hci0 reset`; each ends powered with
+   no `Bluetooth: hci0: command 0x... tx timeout`.
+4. Scan and pair: `btmgmt find` lists the phone; pair from OcarinaOs (accept on both sides), then pair again and
+   reject on the phone: the second attempt fails and stores no key. `btmgmt unpair` removes the bond.
+5. Input (H36): pair the keyboard and mouse; `evtest` shows their `/dev/input/eventN`; hold a key and switch the
+   keyboard off: `evtest` shows the key release.
+6. Audio (H37): with bluetoothd and PipeWire, play music to the headset (A2DP, SBC and AAC), switch to the headset
+   profile (HFP, mSBC or CVSD) and record from its microphone, switch back; turn the headset off and on: it reconnects
+   and playback continues.
+7. Removal: with the keyboard connected, disable the adapter in the firmware setup or unplug the M.2 card's USB
+   header: `hci0` disappears, the keyboard's node is removed and no key stays held.
+
 ## Not checkable without hardware (summary)
 Intel HWP, AMD CPPC, `intel_idle` tables, real battery and lid behaviour, EC `_Qxx` events, PCI D3hot on igc and r8169 silicon,
 xHCI and virtio resume (not written yet), s2idle and S3 (PWR-6, not written yet), io.weight and io.max on real disks, cpuset
-partitions and memory cgroups under real pressure (CGROUP-2).
+partitions and memory cgroups under real pressure (CGROUP-2), the Bluetooth USB transport and audio (H34, H37).

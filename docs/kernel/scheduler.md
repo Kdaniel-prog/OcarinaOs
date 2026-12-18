@@ -98,7 +98,9 @@ Rules for a lock-free call:
   retain it: no other CPU can free it meanwhile. The teardown (record locks, epoll interests, driver `release`) runs
   under the kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
-  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection),
+  `AF_BLUETOOTH` and `AF_ALG` sockets and `/dev/vhci` (the Linux driver shim's lock,
+  [bluetooth.md](../drivers/bluetooth.md#locking-klock-1)).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
 
 ### Removing the kernel lock (KLOCK-1)
@@ -337,6 +339,8 @@ Take locks in this order; never the reverse.
    reclaim, which only try-locks the others), then the filesystem **volume locks** and last the **block bounce-buffer
    lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
+   The Linux driver shim's **shim lock** (sleeping, `kernel_bridge.c`) also comes after the kernel lock; Linux code holds
+   it while it runs ([linux-driver-compatibility.md](../drivers/linux-driver-compatibility.md#threads-and-the-shim-lock)).
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
