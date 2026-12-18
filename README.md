@@ -37,6 +37,7 @@ flowchart TB
         direction LR
         pe["Windows programs (PE)"]
         elf["Linux programs (ELF)"]
+        macho["macOS programs (Mach-O)"]
     end
     subgraph user["Userspace"]
         direction LR
@@ -49,11 +50,13 @@ flowchart TB
         direction LR
         abi["Linux system call ABI<br/>processes · threads · memory · futex · epoll · VFS · IPC · networking"]
         devices["Device interfaces<br/>DRM/KMS · evdev · ALSA"]
+        macos["macOS personality (early)<br/>Mach-O loader · BSD and Mach traps"]
         drivers["Drivers<br/>GPU · storage · USB · audio · network"]
     end
     hardware["Hardware"]
     pe --> wine --> libs
     elf --> libs
+    macho --> macos
     libs --> mesa
     libs --> abi
     mesa -- "libdrm ioctls" --> devices
@@ -61,12 +64,14 @@ flowchart TB
     desktop --> devices
     abi --> drivers
     devices --> drivers
+    macos --> drivers
     drivers --> hardware
 ```
 
 Wine is not a Windows kernel: it implements the Windows API in userspace on top of the Linux system calls, so the
 kernel's Linux ABI (processes, memory, synchronization, files, ioctls) decides how well Windows programs run too.
-Native GPU drivers for AMD, Intel and NVIDIA are not done yet; today 3D runs on virtual GPUs in QEMU.
+macOS programs go to a small macOS personality in the kernel (Mach-O loader, BSD and Mach traps); today it runs test
+programs only. Native GPU drivers for AMD, Intel and NVIDIA are not done yet; today 3D runs on virtual GPUs in QEMU.
 
 ## The desktop being built
 
