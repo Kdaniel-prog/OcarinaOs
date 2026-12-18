@@ -69,15 +69,19 @@ void process_set_release_hook(personality_t personality, void (*hook)(process_t 
     release_hooks[personality] = hook;
 }
 
-/* A Linux process has already released its address space and points at the kernel page map then. */
-void process_release(process_t *process) {
-    if (release_hooks[process->personality]) release_hooks[process->personality](process);
-    if (process->pagemap != kernel_pagemap) vmm_release_user_pagemap(process->pagemap);
+void process_unpublish(process_t *process) {
     uint64_t flags = spinlock_acquire_save(&identifier_lock);
     process_t **link = &process_buckets[identifier_bucket(process->pid)];
     while (*link && *link != process) link = &(*link)->identifier_next;
     if (*link) *link = process->identifier_next;
     spinlock_release_restore(&identifier_lock, flags);
+}
+
+/* A Linux process has already released its address space and points at the kernel page map then. */
+void process_release(process_t *process) {
+    if (release_hooks[process->personality]) release_hooks[process->personality](process);
+    if (process->pagemap != kernel_pagemap) vmm_release_user_pagemap(process->pagemap);
+    process_unpublish(process);
     kfree(process);
 }
 
@@ -108,7 +112,7 @@ thread_t *thread_find_by_id(uint64_t tid) {
     return thread;
 }
 
-thread_t *thread_create(process_t *process, void (*entry)(void)) {
+thread_t *thread_allocate(process_t *process, void (*entry)(void)) {
     if (!process || !entry) return NULL;
     thread_t *thread = slab_allocate(&thread_cache);
     if (!thread) {
@@ -127,13 +131,17 @@ thread_t *thread_create(process_t *process, void (*entry)(void)) {
     *(uint16_t *)thread->fpu_state = FPU_CONTROL_WORD_DEFAULT;
     *(uint32_t *)(thread->fpu_state + FXSAVE_MXCSR_OFFSET) = MXCSR_DEFAULT;
 
-    thread->tid          = process->threads ? allocate_task_id() : process->pid;
     thread->state        = THREAD_READY;
     thread->kernel_stack = stack_top;
     thread->process      = process;
     sched_initialize_thread(thread);
     sched_prepare_thread_context(thread, stack_top, entry);
+    return thread;
+}
 
+void thread_attach(thread_t *thread) {
+    process_t *process = thread->process;
+    thread->tid = process->threads ? allocate_task_id() : process->pid;
     thread_t **link = &process->threads;
     while (*link) link = &(*link)->process_next;
     *link = thread;
@@ -141,6 +149,11 @@ thread_t *thread_create(process_t *process, void (*entry)(void)) {
     thread->identifier_next = thread_buckets[identifier_bucket(thread->tid)];
     thread_buckets[identifier_bucket(thread->tid)] = thread;
     spinlock_release_restore(&identifier_lock, flags);
+}
+
+thread_t *thread_create(process_t *process, void (*entry)(void)) {
+    thread_t *thread = thread_allocate(process, entry);
+    if (thread) thread_attach(thread);
     return thread;
 }
 

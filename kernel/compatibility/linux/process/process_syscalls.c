@@ -1,4 +1,5 @@
 #include "task.h"
+#include "process_lock.h"
 #include "hal/cpu/msr.h"
 #include "sched/sched.h"
 #include "mm/physical/pmm.h"
@@ -56,7 +57,10 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     child->process->pagemap = child->address_space->pagemap;
     if (flags & CLONE_FILES) { child->files = parent->files; fd_table_retain(child->files); }
     else child->files = fd_table_copy(parent->files);
-    if (flags & CLONE_SIGHAND) { child->signal_handlers = parent->signal_handlers; child->signal_handlers->reference_count++; }
+    if (flags & CLONE_SIGHAND) {
+        child->signal_handlers = parent->signal_handlers;
+        __atomic_add_fetch(&child->signal_handlers->reference_count, 1, __ATOMIC_RELAXED);
+    }
     else child->signal_handlers = signal_handlers_copy(parent->signal_handlers);
     if (!child->files || !child->signal_handlers) return -ENOMEM;
     if (flags & CLONE_CLEAR_SIGHAND) signal_reset_on_exec(child);
@@ -82,10 +86,15 @@ static linux_process_t *child_process_create(linux_process_t *parent, const clon
     if (*error == 0 && (flags & CLONE_NEWCGROUP)) *error = cgroup_namespace_unshare(target);
     if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
     if (*error == 0 && (flags & NAMESPACE_CLONE_FLAGS)) *error = namespace_unshare(target, flags);
-    if (*error == 0) return target;
+    if (*error == 0) {
+        linux_process_publish(target);
+        return target;
+    }
     linux_process_release(target);
     return NULL;
 }
+
+static int vfork_released(void *process) { return ((const linux_process_t *)process)->vfork_done; }
 
 static int64_t do_clone(const clone_request_t *request) {
     uint64_t flags = request->flags, stack = request->stack, tls = request->tls;
@@ -140,7 +149,7 @@ static int64_t do_clone(const clone_request_t *request) {
 
     sched_add_thread(thread);
     while ((flags & CLONE_VFORK) && !target->vfork_done)
-        if (linux_wait_queue_sleep_killable(&target->vfork_waiters) == WAIT_INTERRUPTED) break;
+        if (linux_wait_queue_sleep_killable(&target->vfork_waiters, vfork_released, target) == WAIT_INTERRUPTED) break;
     return tid;
 }
 
@@ -276,6 +285,7 @@ static int64_t sys_exit_group(uint64_t code) { linux_group_exit(WAIT_STATUS_EXIT
 /* ── wait4 / waitid ──────────────────────────────────────────────────── */
 
 static int child_matches(const linux_process_t *self, const linux_process_t *child, int64_t pid) {
+    if (child->reap_pending) return 0;
     if (pid > 0)   return linux_pid(child) == pid;
     if (pid == 0)  return child->process_group == self->process_group;
     if (pid < -1)  return child->process_group == -pid;
@@ -299,14 +309,16 @@ static wait_event_t child_event(const linux_process_t *child, uint64_t options) 
 
 /* The first matching child with something to collect; -ECHILD when none matches, 1 when some match but none is ready. */
 static int find_child_event(linux_process_t *self, int64_t pid, uint64_t options, child_report_t *report) {
-    int matched = 0;
-    for (linux_process_t *child = self->first_child; child; child = child->next_sibling) {
+    int matched = 0, found = 0;
+    process_lock_acquire();
+    for (linux_process_t *child = self->first_child; child && !found; child = child->next_sibling) {
         if (!child_matches(self, child, pid)) continue;
         matched = 1;
         wait_event_t event = child_event(child, options);
-        if (event != WAIT_EVENT_NONE) { *report = (child_report_t){ child, event }; return 0; }
+        if (event != WAIT_EVENT_NONE) { *report = (child_report_t){ child, event }; found = 1; }
     }
-    return matched ? 1 : -ECHILD;
+    process_lock_release();
+    return found ? 0 : matched ? 1 : -ECHILD;
 }
 
 /* The wait(2) status word of a stop is signal << 8 | 0x7f, of a continue 0xffff. */
@@ -342,22 +354,39 @@ static void child_rusage(linux_process_t *child, struct rusage *usage) {
     rusage_fill(usage, &totals, peak > child->children_peak_resident_pages ? peak : child->children_peak_resident_pages);
 }
 
+typedef struct child_search {
+    linux_process_t *self;
+    int64_t          pid;
+    uint64_t         options;
+    child_report_t  *report;
+    int              found;
+} child_search_t;
+
+/* Checked again once the waiter is queued, so a stop or continue that a lock-free kill reports meanwhile is not lost. */
+static int child_search_ready(void *context) {
+    child_search_t *search = context;
+    search->found = find_child_event(search->self, search->pid, search->options, search->report);
+    return search->found <= 0;
+}
+
 static int64_t wait_for_child(int64_t pid, uint64_t options, child_report_t *report) {
-    linux_process_t *self = linux_current_process();
+    child_search_t search = { linux_current_process(), pid, options, report, 0 };
     for (;;) {
-        int found = find_child_event(self, pid, options, report);
-        if (found <= 0) return found;
+        if (child_search_ready(&search)) return search.found;
         if (options & WNOHANG) { *report = (child_report_t){ NULL, WAIT_EVENT_NONE }; return 0; }
-        if (linux_wait_queue_sleep(&self->child_events, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+        int result = linux_wait_queue_sleep_unless(&search.self->child_events, 0, child_search_ready, &search);
+        if (search.found <= 0) return search.found;
+        if (result == WAIT_INTERRUPTED) return -ERESTARTSYS;
     }
 }
 
 /* The event is consumed: a zombie is reaped, a stop or continue is not reported again. */
 static void report_consume(const child_report_t *report) {
-    if (report->event == WAIT_EVENT_STOPPED) {
-        report->child->stop_unreported = 0;
-    } else if (report->event == WAIT_EVENT_CONTINUED) {
-        report->child->continue_unreported = 0;
+    if (report->event == WAIT_EVENT_STOPPED || report->event == WAIT_EVENT_CONTINUED) {
+        process_lock_acquire();
+        if (report->event == WAIT_EVENT_STOPPED) report->child->stop_unreported = 0;
+        else report->child->continue_unreported = 0;
+        process_lock_release();
     } else {
         accounting_child_reaped(linux_current_process(), report->child);
         linux_process_release(report->child);
@@ -478,7 +507,9 @@ static int64_t sys_setpgid(int32_t pid, int32_t group) {
     }
     if (target->session == linux_pid(target)) return -EPERM;
     if (group != pid && !linux_process_group_in_session(group, self->session)) return -EPERM;
+    process_lock_acquire();
     target->process_group = group;
+    process_lock_release();
     return 0;
 }
 
@@ -492,7 +523,9 @@ static int64_t sys_getpgrp(void) { return linux_current_process()->process_group
 static int64_t sys_setsid(void) {
     linux_process_t *self = linux_current_process();
     if (self->process_group == linux_pid(self)) return -EPERM;
+    process_lock_acquire();
     self->session = self->process_group = linux_pid(self);
+    process_lock_release();
     terminal_process_session_started(self);
     return self->session;
 }

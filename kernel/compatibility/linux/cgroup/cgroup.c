@@ -375,13 +375,15 @@ int cgroup_freeze_pending(const linux_thread_t *thread) {
     return thread->process->cgroup->freezing || (owner && owner != thread);
 }
 
+static int freeze_lifted(void *thread) { return !cgroup_freeze_pending(thread); }
+
 void cgroup_freeze_park(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
     while (cgroup_freeze_pending(thread) && !signal_fatal_pending(thread)) {
         cgroup_t *cgroup = process->cgroup;
         cgroup_get(cgroup);
         parked_adjust(cgroup, 1);
-        linux_wait_queue_sleep_killable(&cgroup->freeze_waiters);
+        linux_wait_queue_sleep_killable(&cgroup->freeze_waiters, freeze_lifted, thread);
         parked_adjust(cgroup, -1);
         cgroup_put(cgroup);
     }

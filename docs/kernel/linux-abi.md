@@ -319,6 +319,7 @@ stack or the alternate stack. A blocked syscall returns `-EINTR`. It is restarte
 the call returned `-ERESTARTSYS` on the syscall path (`frame->vector` holds the syscall number, Linux `orig_ax`;
 `rt_sigreturn` sets it to -1, so a restored `-ERESTARTSYS` is never restarted). CPU faults in user mode become SIGSEGV (`SEGV_MAPERR`/`SEGV_ACCERR`), SIGBUS, SIGFPE,
 SIGILL or SIGTRAP through `idt_set_exception_hook`.
+Signal state is guarded by the process lock, so every signal call runs without the kernel lock ([scheduler.md](scheduler.md#process-lock)).
 
 ## vDSO
 Every Linux process gets `linux-vdso.so.1` (`kernel/compatibility/linux/vdso/`), like Linux: glibc and musl find it
@@ -591,7 +592,9 @@ dropped from it; fd `-1` makes a new file, a signalfd's fd gets the new mask, an
 (`signal_dequeue`, the same code signal delivery uses), waits only for the first record and gives `EINVAL` below 128 bytes.
 Like Linux, readiness belongs to the process that reads or polls: each signalfd sits on the list of the last process that
 did (`linux_process_t.signalfds`), and `signal_send_thread`/`signal_send_process` wake only that process's signalfds whose
-mask holds the signal (`signalfd_notify`). The list is emptied when the process is freed. Checked by `OCARINA-ABI-SIGNALFD`.
+mask holds the signal (`signalfd_notify`). The list is emptied when the process is freed. The lists change under the
+process lock and the files are `lock_free`; a released signalfd leaves the deferred wake-up list before it is freed.
+Checked by `OCARINA-ABI-SIGNALFD`.
 
 ## memfd seals
 `fcntl` `F_ADD_SEALS` (1033) and `F_GET_SEALS` (1034) work on memfds (`VNODE_FLAG_SEALABLE`, seals in `vnode_t.seals`),

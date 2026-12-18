@@ -155,6 +155,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/linux/system/log/kmsg.c \
             kernel/compatibility/linux/system/reboot/reboot_syscalls.c \
             kernel/compatibility/linux/process/task.c \
+            kernel/compatibility/linux/process/process_lock.c \
             kernel/compatibility/linux/system/time/time.c \
             kernel/compatibility/linux/vdso/vdso.c \
             kernel/compatibility/linux/process/scheduler_syscalls.c \

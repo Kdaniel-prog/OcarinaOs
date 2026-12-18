@@ -110,11 +110,11 @@ int linux_wait_queue_sleep_unless(linux_wait_queue_t *queue, uint64_t deadline_t
     return entry->woken ? WAIT_WOKEN : result;
 }
 
-int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue) {
+int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue, int (*ready)(void *context), void *context) {
     linux_thread_t *self = linux_current_thread();
     linux_wait_entry_t *entry = queue_current_thread(queue);
     __atomic_store_n(&self->sleeping, 1, __ATOMIC_SEQ_CST);
-    if (!signal_fatal_pending(self)) sched_block_current(0);
+    if (!signal_fatal_pending(self) && !ready(context)) sched_block_current(0);
     __atomic_store_n(&self->sleeping, 0, __ATOMIC_RELEASE);
     linux_wait_queue_remove(queue, entry);
     return signal_fatal_pending(self) ? WAIT_INTERRUPTED : WAIT_WOKEN;

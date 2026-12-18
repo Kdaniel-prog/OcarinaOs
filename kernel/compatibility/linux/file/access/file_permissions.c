@@ -112,13 +112,10 @@ int linux_access_credentials_begin(credentials_t **saved) {
     override->fsgid = override->gid;
     if (!(override->securebits & SECBIT_NO_SETUID_FIXUP))
         override->effective = override->uid == 0 ? override->permitted : 0;
-    *saved = thread->credentials;
-    thread->credentials = override;
+    *saved = linux_thread_credentials_swap(thread, override);
     return 0;
 }
 
 void linux_access_credentials_end(credentials_t *saved) {
-    linux_thread_t *thread = linux_current_thread();
-    credentials_put(thread->credentials);
-    thread->credentials = saved;
+    credentials_put(linux_thread_credentials_swap(linux_current_thread(), saved));
 }

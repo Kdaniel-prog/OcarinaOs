@@ -1517,6 +1517,135 @@ static void test_memory_races(void) {
     report("MEMORY-RACES", mappings_intact && seals && !atomic_load(&memory_failures), detail);
 }
 
+/* ── kill, tgkill, sigqueue and sigaction run without the kernel lock: the process lock covers signal state ── */
+
+#define SIGNAL_ROUNDS            2000
+#define STOP_CONTINUE_CHILDREN   40
+#define STOP_CONTINUE_REPORTS    4    /* stopped, continued, killed, and one spare */
+#define AUTOREAP_CHILDREN        32
+#define SIGNAL_DRAIN_STEPS       500
+#define SIGNAL_DRAIN_NANOSECONDS 2000000L
+
+static atomic_long signals_sent;
+static atomic_long signals_handled;
+static atomic_long signal_send_failures;
+static atomic_int  signal_senders_done;
+static atomic_int  signal_receiver_ready;
+static pid_t       signal_receiver_tid;
+
+static void count_signal(int signal) { (void)signal; atomic_fetch_add(&signals_handled, 1); }
+static void ignore_quietly(int signal) { (void)signal; }
+
+static void signal_set_change(int how) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN);
+    sigaddset(&set, SIGUSR2);
+    pthread_sigmask(how, &set, NULL);
+}
+
+/* The only thread that takes the test signals; it runs until every queued one has reached its handler or time is up. */
+static void *signal_receiver_run(void *argument) {
+    (void)argument;
+    signal_receiver_tid = (pid_t)syscall(SYS_gettid);
+    signal_set_change(SIG_UNBLOCK);
+    atomic_store(&signal_receiver_ready, 1);
+    while (atomic_load(&signal_senders_done) < WORKER_COUNT) sleep_nanoseconds(SIGNAL_DRAIN_NANOSECONDS);
+    for (int step = 0; step < SIGNAL_DRAIN_STEPS && atomic_load(&signals_handled) < atomic_load(&signals_sent); step++)
+        sleep_nanoseconds(SIGNAL_DRAIN_NANOSECONDS);
+    signal_set_change(SIG_BLOCK);
+    return NULL;
+}
+
+/* Real-time signals queue every instance, so each one sent must be handled once; a full queue is retried. */
+static int realtime_signal_send(int index, int round) {
+    if (index % 2) return (int)syscall(SYS_tgkill, getpid(), signal_receiver_tid, SIGRTMIN);
+    union sigval value = { .sival_int = round };
+    return sigqueue(getpid(), SIGRTMIN, value);
+}
+
+static void *signal_sender_run(void *argument) {
+    int index = (int)(intptr_t)argument;
+    for (int round = 0; round < SIGNAL_ROUNDS; round++) {
+        int result;
+        while ((result = realtime_signal_send(index, round)) < 0 && errno == EAGAIN) sched_yield();
+        atomic_fetch_add(result < 0 ? &signal_send_failures : &signals_sent, 1);
+        kill(getpid(), SIGUSR2);
+    }
+    atomic_fetch_add(&signal_senders_done, 1);
+    return NULL;
+}
+
+/* SIGUSR2 flips between ignored and handled, never the default action, which would end the test. */
+static void *signal_action_toggler(void *argument) {
+    (void)argument;
+    struct sigaction handled = { .sa_handler = ignore_quietly }, ignored = { .sa_handler = SIG_IGN };
+    for (int round = 0; atomic_load(&signal_senders_done) < WORKER_COUNT; round++)
+        sigaction(SIGUSR2, round % 2 ? &handled : &ignored, NULL);
+    sigaction(SIGUSR2, &ignored, NULL);
+    return NULL;
+}
+
+static void *child_signaller(void *argument) {
+    pid_t child = (pid_t)(intptr_t)argument;
+    kill(child, SIGSTOP);
+    kill(child, SIGCONT);
+    kill(child, SIGKILL);
+    return NULL;
+}
+
+/* Another thread stops, continues and kills the child while this one collects each change with waitpid. */
+static int stop_continue_child_reaped(void) {
+    pid_t child = fork();
+    if (child == 0) for (;;) pause();
+    if (child < 0) return 0;
+    pthread_t signaller;
+    pthread_create(&signaller, NULL, child_signaller, (void *)(intptr_t)child);
+    int status = 0, reaped = 0;
+    for (int report_index = 0; report_index < STOP_CONTINUE_REPORTS && !reaped; report_index++) {
+        if (waitpid(child, &status, WUNTRACED | WCONTINUED) != child) break;
+        reaped = WIFSIGNALED(status) || WIFEXITED(status);
+    }
+    pthread_join(signaller, NULL);
+    return reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+}
+
+/* With SIGCHLD ignored, exited children are reaped at once and wait fails with ECHILD once none is left (POSIX). */
+static int autoreap_intact(void) {
+    pid_t parent = fork();
+    if (parent == 0) {
+        signal(SIGCHLD, SIG_IGN);
+        for (int index = 0; index < AUTOREAP_CHILDREN; index++) if (fork() == 0) _exit(0);
+        _exit(wait(NULL) == -1 && errno == ECHILD ? 0 : 1);
+    }
+    int status;
+    return parent > 0 && waitpid(parent, &status, 0) == parent && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void test_signal_races(void) {
+    struct sigaction counted = { .sa_handler = count_signal }, ignored = { .sa_handler = SIG_IGN };
+    sigaction(SIGRTMIN, &counted, NULL);
+    sigaction(SIGUSR2, &ignored, NULL);
+    signal_set_change(SIG_BLOCK);
+    pthread_t receiver, toggler, senders[WORKER_COUNT];
+    pthread_create(&receiver, NULL, signal_receiver_run, NULL);
+    while (!atomic_load(&signal_receiver_ready)) sched_yield();
+    pthread_create(&toggler, NULL, signal_action_toggler, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&senders[index], NULL, signal_sender_run, (void *)(intptr_t)index);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(senders[index], NULL);
+    pthread_join(toggler, NULL);
+    pthread_join(receiver, NULL);
+    int stops_reaped = 0;
+    for (int child = 0; child < STOP_CONTINUE_CHILDREN; child++) stops_reaped += stop_continue_child_reaped();
+    int autoreaped = autoreap_intact();
+    long sent = atomic_load(&signals_sent), handled = atomic_load(&signals_handled);
+    char detail[320];
+    snprintf(detail, sizeof(detail), "%d threads sent %ld real-time signals with tgkill and sigqueue, %ld handled, while sigaction "
+             "flipped SIGUSR2; %d of %d children stopped, continued and killed from another thread were reaped; "
+             "SIGCHLD ignored reaps %s", WORKER_COUNT, sent, handled, stops_reaped, STOP_CONTINUE_CHILDREN, autoreaped ? "yes" : "no");
+    report("SIGNAL-RACES", sent == handled && stops_reaped == STOP_CONTINUE_CHILDREN && autoreaped && !atomic_load(&signal_send_failures), detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1529,6 +1658,7 @@ int main(int argc, char **argv) {
     test_inet_races();
     test_vfs_races();
     test_memory_races();
+    test_signal_races();
     test_affinity();
     test_nice();
     test_sleep();

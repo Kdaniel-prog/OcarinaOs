@@ -28,7 +28,9 @@ static const uint16_t lock_free_syscalls[] = {
     10,  /* mprotect */
     11,  /* munmap */
     12,  /* brk */
+    13,  /* rt_sigaction */
     14,  /* rt_sigprocmask */
+    15,  /* rt_sigreturn */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */
@@ -40,12 +42,14 @@ static const uint16_t lock_free_syscalls[] = {
     28,  /* madvise */
     32,  /* dup */
     33,  /* dup2 */
+    34,  /* pause */
     35,  /* nanosleep */
     39,  /* getpid */
     44,  /* sendto */
     45,  /* recvfrom */
     46,  /* sendmsg */
     47,  /* recvmsg */
+    62,  /* kill */
     79,  /* getcwd */
     85,  /* creat */
     89,  /* readlink */
@@ -60,9 +64,13 @@ static const uint16_t lock_free_syscalls[] = {
     118, /* getresuid */
     120, /* getresgid */
     127, /* rt_sigpending */
+    128, /* rt_sigtimedwait */
+    129, /* rt_sigqueueinfo */
+    130, /* rt_sigsuspend */
     131, /* sigaltstack */
     158, /* arch_prctl */
     186, /* gettid */
+    200, /* tkill */
     201, /* time */
     202, /* futex */
     213, /* epoll_create */
@@ -71,6 +79,7 @@ static const uint16_t lock_free_syscalls[] = {
     229, /* clock_getres */
     230, /* clock_nanosleep */
     232, /* epoll_wait */
+    234, /* tgkill */
     257, /* openat */
     262, /* newfstatat */
     267, /* readlinkat */
@@ -78,11 +87,14 @@ static const uint16_t lock_free_syscalls[] = {
     271, /* ppoll */
     273, /* set_robust_list */
     281, /* epoll_pwait */
+    282, /* signalfd */
     284, /* eventfd */
+    289, /* signalfd4 */
     290, /* eventfd2 */
     291, /* epoll_create1 */
     292, /* dup3 */
     293, /* pipe2 */
+    297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
     307, /* sendmmsg */
     309, /* getcpu */

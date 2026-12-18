@@ -45,11 +45,9 @@ int signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size) {
     uint64_t mask;
     if (get_user(mask, mask_address) < 0) return -EFAULT;
     linux_thread_t *self = linux_current_thread();
-    kernel_lock_acquire();   /* signal senders pick a thread by its mask under the kernel lock */
     self->saved_blocked_signals = self->blocked_signals;
     self->restore_saved_mask    = 1;
-    self->blocked_signals = mask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-    kernel_lock_release();
+    signal_mask_set(self, mask);
     return 0;
 }
 
@@ -57,10 +55,8 @@ int signal_mask_apply_temporary(uint64_t mask_address, uint64_t mask_size) {
 void signal_mask_finish_temporary(int64_t result) {
     linux_thread_t *self = linux_current_thread();
     if (!self->restore_saved_mask || result == -EINTR) return;
-    kernel_lock_acquire();
-    self->blocked_signals    = self->saved_blocked_signals;
+    signal_mask_set(self, self->saved_blocked_signals);
     self->restore_saved_mask = 0;
-    kernel_lock_release();
 }
 
 /* ── poll ────────────────────────────────────────────────────────────── */

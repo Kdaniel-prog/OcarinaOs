@@ -1,4 +1,5 @@
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "compatibility/linux/io_uring/io_uring.h"
 #include "compatibility/linux/vdso/vdso.h"
 #include "hal/cpu/msr.h"
@@ -102,11 +103,18 @@ static void release_fpu_and_tls(void) {
 }
 
 static void kill_other_threads(linux_process_t *process, thread_t *self) {
+    process_lock_acquire();
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
         if (thread == self || thread->state == THREAD_DEAD) continue;
         thread->linux_thread->killed = 1;
         linux_thread_kick(thread);
     }
+    process_lock_release();
+}
+
+static int other_threads_released(void *context) {
+    const thread_t *self = context;
+    return self->process->threads == self && !self->process_next;
 }
 
 /* execve in a multi-threaded process (Linux de_thread): the others are killed, then freed by the reaper; a second exec fails. */
@@ -116,8 +124,11 @@ static int stop_other_threads(linux_process_t *process) {
     process->exec_in_progress = 1;
     kill_other_threads(process, self->thread);
     int result = 0;
-    while (process->process->threads != self->thread || self->thread->process_next) {
-        if (linux_wait_queue_sleep_killable(&process->thread_released) == WAIT_INTERRUPTED) { result = -EAGAIN; break; }
+    while (!other_threads_released(self->thread)) {
+        if (linux_wait_queue_sleep_killable(&process->thread_released, other_threads_released, self->thread) == WAIT_INTERRUPTED) {
+            result = -EAGAIN;
+            break;
+        }
     }
     process->exec_in_progress = 0;
     return result;

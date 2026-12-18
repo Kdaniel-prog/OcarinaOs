@@ -59,20 +59,21 @@ read is an emulated device access that takes QEMU's own global lock.
 
 | Calls | Their own locking |
 |-------|-------------------|
-| `clock_gettime`, `clock_getres`, `gettimeofday`, `time` | `clock_lock` (a leaf spinlock in `system/time.c`) guards the NTP state and the time zone; `adjtimex`, `clock_settime` and `settimeofday` change them under it. `CLOCK_PROCESS_CPUTIME_ID` walks the thread list, so it takes the kernel lock |
+| `clock_gettime`, `clock_getres`, `gettimeofday`, `time` | `clock_lock` (a leaf spinlock in `system/time.c`) guards the NTP state and the time zone; `adjtimex`, `clock_settime` and `settimeofday` change them under it. `CLOCK_PROCESS_CPUTIME_ID` walks the thread list under the process lock |
 | `getpid`, `gettid`, `getcpu` | read the caller's own process and thread |
 | `sched_yield` | the run queue locks |
 | `nanosleep`, `clock_nanosleep` | none: the sleep publishes `sleeping` first ("Kicking a thread") |
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the kernel lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
-| `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set under the kernel lock |
+| `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set with `signal_mask_set` ("Process lock") |
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 | `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
 | `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup |
 | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `arch_prctl`, `set_tid_address`, `getpgrp`, `umask`, `getrandom` | none: the calling thread's own credentials, FS and GS base and clear-tid address; `umask` is an atomic exchange; the random generator has its pool lock |
 | `pipe`, `pipe2`, `eventfd`, `eventfd2`, `epoll_create`, `epoll_create1` | the new file is installed with `fd_install_current`, which holds the descriptor table by a reference (`OCARINA-SCHED-CREATE-SCALING`) |
-| `rt_sigprocmask`, `rt_sigpending`, `sigaltstack` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the kernel lock (Linux `retarget_shared_pending`) |
+| `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
+| `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigaction`, `rt_sigtimedwait`, `signalfd`, `signalfd4` | the process lock ("Process lock"): the target lookup and the send share one hold of it; user copies run before or after it. signalfd files are `lock_free` |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -106,6 +107,38 @@ Rules for a lock-free call:
   sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, AF_UNIX sockets (a mutex per connection).
   Every other file takes the kernel lock in the lookup, until its stage converts it.
 
+### Process lock
+`kernel/compatibility/linux/process/process_lock.c` is one recursive sleeping mutex for the Linux personality, where
+Linux has `tasklist_lock` and a `siglock` per process. It guards:
+- the process table, the parent and child tree, process groups and sessions, `zombie`, `live_threads` and the process
+  reference count;
+- each process's thread list (`thread_attach`, `thread_destroy`) and the life of what the PID and TID lookups return: a
+  thread or process leaves the lookup under the lock, so a sender that found it under the lock may use it until it
+  unlocks;
+- signal state: pending sets and queues, handler tables, group stop and job-control flags, signalfd lists;
+- each thread's credentials pointer: `linux_thread_credentials_swap` replaces it under the lock, and the caller drops
+  the old reference afterwards.
+
+Rules:
+- Nothing under it copies user memory or takes the address-space, network, VFS or volume locks. `kmalloc` never
+  reclaims, so it may allocate.
+- Teardown that needs those locks runs after the outermost unlock. A process whose last reference goes under the lock
+  is queued and freed by `process_lock_release` (`linux_process_destroy`). A zombie nobody waits for (SIGCHLD ignored,
+  `SA_NOCLDWAIT`, no parent) is marked `reap_pending`, which wait4 skips, and its exiting thread reaps it after
+  unlocking (`reap_queued`).
+- `linux_process_publish` puts a process in the lookup, the table and the tree only once its handlers, files and
+  address space are set up. `thread_allocate` and `thread_attach` split `thread_create`, so a thread joins the list
+  only once its Linux state is set.
+- Only the thread itself writes its blocked mask, with `signal_mask_set`: an atomic store, then the process-wide
+  signals it newly blocks are retargeted under the lock.
+- A sleeper whose waker may run without the kernel lock checks its condition once queued:
+  `linux_wait_queue_sleep_killable` takes a `ready` predicate (group stop, vfork, execve, cgroup freeze), and wait4
+  uses `linux_wait_queue_sleep_unless`.
+- The per-user counts behind RLIMIT_NPROC and RLIMIT_SIGPENDING (`user_counts.c`) have their own spinlock.
+
+One lock serialises every signal sender. Splitting it into a per-process signal lock and a table lock, as Linux does,
+is ticket PROCESS-LOCK.
+
 ### Removing the kernel lock (KLOCK-1)
 Each stage moves a group of calls to their own locks, keeps `make test` green and extends the scaling check:
 1. ✅ Dispatch per call, lock-free time and identity calls, `clock_lock`, the step-10 scaling check.
@@ -136,12 +169,16 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
 8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
    fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
-9. Signals: a lock per process for actions, masks and pending sets (`sigaction`, `kill`), delivery on the way back
-   to user mode, temporary masks in `ppoll` and `epoll_pwait`, `CLOCK_PROCESS_CPUTIME_ID`. Done first:
-   `rt_sigprocmask`, `rt_sigpending` and `sigaltstack` without the kernel lock (`OCARINA-SCHED-SIGMASK-SCALING`).
-10. Processes: fork and clone, execve, exit and wait, the process table, credentials and rlimits, futex priority
-    inheritance, then the remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the
-    caller's own thread, and descriptor-creating calls (table above).
+9. Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
+   (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
+   `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
+   with `tgkill` and `sigqueue` while `sigaction` flips the action, stops, continues and kills children from one thread
+   while another collects them with `waitpid`, and checks that ignored SIGCHLD reaps at once. Left: delivery on the way
+   back to user mode, which still takes the kernel lock around the process lock.
+10. Processes: fork and clone, execve, exit and wait, credentials and rlimits, futex priority inheritance, then the
+    remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
+    descriptor-creating calls (table above). The process table, the tree, the thread lists and the credentials
+    pointers already change under the process lock, so these calls can leave the kernel lock one by one.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path.
     Then the kernel lock is deleted.
 
@@ -361,10 +398,11 @@ Take locks in this order; never the reverse.
 1. **Kernel lock** (sleeping; thread context only; never inside a spinlock or an interrupt handler).
    Then an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
-   `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the **swap
-   lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
+   `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
+   **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one.
-2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash).
+2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash,
+   `counts_lock` for the per-user counts).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU).

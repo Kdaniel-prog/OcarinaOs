@@ -32,10 +32,14 @@ Linux personality, `kernel/compatibility/linux`. Tickets: PROC-2, PROC-3, PROC-5
 ## Signals and job control (`signal.c`)
 
 - Group stop: `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` (unless caught or ignored) stop every thread of the
-  process. The state lives in `linux_process_t` (`stopped`, `stop_signal`, `stop_reported`). `SIGCONT` continues at
+  process. The state lives in `linux_process_t` (`stopped`, `stop_signal`, `stop_unreported`, `continue_unreported`)
+  and changes under the process lock ([scheduler.md](scheduler.md#process-lock)). `SIGCONT` continues at
   send time (Linux), even when blocked or ignored; stopping signals drop a pending `SIGCONT` and the other way round.
 - `wait4` and `waitid` report `WUNTRACED` (stopped) and `WCONTINUED` (continued) children; the parent gets `SIGCHLD`
   with `CLD_STOPPED` / `CLD_CONTINUED` unless it uses `SA_NOCLDSTOP`.
+- A child that exits while its parent ignores `SIGCHLD` or set `SA_NOCLDWAIT` is reaped by its own exiting thread:
+  it is marked `reap_pending` under the process lock, so `wait4` skips it and fails with `ECHILD` once no other child
+  is left, and it is released after the lock is dropped.
 - A sleeping call that a stop interrupts (`-EINTR` with a stop) is restarted after `SIGCONT` (`RESTART_AFTER_STOP`).
   `nanosleep` restarts with the full timeout instead of the remainder.
 - An orphaned process group (no member's parent is in another group of the same session) that contains a stopped
