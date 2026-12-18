@@ -42,6 +42,7 @@ flowchart TB
     subgraph user["Userspace"]
         direction LR
         wine["Wine: Win32 in userspace<br/>DXVK / VKD3D: DirectX to Vulkan"]
+        darling["Darling (planned)<br/>Mach-O loader · Darwin libraries<br/>darlingserver: Mach IPC"]
         libs["glibc · SDL"]
         mesa["Mesa: Vulkan and OpenGL<br/>libdrm"]
         desktop["Ocarina desktop<br/>Wayland compositor · setup · shell"]
@@ -50,13 +51,12 @@ flowchart TB
         direction LR
         abi["Linux system call ABI<br/>processes · threads · memory · futex · epoll · VFS · IPC · networking"]
         devices["Device interfaces<br/>DRM/KMS · evdev · ALSA"]
-        macos["macOS personality (early)<br/>Mach-O loader · BSD and Mach traps"]
         drivers["Drivers<br/>GPU · storage · USB · audio · network"]
     end
     hardware["Hardware"]
     pe --> wine --> libs
     elf --> libs
-    macho --> macos
+    macho -.-> darling -.-> abi
     libs --> mesa
     libs --> abi
     mesa -- "libdrm ioctls" --> devices
@@ -64,14 +64,13 @@ flowchart TB
     desktop --> devices
     abi --> drivers
     devices --> drivers
-    macos --> drivers
     drivers --> hardware
 ```
 
 Wine is not a Windows kernel: it implements the Windows API in userspace on top of the Linux system calls, so the
 kernel's Linux ABI (processes, memory, synchronization, files, ioctls) decides how well Windows programs run too.
-macOS programs go to a small macOS personality in the kernel (Mach-O loader, BSD and Mach traps); today it runs test
-programs only. Native GPU drivers for AMD, Intel and NVIDIA are not done yet; today 3D runs on virtual GPUs in QEMU.
+macOS programs are planned the same way: Darling loads Mach-O binaries and provides the Darwin libraries in userspace,
+its `darlingserver` emulates Mach IPC, and everything runs on the Linux system calls (dashed: not there yet). Native GPU drivers for AMD, Intel and NVIDIA are not done yet; today 3D runs on virtual GPUs in QEMU.
 
 ## The desktop being built
 
