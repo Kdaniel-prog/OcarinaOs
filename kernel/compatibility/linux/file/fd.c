@@ -392,11 +392,16 @@ open_file_t *fd_get_reference(fd_table_t *table, int fd) {
     return file;
 }
 
-open_file_t *fd_get_call_reference(int fd) {
+open_file_t *fd_get_current_reference(int fd) {
     linux_process_t *process = linux_current_process();
     uint64_t flags = spinlock_acquire_save(&process->files_lock);
     open_file_t *file = fd_get_reference(process->files, fd);
     spinlock_release_restore(&process->files_lock, flags);
+    return file;
+}
+
+open_file_t *fd_get_call_reference(int fd) {
+    open_file_t *file = fd_get_current_reference(fd);
     if (file && !file->operations->lock_free) kernel_lock_acquire();
     return file;
 }

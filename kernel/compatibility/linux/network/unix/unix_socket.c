@@ -45,9 +45,47 @@ unix_sock_t *unix_sock_alloc(void) {
     return socket;
 }
 
+int unix_connection_pair(unix_sock_t *first, unix_sock_t *second) {
+    unix_connection_t *connection = kmalloc(sizeof(unix_connection_t));
+    if (!connection) return -ENOMEM;
+    *connection = (unix_connection_t){ .mutex = SLEEP_LOCK_INITIALIZER, .reference_count = 2 };
+    first->connection = second->connection = connection;
+    first->peer  = second;
+    second->peer = first;
+    __atomic_store_n(&first->state, SOCK_ST_CONNECTED, __ATOMIC_RELEASE);
+    __atomic_store_n(&second->state, SOCK_ST_CONNECTED, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void unix_sock_lock(unix_sock_t *socket) {
+    if (socket->connection) sleep_lock_acquire(&socket->connection->mutex);
+}
+
+void unix_sock_unlock(unix_sock_t *socket) {
+    if (socket->connection) sleep_lock_release(&socket->connection->mutex);
+}
+
+sock_state_t unix_sock_state(const unix_sock_t *socket) { return __atomic_load_n(&socket->state, __ATOMIC_ACQUIRE); }
+
+void unix_sock_detach(unix_sock_t *socket) {
+    unix_sock_lock(socket);
+    unix_sock_t *peer = socket->peer;
+    if (peer) {
+        peer->peer = NULL;
+        socket->peer = NULL;
+        __atomic_store_n(&peer->state, SOCK_ST_DISCONNECTED, __ATOMIC_RELEASE);
+        unix_sock_wake(peer, POLLIN | POLLHUP | POLLERR);
+    }
+    unix_sock_unlock(socket);
+}
+
+/* The end is detached first, so its peer no longer reaches it; the files still queued on it are closed. */
 void unix_sock_free(unix_sock_t *socket) {
     if (!socket) return;
     while (socket->passed_count) open_file_release(unix_passed_take(socket));
+    linux_wait_queue_destroy(&socket->queue);
+    unix_connection_t *connection = socket->connection;
+    if (connection && !__atomic_sub_fetch(&connection->reference_count, 1, __ATOMIC_ACQ_REL)) kfree(connection);
     uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
     if (socket->bound_vnode) bound_socket_remove(socket);
     if (socket->previous_socket) socket->previous_socket->next_socket = socket->next_socket;
@@ -94,6 +132,7 @@ void unix_sock_wake(unix_sock_t *socket, int events) {
     linux_wait_queue_wake(&socket->queue, events);
 }
 
+/* The ring calls below run under the connection mutex. */
 int unix_rx_push(unix_sock_t *socket, const uint8_t *data, uint32_t length) {
     uint32_t written = 0;
     while (written < length) {
@@ -143,7 +182,3 @@ struct open_file *unix_passed_take(unix_sock_t *socket) {
     return file;
 }
 
-void unix_passed_discard(unix_sock_t *socket) {
-    for (int count = unix_passed_ready(socket, socket->received_total); count; count--)
-        open_file_release(unix_passed_take(socket));
-}

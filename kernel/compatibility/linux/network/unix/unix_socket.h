@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "compatibility/linux/process/wait.h"
 #include "compatibility/linux/linux_uapi.h"
+#include "lib/locks/sleep_lock.h"
 
 #define UNIX_PATH_MAX    108
 #define UNIX_BUF_SZ      4096
@@ -26,8 +27,16 @@ typedef struct {
     uint64_t          message_end;      /* stream position just past that message */
 } unix_passed_file_t;
 
+/* Shared by both ends; its mutex guards the rings, peers, passed files and disconnect (linux-abi.md, "Sockets"). */
+typedef struct unix_connection {
+    sleep_lock_t mutex;
+    int          reference_count;   /* one per end */
+} unix_connection_t;
+
 typedef struct unix_sock {
-    sock_state_t  state;
+    sock_state_t  state;                /* read without a lock: connection is set before it becomes connected */
+    unix_connection_t *connection;      /* NULL until connected */
+    sleep_lock_t  receive_mutex;        /* keeps a receive's peek, copy-out and consume together */
     char          path[UNIX_PATH_MAX];  /* bound path (listeners) */
     struct vnode *bound_vnode;          /* socket file created by bind (referenced), NULL for abstract names */
     struct unix_sock *bound_next;       /* chain in the socket-file hash table (unix_socket.c) */
@@ -75,8 +84,15 @@ uint32_t unix_receive_limit(const unix_sock_t *socket, uint32_t length);
 int      unix_passed_ready(const unix_sock_t *socket, uint64_t read_end);
 /* Dequeues the oldest passed file; the caller owns its reference. */
 struct open_file *unix_passed_take(unix_sock_t *socket);
-/* Closes the files of the first message once a read consumed it without taking them (no control buffer). */
-void     unix_passed_discard(unix_sock_t *socket);
+
+/* Connects two fresh endpoints through one new connection; -ENOMEM without memory. */
+int  unix_connection_pair(unix_sock_t *first, unix_sock_t *second);
+/* The connection mutex; no-ops for a socket that never connected. */
+void unix_sock_lock(unix_sock_t *socket);
+void unix_sock_unlock(unix_sock_t *socket);
+sock_state_t unix_sock_state(const unix_sock_t *socket);
+/* Under the connection mutex, the peer loses this end and is woken (release and pending accepts). */
+void unix_sock_detach(unix_sock_t *socket);
 
 /* Wakes the endpoint's waiters. */
 void unix_sock_wake(unix_sock_t *socket, int events);

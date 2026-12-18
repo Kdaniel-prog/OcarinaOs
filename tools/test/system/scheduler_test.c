@@ -16,6 +16,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -221,6 +222,13 @@ static void call_pipe_round_trip(uint32_t *word) {
     if (write((int)(*word >> 16) - 1, &byte, 1) == 1) (void)!read((int)(*word & 0xFFFF) - 1, &byte, 1);
 }
 
+static void call_unix_round_trip(uint32_t *word) {
+    int ends[2];
+    if (!*word && socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0) *word = (uint32_t)(ends[0] + 1) | (uint32_t)(ends[1] + 1) << 16;
+    char byte = 0;
+    if (send((int)(*word >> 16) - 1, &byte, 1, 0) == 1) (void)!recv((int)(*word & 0xFFFF) - 1, &byte, 1, 0);
+}
+
 /* A level-triggered epoll on an eventfd that stays readable: every epoll_wait reports it. */
 static void call_epoll_wait_ready(uint32_t *word) {
     if (!*word) {
@@ -239,6 +247,7 @@ static void test_syscall_scaling(void) {
     scaling_check("EVENTFD-SCALING", "eventfd write and read", call_eventfd_round_trip);
     scaling_check("PIPE-SCALING", "pipe write and read", call_pipe_round_trip);
     scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready);
+    scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
@@ -997,12 +1006,97 @@ static int epoll_waiters_woken(void) {
     return atomic_load(&epoll_wakes_seen) > 0;
 }
 
+#define UNIX_STREAM_BYTES (256 * 1024)
+#define UNIX_PIECE_MAXIMUM 3000
+
+static int unix_stream_ends[2];
+
+/* Pieces of changing sizes, so sends and receives split the counting pattern at different places. */
+static void *unix_stream_writer(void *argument) {
+    (void)argument;
+    uint8_t piece[UNIX_PIECE_MAXIMUM];
+    for (int sent = 0, size = 1; sent < UNIX_STREAM_BYTES; size = size % UNIX_PIECE_MAXIMUM + 7) {
+        int length = size < UNIX_STREAM_BYTES - sent ? size : UNIX_STREAM_BYTES - sent;
+        for (int index = 0; index < length; index++) piece[index] = (uint8_t)(sent + index);
+        ssize_t written = send(unix_stream_ends[0], piece, (size_t)length, 0);
+        if (written <= 0) return NULL;
+        sent += (int)written;
+    }
+    return NULL;
+}
+
+static int unix_stream_intact(void) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, unix_stream_ends) < 0) return 0;
+    pthread_t writer;
+    pthread_create(&writer, NULL, unix_stream_writer, NULL);
+    uint8_t piece[UNIX_PIECE_MAXIMUM];
+    int received = 0, intact = 1;
+    for (int size = 5; received < UNIX_STREAM_BYTES && intact; size = size % UNIX_PIECE_MAXIMUM + 11) {
+        ssize_t length = recv(unix_stream_ends[1], piece, (size_t)size, 0);
+        if (length <= 0) { intact = 0; break; }
+        for (ssize_t index = 0; index < length; index++) if (piece[index] != (uint8_t)(received + index)) intact = 0;
+        received += (int)length;
+    }
+    pthread_join(writer, NULL);
+    close(unix_stream_ends[0]);
+    close(unix_stream_ends[1]);
+    return intact;
+}
+
+static void *unix_blocked_receiver(void *argument) {
+    char byte;
+    *(ssize_t *)argument = recv(unix_stream_ends[1], &byte, 1, 0);
+    return NULL;
+}
+
+/* A receive blocked on an empty socket ends with end of file when the other end closes. */
+static int unix_hangup_wakes_receiver(void) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, unix_stream_ends) < 0) return 0;
+    ssize_t result = -2;
+    pthread_t receiver;
+    pthread_create(&receiver, NULL, unix_blocked_receiver, &result);
+    usleep(20000);
+    close(unix_stream_ends[0]);
+    pthread_join(receiver, NULL);
+    close(unix_stream_ends[1]);
+    return result == 0;
+}
+
+/* SCM_RIGHTS on the lock-free path: an eventfd crosses the socket and its counter is read on the other side. */
+static int unix_rights_pass(void) {
+    int ends[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) < 0) return 0;
+    int passed = eventfd(7, 0);
+    char byte = 'x', control[CMSG_SPACE(sizeof(int))] = { 0 };
+    struct iovec vector = { &byte, 1 };
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    *header = (struct cmsghdr){ .cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+    memcpy(CMSG_DATA(header), &passed, sizeof(int));
+    int sent = sendmsg(ends[0], &message, 0) == 1;
+    close(passed);
+    memset(control, 0, sizeof(control));
+    message.msg_controllen = sizeof(control);
+    int received_fd = -1;
+    if (sent && recvmsg(ends[1], &message, 0) == 1 && (header = CMSG_FIRSTHDR(&message)) && header->cmsg_type == SCM_RIGHTS)
+        memcpy(&received_fd, CMSG_DATA(header), sizeof(int));
+    uint64_t value = 0;
+    int counted = received_fd >= 0 && read(received_fd, &value, sizeof(value)) == sizeof(value) && value == 7;
+    if (received_fd >= 0) close(received_fd);
+    close(ends[0]);
+    close(ends[1]);
+    return counted;
+}
+
 static void test_file_races(void) {
     int pipe_intact = pipe_messages_intact(), close_survived = close_races_survived(), epoll_woken = epoll_waiters_woken();
-    char detail[160];
-    snprintf(detail, sizeof(detail), "pipe messages from %d writers intact %s, reads racing close and dup2 %s, epoll_wait waiters woken %s",
-             WORKER_COUNT, pipe_intact ? "yes" : "no", close_survived ? "ok" : "wrong", epoll_woken ? "yes" : "no");
-    report("FILE-RACES", pipe_intact && close_survived && epoll_woken, detail);
+    int stream_intact = unix_stream_intact(), hangup = unix_hangup_wakes_receiver(), rights = unix_rights_pass();
+    char detail[256];
+    snprintf(detail, sizeof(detail), "pipe messages from %d writers intact %s, reads racing close and dup2 %s, epoll_wait waiters woken %s, "
+             "AF_UNIX stream intact %s, hangup wakes a receiver %s, SCM_RIGHTS %s", WORKER_COUNT, pipe_intact ? "yes" : "no",
+             close_survived ? "ok" : "wrong", epoll_woken ? "yes" : "no", stream_intact ? "yes" : "no", hangup ? "yes" : "no",
+             rights ? "ok" : "wrong");
+    report("FILE-RACES", pipe_intact && close_survived && epoll_woken && stream_intact && hangup && rights, detail);
 }
 
 int main(int argc, char **argv) {

@@ -72,9 +72,10 @@ int          fd_install_at(fd_table_t *table, int fd, open_file_t *file, int clo
 open_file_t *fd_get(fd_table_t *table, int fd);
 /* fd_get plus a reference, for calls that may sleep while another thread closes fd (Linux fdget). */
 open_file_t *fd_get_reference(fd_table_t *table, int fd);
-/* fd_get_reference on the calling process's table without the kernel lock; takes the kernel lock (until the call
-   returns) when the file's operations are not lock-free. */
+/* The caller's fd with a reference; also takes the kernel lock (until return) for a file that is not lock-free. */
 open_file_t *fd_get_call_reference(int fd);
+/* The lookup alone, without taking the kernel lock (SCM_RIGHTS only queues the file). */
+open_file_t *fd_get_current_reference(int fd);
 /* Descriptor table of the calling Linux process, NULL from kernel threads and other personalities. */
 fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);

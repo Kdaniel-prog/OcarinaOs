@@ -5,6 +5,7 @@
 #include "socket.h"
 #include "net/core/network_interface.h"
 #include "hal/platform/time/system_timer.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define SOCKET_ADDRESS_FAMILY_SIZE sizeof(uint16_t)
@@ -58,6 +59,27 @@ static int rights_commit(unix_sock_t *peer, socket_rights_t *rights, uint64_t me
     return 0;
 }
 
+/* Files a receive reached, installed or closed after the connection mutex drops (docs/kernel/linux-abi.md, "Sockets"). */
+typedef struct {
+    open_file_t *files[UNIX_PASSED_FILES_MAX];
+    int          count;
+} passed_files_t;
+
+static void passed_files_collect(unix_sock_t *socket, uint64_t read_end, int peek, passed_files_t *passed) {
+    int ready = unix_passed_ready(socket, read_end);
+    for (passed->count = 0; passed->count < ready; passed->count++) {
+        open_file_t *file = peek ? socket->passed[(socket->passed_head + passed->count) % UNIX_PASSED_FILES_MAX].file
+                                 : unix_passed_take(socket);
+        if (peek) open_file_retain(file);   /* MSG_PEEK installs new descriptors and leaves the files queued */
+        passed->files[passed->count] = file;
+    }
+}
+
+static void passed_files_release(passed_files_t *passed) {
+    for (int index = 0; index < passed->count; index++) open_file_release(passed->files[index]);
+    passed->count = 0;
+}
+
 static uint32_t ring_used(const unix_sock_t *socket) {
     return (socket->rx_tail + UNIX_BUF_SZ - socket->rx_head) % UNIX_BUF_SZ;
 }
@@ -75,61 +97,109 @@ static int unix_peer_finished(const unix_sock_t *socket) {
     return socket->state == SOCK_ST_DISCONNECTED || (socket->peer && socket->peer->write_shutdown);
 }
 
+static int unix_connected(const unix_sock_t *socket) {
+    sock_state_t state = unix_sock_state(socket);
+    return state == SOCK_ST_CONNECTED || state == SOCK_ST_DISCONNECTED;
+}
+
+/* A connected end is read under the connection mutex: the peer may detach (and be freed) meanwhile. */
 static int unix_poll(open_file_t *file, poll_table_t *table) {
     unix_sock_t *socket = file->private_data;
     poll_wait(table, &socket->queue);
-    if (socket->state == SOCK_ST_LISTENING) return socket->aq_head != socket->aq_tail ? POLLIN : 0;
-    if (socket->state == SOCK_ST_UNBOUND) return POLLOUT | POLLHUP;
+    sock_state_t state = unix_sock_state(socket);
+    if (state == SOCK_ST_LISTENING) return socket->aq_head != socket->aq_tail ? POLLIN : 0;
+    if (state == SOCK_ST_UNBOUND) return POLLOUT | POLLHUP;
+    unix_sock_lock(socket);
     int ready = 0;
     if (ring_used(socket)) ready |= POLLIN;
     if (unix_peer_finished(socket)) ready |= POLLIN | POLLHUP;
     if (socket->peer && ring_free(socket->peer)) ready |= POLLOUT;
     if (socket->state == SOCK_ST_DISCONNECTED) ready |= POLLERR;
+    unix_sock_unlock(socket);
     return ready;
 }
 
+/* Waits for data, then takes it under the connection mutex; another reader may have taken it first, so it waits again. */
 static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int peek) {
     unix_sock_t *socket = file->private_data;
-    if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
+    if (!unix_connected(socket)) return -ENOTCONN;
     if (!count) return 0;
-    int result = file_wait_ready(file, POLLIN);
-    if (result < 0) return result;
     if (count > UNIX_BUF_SZ) count = UNIX_BUF_SZ;
-    count = unix_receive_limit(socket, (uint32_t)count);
-    int64_t received = peek ? (int64_t)ring_peek(socket, buffer, (uint32_t)count)
-                            : unix_rx_pop(socket, buffer, (uint32_t)count);
-    return received;
+    for (;;) {
+        int result = file_wait_ready(file, POLLIN);
+        if (result < 0) return result;
+        unix_sock_lock(socket);
+        uint32_t limit = unix_receive_limit(socket, (uint32_t)count);
+        int64_t received = peek ? (int64_t)ring_peek(socket, buffer, limit) : unix_rx_pop(socket, buffer, limit);
+        int finished = unix_peer_finished(socket);
+        unix_sock_unlock(socket);
+        if (received || finished || !limit) return received;
+    }
+}
+
+static void unix_broken_pipe(void) {
+    signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
+    kernel_lock_acquire();
+    signal_send_thread(linux_current_thread(), SIGPIPE, &information);
+    kernel_lock_release();
+}
+
+static int64_t unix_send_broken(unix_sock_t *socket) {
+    unix_sock_lock(socket);
+    int broken = !socket->peer || socket->write_shutdown;
+    unix_sock_unlock(socket);
+    return broken ? -EPIPE : 0;
+}
+
+/* One chunk into the peer's ring under the connection mutex: 0 or more bytes, or -EPIPE once the peer is gone. */
+static int64_t unix_send_chunk_locked(unix_sock_t *socket, unix_send_request_t *request, uint64_t sent) {
+    unix_sock_lock(socket);
+    unix_sock_t *peer = socket->peer;
+    int64_t result = !peer || socket->write_shutdown ? -EPIPE : rights_commit(peer, request->rights, request->message_length);
+    if (result == 0) {
+        uint64_t chunk = request->length - sent;
+        if (chunk > UNIX_BUF_SZ) chunk = UNIX_BUF_SZ;
+        result = unix_rx_push(peer, request->data + sent, (uint32_t)chunk);
+    }
+    unix_sock_unlock(socket);
+    return result;
 }
 
 static int64_t unix_send(open_file_t *file, unix_send_request_t *request) {
     unix_sock_t *socket = file->private_data;
     uint64_t sent = 0;
-    if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
+    if (!unix_connected(socket)) return -ENOTCONN;
     while (sent < request->length) {
-        if (!socket->peer || socket->write_shutdown) {
-            if (!request->no_signal) {
-                signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
-                signal_send_thread(linux_current_thread(), SIGPIPE, &information);
-            }
-            return sent ? (int64_t)sent : -EPIPE;
-        }
-        int result = file_wait_ready(file, POLLOUT);
+        int64_t result = unix_send_broken(socket);
+        if (result == 0) result = file_wait_ready(file, POLLOUT);
+        if (result == 0) result = unix_send_chunk_locked(socket, request, sent);
+        if (result == -EPIPE && !request->no_signal) unix_broken_pipe();
         if (result < 0) return sent ? (int64_t)sent : result;
-        if (!socket->peer) continue;
-        result = rights_commit(socket->peer, request->rights, request->message_length);
-        if (result < 0) return sent ? (int64_t)sent : result;
-        uint64_t chunk = request->length - sent;
-        if (chunk > UNIX_BUF_SZ) chunk = UNIX_BUF_SZ;
-        sent += (uint64_t)unix_rx_push(socket->peer, request->data + sent, (uint32_t)chunk);
+        sent += (uint64_t)result;
     }
     return (int64_t)sent;
 }
 
+static int unix_wait_readable(open_file_t *file, uint64_t flags);
+static int64_t unix_receive_chunk(open_file_t *file, void *buffer, uint64_t length, uint64_t flags);
+
 /* read() has no control buffer: files passed with the bytes it consumed are closed, as in Linux. */
 static int64_t unix_read(open_file_t *file, void *buffer, uint64_t count) {
-    int64_t received = unix_receive(file, buffer, count, 0);
-    unix_passed_discard(file->private_data);
-    return received;
+    unix_sock_t *socket = file->private_data;
+    if (!count) return unix_receive(file, buffer, 0, 0);
+    for (;;) {
+        int waited = unix_wait_readable(file, 0);
+        if (waited < 0) return waited;
+        sleep_lock_acquire(&socket->receive_mutex);
+        int64_t received = unix_receive_chunk(file, buffer, count, MSG_DONTWAIT);
+        passed_files_t discarded;
+        unix_sock_lock(socket);
+        passed_files_collect(socket, socket->received_total, 0, &discarded);
+        unix_sock_unlock(socket);
+        sleep_lock_release(&socket->receive_mutex);
+        passed_files_release(&discarded);
+        if (received != -EAGAIN || file_nonblocking(file)) return received;
+    }
 }
 
 static int64_t unix_write(open_file_t *file, const void *buffer, uint64_t count) {
@@ -144,20 +214,12 @@ static int64_t unix_ioctl(open_file_t *file, uint64_t request, uint64_t argument
 
 static void unix_release(open_file_t *file) {
     unix_sock_t *socket = file->private_data;
-    if (socket->peer) {
-        socket->peer->state = SOCK_ST_DISCONNECTED;
-        socket->peer->peer  = NULL;
-        unix_sock_wake(socket->peer, POLLIN | POLLHUP | POLLERR);
-    }
+    unix_sock_detach(socket);
     if (socket->state == SOCK_ST_LISTENING) {
         while (socket->aq_head != socket->aq_tail) {
             unix_sock_t *pending = socket->accept_q[socket->aq_head];
             socket->aq_head = (socket->aq_head + 1) % UNIX_ACCEPT_Q;
-            if (pending->peer) {
-                pending->peer->state = SOCK_ST_DISCONNECTED;
-                pending->peer->peer  = NULL;
-                unix_sock_wake(pending->peer, POLLIN | POLLHUP | POLLERR);
-            }
+            unix_sock_detach(pending);
             unix_sock_free(pending);
         }
     }
@@ -166,7 +228,7 @@ static void unix_release(open_file_t *file) {
 
 static const file_operations_t unix_operations = {
     .read = unix_read, .write = unix_write, .poll = unix_poll,
-    .ioctl = unix_ioctl, .release = unix_release,
+    .ioctl = unix_ioctl, .release = unix_release, .lock_free = 1,
 };
 
 static open_file_t *unix_file_create(unix_sock_t *socket, uint32_t status_flags) {
@@ -326,6 +388,16 @@ static open_file_t *socket_file(int64_t fd, int64_t *error) {
     return file;
 }
 
+/* A referenced socket file, with the kernel lock for families that still need it; the caller releases it. */
+static open_file_t *socket_file_reference(int64_t fd, int64_t *error) {
+    open_file_t *file = fd_get_call_reference((int)fd);
+    if (!file) { *error = -EBADF; return NULL; }
+    if (is_socket(file)) return file;
+    open_file_release(file);
+    *error = -ENOTSOCK;
+    return NULL;
+}
+
 static int install_socket(open_file_t *file, uint64_t type) {
     return fd_install(linux_current_process()->files, file, 0, (type & SOCK_CLOEXEC) != 0);
 }
@@ -375,9 +447,11 @@ static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
         if (second_file) open_file_release(second_file); else unix_sock_free(second);
         return -ENOMEM;
     }
-    first->state = second->state = SOCK_ST_CONNECTED;
-    first->peer = second;
-    second->peer = first;
+    if (unix_connection_pair(first, second) < 0) {
+        open_file_release(first_file);
+        open_file_release(second_file);
+        return -ENOMEM;
+    }
     peer_credentials_set(first, current_ucred(1));
     peer_credentials_set(second, current_ucred(1));
     fd_table_t *files = linux_current_process()->files;
@@ -523,9 +597,7 @@ static int64_t unix_connect(open_file_t *file, const socket_address_t *address) 
     if (next == listener->aq_head) return -EAGAIN;
     unix_sock_t *server = unix_sock_alloc();
     if (!server) return -ENOMEM;
-    server->state = client->state = SOCK_ST_CONNECTED;
-    server->peer  = client;
-    client->peer  = server;
+    if (unix_connection_pair(server, client) < 0) { unix_sock_free(server); return -ENOMEM; }
     peer_credentials_set(server, current_ucred(1));
     peer_credentials_set(client, listener->peer_credentials);
     string_copy(server->path, path, UNIX_PATH_MAX);
@@ -642,21 +714,37 @@ static int message_import(message_call_t *call, struct iovec *small_vectors) {
     return vector_import(call, small_vectors);
 }
 
-/* AF_UNIX transfers with MSG_DONTWAIT applied to this call only. */
+/* MSG_DONTWAIT applies to this call only: it marks the calling thread, never the shared open file. */
+static int dont_wait_begin(uint64_t flags) {
+    linux_thread_t *thread = linux_current_thread();
+    int saved = thread->call_nonblocking;
+    if (flags & MSG_DONTWAIT) thread->call_nonblocking = 1;
+    return saved;
+}
+
+static void dont_wait_end(int saved) { linux_current_thread()->call_nonblocking = saved; }
+
 static int64_t unix_send_chunk(open_file_t *file, unix_send_request_t *request, uint64_t flags) {
-    uint32_t saved = file->status_flags;
-    if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
+    int saved = dont_wait_begin(flags);
     request->no_signal = (flags & MSG_NOSIGNAL) != 0;
     int64_t result = unix_send(file, request);
-    file->status_flags = saved;
+    dont_wait_end(saved);
     return result;
 }
 
 static int64_t unix_receive_chunk(open_file_t *file, void *buffer, uint64_t length, uint64_t flags) {
-    uint32_t saved = file->status_flags;
-    if (flags & MSG_DONTWAIT) file->status_flags |= O_NONBLOCK;
+    int saved = dont_wait_begin(flags);
     int64_t result = unix_receive(file, buffer, length, (flags & MSG_PEEK) != 0);
-    file->status_flags = saved;
+    dont_wait_end(saved);
+    return result;
+}
+
+/* The wait for the first byte, outside the receive mutex so a non-blocking receive never queues behind it. */
+static int unix_wait_readable(open_file_t *file, uint64_t flags) {
+    if (!unix_connected(file->private_data)) return -ENOTCONN;
+    int saved = dont_wait_begin(flags);
+    int result = file_wait_ready(file, POLLIN);
+    dont_wait_end(saved);
     return result;
 }
 
@@ -697,10 +785,9 @@ static int rights_collect(const uint8_t *control, uint64_t length, socket_rights
             for (uint64_t index = 0; index < count; index++) {
                 int32_t fd;
                 memory_copy(&fd, control + offset + sizeof(struct cmsghdr) + index * sizeof(int32_t), sizeof(fd));
-                open_file_t *passed = fd_get(linux_current_process()->files, fd);
-                if (!passed) return -EBADF;
                 if (rights->count == UNIX_PASSED_FILES_MAX) return -ETOOMANYREFS;
-                open_file_retain(passed);
+                open_file_t *passed = fd_get_current_reference(fd);
+                if (!passed) return -EBADF;
                 rights->files[rights->count++] = passed;
             }
         }
@@ -730,29 +817,62 @@ static int64_t unix_send_payload(message_call_t *call, socket_rights_t *rights) 
     return sent;
 }
 
-/* AF_UNIX: receives into the bounce buffer and copies out; data is peeked first and only consumed once copied. */
-static int64_t unix_receive_payload(message_call_t *call) {
-    uint64_t total = call->total, flags = call->flags;
-    uint64_t bounce_size = total < SOCKET_BOUNCE_SIZE ? total : SOCKET_BOUNCE_SIZE;
-    uint8_t *bounce = bounce_size ? kmalloc(bounce_size) : NULL;
-    if (bounce_size && !bounce) return -ENOMEM;
+/* Under the receive mutex: peeks into the bounce buffer, copies out and only then consumes, so a fault loses no data. */
+static int64_t unix_receive_locked(message_call_t *call, uint8_t *bounce, uint64_t bounce_size) {
+    uint64_t total = call->total, flags = call->flags | MSG_DONTWAIT | MSG_PEEK;
     unix_sock_t *socket = call->file->private_data;
-    int consume_after_copy = !(flags & MSG_PEEK);
+    int consume_after_copy = !(call->flags & MSG_PEEK);
     int64_t received = 0;
     do {
         uint64_t wanted = total - (uint64_t)received;
         if (wanted > bounce_size) wanted = bounce_size;
-        uint64_t chunk_flags = (received ? flags | MSG_DONTWAIT : flags) | MSG_PEEK;
-        int64_t result = unix_receive_chunk(call->file, bounce, wanted, chunk_flags);
+        int64_t result = unix_receive_chunk(call->file, bounce, wanted, flags);
         if (result <= 0) { if (!received) received = result; break; }
         uint64_t copied = vector_copy(&call->cursor, bounce, (uint64_t)result, 1);
         if (consume_after_copy && copied) {
+            unix_sock_lock(socket);
             unix_rx_pop(socket, bounce, (uint32_t)copied);
+            unix_sock_unlock(socket);
         }
         received += (int64_t)copied;
         if (call->cursor.fault) { if (!received) received = -EFAULT; break; }
         if ((uint64_t)result < wanted) break;
     } while ((uint64_t)received < total && consume_after_copy);
+    return received;
+}
+
+static void receive_control(const struct ucred *sender, struct msghdr *header, uint64_t flags, passed_files_t *passed);
+
+/* Waits for data, then takes the payload (and with control its passed files); waits again if another reader won. */
+static int64_t unix_receive_payload(message_call_t *call, struct msghdr *control) {
+    uint64_t total = call->total;
+    uint64_t bounce_size = total < SOCKET_BOUNCE_SIZE ? total : SOCKET_BOUNCE_SIZE;
+    uint8_t *bounce = bounce_size ? kmalloc(bounce_size) : NULL;
+    if (bounce_size && !bounce) return -ENOMEM;
+    unix_sock_t *socket = call->file->private_data;
+    int64_t received;
+    int held = 0;
+    for (;;) {
+        received = total ? unix_wait_readable(call->file, call->flags) : 0;
+        if (received < 0) break;
+        sleep_lock_acquire(&socket->receive_mutex);
+        held = 1;
+        received = total ? unix_receive_locked(call, bounce, bounce_size) : unix_receive_chunk(call->file, bounce, 0, call->flags);
+        if (received != -EAGAIN || (call->flags & MSG_DONTWAIT) || file_nonblocking(call->file)) break;
+        sleep_lock_release(&socket->receive_mutex);
+        held = 0;
+    }
+    passed_files_t passed = { .count = 0 };
+    struct ucred sender;
+    if (received >= 0 && control) {
+        unix_sock_lock(socket);
+        uint64_t read_end = socket->received_total + ((call->flags & MSG_PEEK) ? (uint64_t)received : 0);
+        passed_files_collect(socket, read_end, (call->flags & MSG_PEEK) != 0, &passed);
+        sender = socket->sender_credentials;
+        unix_sock_unlock(socket);
+        receive_control(socket->pass_credentials ? &sender : NULL, control, call->flags, &passed);
+    }
+    if (held) sleep_lock_release(&socket->receive_mutex);
     kfree(bounce);
     return received;
 }
@@ -808,7 +928,7 @@ static int64_t send_message(message_call_t *call) {
 /* The payload of one receive; message returns the source address, the control length and msg_flags. */
 static int64_t receive_payload(message_call_t *call, socket_message_t *message) {
     memory_set(message, 0, sizeof(*message));
-    if (!is_family_socket(call->file)) return unix_receive_payload(call);
+    if (!is_family_socket(call->file)) return unix_receive_payload(call, NULL);
     message->vectors = call->cursor.vectors;
     message->vector_count = call->cursor.count;
     message->control = call->header.msg_control;
@@ -816,15 +936,13 @@ static int64_t receive_payload(message_call_t *call, socket_message_t *message) 
     return family_of(call->file)->receive(call->file, message, (int)call->flags);
 }
 
-/* Builds the SCM_RIGHTS message in kernel memory; if it cannot be copied out the new descriptors are closed again. */
-static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t flags, uint64_t read_end) {
+/* Installs the received files as SCM_RIGHTS; closes them again if the message cannot be copied out. */
+static void receive_rights(struct msghdr *message, uint64_t flags, passed_files_t *passed) {
     uint64_t capacity = message->msg_control ? message->msg_controllen : 0;
     message->msg_controllen = 0;
-    int ready = unix_passed_ready(socket, read_end);
-    if (!ready) return;
-    int peek = (flags & MSG_PEEK) != 0;
+    if (!passed->count) return;
     if (capacity < sizeof(struct cmsghdr) + sizeof(int32_t)) {
-        if (!peek) unix_passed_discard(socket);
+        passed_files_release(passed);
         message->msg_flags |= MSG_CTRUNC;
         return;
     }
@@ -832,66 +950,60 @@ static void receive_rights(unix_sock_t *socket, struct msghdr *message, uint64_t
         struct cmsghdr header;
         int32_t        fds[UNIX_PASSED_FILES_MAX];
     } control;
-    uint64_t fit = (capacity - sizeof(struct cmsghdr)) / sizeof(int32_t);
-    uint64_t delivered = 0;
+    uint64_t fit = (capacity - sizeof(struct cmsghdr)) / sizeof(int32_t), delivered = 0;
+    kernel_lock_acquire();   /* installing descriptors changes the table, which still needs the kernel lock */
     fd_table_t *files = linux_current_process()->files;
-    for (int index = 0; index < ready; index++) {
-        open_file_t *passed = peek ? socket->passed[(socket->passed_head + index) % UNIX_PASSED_FILES_MAX].file
-                                   : unix_passed_take(socket);
-        if (peek) open_file_retain(passed);   /* MSG_PEEK installs new descriptors and leaves the files queued */
-        if (delivered == fit) { open_file_release(passed); message->msg_flags |= MSG_CTRUNC; continue; }
-        int fd = fd_install(files, passed, 0, (flags & MSG_CMSG_CLOEXEC) != 0);
+    for (int index = 0; index < passed->count; index++) {
+        if (delivered == fit) { open_file_release(passed->files[index]); message->msg_flags |= MSG_CTRUNC; continue; }
+        int fd = fd_install(files, passed->files[index], 0, (flags & MSG_CMSG_CLOEXEC) != 0);
         if (fd < 0) { message->msg_flags |= MSG_CTRUNC; continue; }
         control.fds[delivered++] = fd;
     }
-    if (!delivered) return;
-    control.header.cmsg_len   = sizeof(struct cmsghdr) + delivered * sizeof(int32_t);
-    control.header.cmsg_level = SOL_SOCKET;
-    control.header.cmsg_type  = SCM_RIGHTS;
-    if (copy_to_user(message->msg_control, &control, control.header.cmsg_len) < 0) {
+    control.header = (struct cmsghdr){ sizeof(struct cmsghdr) + delivered * sizeof(int32_t), SOL_SOCKET, SCM_RIGHTS };
+    if (delivered && copy_to_user(message->msg_control, &control, control.header.cmsg_len) < 0) {
         for (uint64_t index = 0; index < delivered; index++) fd_close(files, control.fds[index]);
         message->msg_flags |= MSG_CTRUNC;
-        return;
+        delivered = 0;
     }
+    kernel_lock_release();
+    if (!delivered) return;
     uint64_t used = CMSG_ALIGN(control.header.cmsg_len);
     message->msg_controllen = used < capacity ? used : capacity;
 }
 
 /* SO_PASSCRED: SCM_CREDENTIALS of the sender comes first, as Linux scm_recv puts it; returns the control bytes used. */
-static uint64_t receive_credentials(const unix_sock_t *socket, struct msghdr *message) {
+static uint64_t receive_credentials(const struct ucred *sender, struct msghdr *message) {
     uint64_t capacity = message->msg_control ? message->msg_controllen : 0;
     if (capacity < CMSG_LEN(sizeof(struct ucred))) { message->msg_flags |= MSG_CTRUNC; return 0; }
     struct {
         struct cmsghdr header;
         struct ucred   credentials;
-    } control = { { CMSG_LEN(sizeof(struct ucred)), SOL_SOCKET, SCM_CREDENTIALS }, socket->sender_credentials };
+    } control = { { CMSG_LEN(sizeof(struct ucred)), SOL_SOCKET, SCM_CREDENTIALS }, *sender };
     if (copy_to_user(message->msg_control, &control, sizeof(control)) < 0) { message->msg_flags |= MSG_CTRUNC; return 0; }
     uint64_t used = CMSG_SPACE(sizeof(struct ucred));
     return used < capacity ? used : capacity;
 }
 
-static void receive_control(unix_sock_t *socket, struct msghdr *header, uint64_t flags, uint64_t read_end) {
+/* sender is NULL without SO_PASSCRED. */
+static void receive_control(const struct ucred *sender, struct msghdr *header, uint64_t flags, passed_files_t *passed) {
     header->msg_flags = 0;
-    uint64_t used = socket->pass_credentials ? receive_credentials(socket, header) : 0;
+    uint64_t used = sender ? receive_credentials(sender, header) : 0;
     struct msghdr rest = *header;
     if (used) { rest.msg_control += used; rest.msg_controllen -= used; }
-    receive_rights(socket, &rest, flags, read_end);
+    receive_rights(&rest, flags, passed);
     header->msg_flags |= rest.msg_flags;
     header->msg_controllen = used + rest.msg_controllen;
 }
 
 static int64_t receive_message(message_call_t *call) {
-    socket_message_t message;
-    int64_t received = receive_payload(call, &message);
-    if (received < 0) return received;
+    socket_message_t message = { .flags = 0 };
     struct msghdr *header = &call->header;
-    if (is_family_socket(call->file)) {
+    int family = is_family_socket(call->file);
+    int64_t received = family ? receive_payload(call, &message) : unix_receive_payload(call, header);
+    if (received < 0) return received;
+    if (family) {
         header->msg_flags = message.flags;
         header->msg_controllen = message.control_length;
-    } else {
-        unix_sock_t *socket = call->file->private_data;
-        uint64_t read_end = socket->received_total + ((call->flags & MSG_PEEK) ? (uint64_t)received : 0);
-        receive_control(socket, header, call->flags, read_end);
     }
     if (header->msg_name &&
         socket_address_to_user(&message.address, header->msg_name, call->user_header + offsetof(struct msghdr, msg_namelen)) < 0)
@@ -929,14 +1041,10 @@ int64_t socket_receive(const socket_transfer_t *transfer) {
     return result < 0 ? result : receive_payload(&call, &message);
 }
 
-static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
-                          uint64_t address_length) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
+static int64_t sendto_file(const socket_transfer_t *transfer, uint64_t user_address, uint64_t address_length) {
     struct iovec vector;
     message_call_t call;
-    int result = single_buffer_call(&call, &vector, &(socket_transfer_t){ file, buffer, length, flags });
+    int result = single_buffer_call(&call, &vector, transfer);
     if (result < 0) return result;
     if (user_address) {
         if ((uint32_t)address_length > SOCKET_ADDRESS_MAXIMUM) return -EINVAL;
@@ -946,15 +1054,22 @@ static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t
     return send_message(&call);
 }
 
-static int64_t sys_recvfrom(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
-                            uint64_t user_length_address) {
+/* The send and receive calls hold a file reference throughout: a close in another thread cannot free the socket. */
+static int64_t sys_sendto(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
+                          uint64_t address_length) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
+    open_file_t *file = socket_file_reference(fd, &error);
     if (!file) return error;
+    int64_t result = sendto_file(&(socket_transfer_t){ file, buffer, length, flags }, user_address, address_length);
+    open_file_release(file);
+    return result;
+}
+
+static int64_t recvfrom_file(const socket_transfer_t *transfer, uint64_t user_address, uint64_t user_length_address) {
     struct iovec vector;
     message_call_t call;
     socket_message_t message;
-    int result = single_buffer_call(&call, &vector, &(socket_transfer_t){ file, buffer, length, flags });
+    int result = single_buffer_call(&call, &vector, transfer);
     if (result < 0) return result;
     int64_t received = receive_payload(&call, &message);
     if (received >= 0 && user_address) {
@@ -962,6 +1077,16 @@ static int64_t sys_recvfrom(int64_t fd, uint64_t buffer, uint64_t length, uint64
         if (result < 0) return result;
     }
     return received;
+}
+
+static int64_t sys_recvfrom(int64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t user_address,
+                            uint64_t user_length_address) {
+    int64_t error = 0;
+    open_file_t *file = socket_file_reference(fd, &error);
+    if (!file) return error;
+    int64_t result = recvfrom_file(&(socket_transfer_t){ file, buffer, length, flags }, user_address, user_length_address);
+    open_file_release(file);
+    return result;
 }
 
 static int64_t message_transfer(open_file_t *file, uint64_t user_header, uint64_t flags, int sending) {
@@ -974,17 +1099,18 @@ static int64_t message_transfer(open_file_t *file, uint64_t user_header, uint64_
     return result;
 }
 
-static int64_t sys_sendmsg(int64_t fd, uint64_t message, uint64_t flags) {
+static int64_t referenced_message_transfer(int64_t fd, uint64_t message, uint64_t flags, int sending) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    return file ? message_transfer(file, message, flags, 1) : error;
+    open_file_t *file = socket_file_reference(fd, &error);
+    if (!file) return error;
+    int64_t result = message_transfer(file, message, flags, sending);
+    open_file_release(file);
+    return result;
 }
 
-static int64_t sys_recvmsg(int64_t fd, uint64_t message, uint64_t flags) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    return file ? message_transfer(file, message, flags, 0) : error;
-}
+static int64_t sys_sendmsg(int64_t fd, uint64_t message, uint64_t flags) { return referenced_message_transfer(fd, message, flags, 1); }
+
+static int64_t sys_recvmsg(int64_t fd, uint64_t message, uint64_t flags) { return referenced_message_transfer(fd, message, flags, 0); }
 
 /* One sendmmsg or recvmmsg call. */
 typedef struct {
@@ -1041,9 +1167,11 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     }
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
+    unix_sock_lock(socket);
     if (how != SHUT_RD) socket->write_shutdown = 1;
     if (socket->peer) unix_sock_wake(socket->peer, POLLIN | POLLHUP);
     unix_sock_wake(socket, LINUX_WAKE_ALL);
+    unix_sock_unlock(socket);
     return 0;
 }
 

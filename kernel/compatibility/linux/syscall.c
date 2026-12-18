@@ -25,6 +25,10 @@ static const uint16_t lock_free_syscalls[] = {
     24,  /* sched_yield */
     35,  /* nanosleep */
     39,  /* getpid */
+    44,  /* sendto */
+    45,  /* recvfrom */
+    46,  /* sendmsg */
+    47,  /* recvmsg */
     96,  /* gettimeofday */
     186, /* gettid */
     201, /* time */

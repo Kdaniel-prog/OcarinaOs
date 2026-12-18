@@ -19,8 +19,7 @@
 
 static fd_table_t *current_files(void) { return linux_current_process()->files; }
 static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (int)fd); }
-/* For calls that can sleep: the description stays alive if another thread closes fd meanwhile; takes the kernel lock
-   for files that are not lock-free. */
+/* Keeps the file alive if another thread closes fd during a sleep (docs/kernel/scheduler.md, "Files without the kernel lock"). */
 static open_file_t *current_file_reference(int64_t fd) { return fd_get_call_reference((int)fd); }
 
 /* ── read / write ────────────────────────────────────────────────────── */

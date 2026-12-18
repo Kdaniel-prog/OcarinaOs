@@ -545,6 +545,14 @@ shutdown, name, set_option, get_option. Family sockets are files whose `read` is
 Linux: `SO_RCVTIMEO`/`SO_SNDTIMEO` give `EAGAIN` on timeout, a signal gives `EINTR` with a timeout and `ERESTARTSYS`
 without (`sock_intr_errno`), and a blocking connect that times out returns `EINPROGRESS`.
 
+**AF_UNIX locking.** The two ends of a connection share a `unix_connection_t`: a sleeping mutex that guards both
+rings, the peer pointers, the passed files, `shutdown` and the change to disconnected, so `sendto`, `recvfrom`,
+`sendmsg`, `recvmsg`, `read` and `write` run without the kernel lock. A sender waits for room and a receiver waits for
+data before taking the mutex; each end's `receive_mutex` keeps one reader's peek, copy and consume together. Files
+passed with `SCM_RIGHTS` are collected under the mutex and installed or closed after it is dropped (installing takes
+the kernel lock), so passing a socket end over its own connection cannot deadlock. `MSG_DONTWAIT` is the calling
+thread's `call_nonblocking` flag, never the shared file's status flags.
+
 | Family | Notes |
 |--------|-------|
 | AF_INET `SOCK_STREAM` | TCP options `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_CORK`, `TCP_KEEPIDLE/KEEPINTVL/KEEPCNT`, `TCP_QUICKACK`, `TCP_INFO` (Linux 6.18 `struct tcp_info`, shorter buffers get a prefix); `SO_LINGER`, `SO_ERROR`, `SO_ACCEPTCONN`; `SO_RCVBUF`/`SO_SNDBUF` report the auto-tuned size and setting them stops auto-tuning; poll masks as Linux `tcp_poll` (`POLLRDHUP`, `POLLHUP` only when both directions are shut); `EPIPE` + `SIGPIPE` unless `MSG_NOSIGNAL`; `MSG_WAITALL`, `MSG_PEEK`; backlog clamped to `SOMAXCONN` 4096; `FIONREAD` |
