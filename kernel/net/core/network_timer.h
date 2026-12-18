@@ -10,7 +10,7 @@ typedef struct network_timer {
     int                  armed;
 } network_timer_t;
 
-/* All calls hold the kernel lock (syscalls and the network thread); callbacks run in the network thread. */
+/* All calls hold the network lock (syscalls and the network thread); callbacks run in the network thread. */
 void     network_timer_initialize(network_timer_t *timer, void (*expire)(network_timer_t *timer));
 void     network_timer_arm(network_timer_t *timer, uint64_t deadline);    // O(log n), moves an armed timer
 void     network_timer_arm_in(network_timer_t *timer, uint64_t milliseconds);
