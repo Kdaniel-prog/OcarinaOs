@@ -316,9 +316,9 @@ void device_shutdown_all(void) {
     serial_puts(" devices\n");
 }
 
-int device_power_debug_cycle(void) {
+int device_power_transition(int (*platform)(void)) {
     hotplug_lock();
-    int result = device_power_cycle(power_first, power_last);
+    int result = device_power_cycle(power_first, power_last, platform);
     hotplug_unlock();
     return result;
 }

@@ -42,15 +42,23 @@ void vdso_initialize(void) {
     memory_set(mapped, 0, (1 + image_pages) * VMM_PAGE_SIZE);
     memory_copy(mapped + VMM_PAGE_SIZE, vdso_image_start, image_bytes);
     data = (vdso_data_t *)mapped;
+    vdso_clock_publish();
+    data->processor_id_in_tsc_aux = cpuid_maximum_leaf(CPUID_EXTENDED_FEATURES) >= CPUID_EXTENDED_FEATURES &&
+                                    (cpuid_query(CPUID_EXTENDED_FEATURES, 0).edx & CPUID_EDX_RDTSCP);
+}
+
+void vdso_clock_publish(void) {
+    if (!data) return;
     system_timer_tsc_t tsc;
+    uint64_t flags = write_begin();
     data->tsc_clock = system_timer_tsc_parameters(&tsc);
     if (data->tsc_clock) {
         data->tsc_at_base = tsc.tsc_at_base;
         data->nanoseconds_at_base = tsc.nanoseconds_at_base;
         data->tsc_to_nanoseconds = tsc.tsc_to_nanoseconds;
     }
-    data->processor_id_in_tsc_aux = cpuid_maximum_leaf(CPUID_EXTENDED_FEATURES) >= CPUID_EXTENDED_FEATURES &&
-                                    (cpuid_query(CPUID_EXTENDED_FEATURES, 0).edx & CPUID_EDX_RDTSCP);
+    data->boottime_offset = system_timer_suspended_nanoseconds();
+    write_end(flags);
 }
 
 void vdso_realtime_publish(const vdso_realtime_t *realtime) {

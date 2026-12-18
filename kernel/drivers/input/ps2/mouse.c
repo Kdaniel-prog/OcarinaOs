@@ -65,6 +65,7 @@ static uint8_t  packet[3];
 static int      packet_index     = 0;
 static uint8_t  previous_buttons = 0;
 static int      irq_count        = 0;
+static uint8_t  controller_configuration;   /* the 8042 command byte as set up at boot, written back after S3 */
 /* The PS/2 interrupt (bootstrap CPU) and USB HID (any CPU) both feed the motion path. */
 static spinlock_t motion_lock = SPINLOCK_INITIALIZER;
 
@@ -109,6 +110,25 @@ static void mouse_interrupt_handler(void *context) {
 }
 
 /* ── Initialisation ──────────────────────────────────────────────────────── */
+static void mouse_stream_enable(void) {
+    ps2_flush();
+    mouse_write(0xF6);
+    if (mouse_read() != 0xFA) serial_puts("[Mouse] Set Defaults: bad ACK\n");
+    mouse_write(0xF4);
+    if (mouse_read() != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
+}
+
+/* Linux i8042_controller_resume: the reset 8042 lost its command byte (translation, interrupts) and the mouse stopped streaming. */
+void ps2_controller_resume(void) {
+    if (!controller_configuration) return;
+    ps2_flush();
+    ps2_controller_command(0xA8);
+    ps2_controller_command(0x60);
+    ps2_wait_until_writable(); port_write8(PS2_DATA_PORT, controller_configuration);
+    packet_index = 0;
+    mouse_stream_enable();
+}
+
 /* Interrupts stay off while the controller answers: IRQ1 would read its configuration byte away. */
 void mouse_initialize(void) {
     uint64_t flags = interrupts_save_and_disable();
@@ -122,15 +142,12 @@ void mouse_initialize(void) {
         uint8_t configuration = port_read8(PS2_DATA_PORT);
         configuration |=  0x02;
         configuration &= (uint8_t)~0x20;
+        controller_configuration = configuration;
         ps2_controller_command(0x60);
         ps2_wait_until_writable(); port_write8(PS2_DATA_PORT, configuration);
     }
 
-    ps2_flush();
-    mouse_write(0xF6);
-    if (mouse_read() != 0xFA) serial_puts("[Mouse] Set Defaults: bad ACK\n");
-    mouse_write(0xF4);
-    if (mouse_read() != 0xFA) serial_puts("[Mouse] Enable: bad ACK\n");
+    mouse_stream_enable();
     interrupts_restore(flags);
 
     /* IRQ12 stays unrouted until mouse_irq_enable(), once the evdev nodes exist. */

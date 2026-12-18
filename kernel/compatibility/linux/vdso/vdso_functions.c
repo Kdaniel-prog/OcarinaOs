@@ -63,15 +63,23 @@ static uint64_t monotonic_now(const volatile vdso_data_t *data) {
     return data->nanoseconds_at_base + (uint64_t)(elapsed >> FIXED_POINT_SHIFT);
 }
 
+static int clock_is_realtime(int clock) { return clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE; }
+
+static int clock_is_monotonic(int clock) {
+    return clock == CLOCK_MONOTONIC || clock == CLOCK_MONOTONIC_RAW || clock == CLOCK_MONOTONIC_COARSE || clock == CLOCK_BOOTTIME;
+}
+
 /* 1 with the time in nanoseconds, or 0 when the clock page cannot give it and the caller makes the system call. */
-static int read_clock(int realtime, uint64_t *nanoseconds) {
+static int read_clock(int clock, uint64_t *nanoseconds) {
     const volatile vdso_data_t *data = &vdso_data;
+    int realtime = clock_is_realtime(clock);
     uint32_t sequence;
     uint64_t value;
     do {
         sequence = read_begin(data);
         if (!data->tsc_clock || (realtime && !data->realtime_linear)) return 0;
         value = monotonic_now(data);
+        if (clock == CLOCK_BOOTTIME) value += data->boottime_offset;
         if (realtime) {
             uint64_t elapsed = value > data->realtime_epoch ? value - data->realtime_epoch : 0;
             value += (uint64_t)(data->realtime_offset + multiply_shift((int64_t)(elapsed >> 1), data->realtime_rate, RATE_SHIFT - 1));
@@ -81,15 +89,9 @@ static int read_clock(int realtime, uint64_t *nanoseconds) {
     return 1;
 }
 
-static int clock_is_realtime(int clock) { return clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE; }
-
-static int clock_is_monotonic(int clock) {
-    return clock == CLOCK_MONOTONIC || clock == CLOCK_MONOTONIC_RAW || clock == CLOCK_MONOTONIC_COARSE || clock == CLOCK_BOOTTIME;
-}
-
 int __vdso_clock_gettime(int clock, struct timespec_abi *time) {
     uint64_t nanoseconds;
-    if (!(clock_is_realtime(clock) || clock_is_monotonic(clock)) || !read_clock(clock_is_realtime(clock), &nanoseconds))
+    if (!(clock_is_realtime(clock) || clock_is_monotonic(clock)) || !read_clock(clock, &nanoseconds))
         return (int)system_call(SYSTEM_CALL_CLOCK_GETTIME, clock, (long)time, 0);
     time->seconds = (int64_t)(nanoseconds / NANOSECONDS_PER_SECOND);
     time->nanoseconds = (int64_t)(nanoseconds % NANOSECONDS_PER_SECOND);
@@ -98,7 +100,7 @@ int __vdso_clock_gettime(int clock, struct timespec_abi *time) {
 
 int __vdso_gettimeofday(struct timeval_abi *time, struct timezone_abi *zone) {
     uint64_t nanoseconds;
-    if (time && !read_clock(1, &nanoseconds)) return (int)system_call(SYSTEM_CALL_GETTIMEOFDAY, (long)time, (long)zone, 0);
+    if (time && !read_clock(CLOCK_REALTIME, &nanoseconds)) return (int)system_call(SYSTEM_CALL_GETTIMEOFDAY, (long)time, (long)zone, 0);
     if (time) {
         time->seconds = (int64_t)(nanoseconds / NANOSECONDS_PER_SECOND);
         time->microseconds = (int64_t)(nanoseconds % NANOSECONDS_PER_SECOND / NANOSECONDS_PER_MICROSECOND);
@@ -116,7 +118,7 @@ int __vdso_gettimeofday(struct timeval_abi *time, struct timezone_abi *zone) {
 
 long __vdso_time(long *result) {
     uint64_t nanoseconds;
-    if (!read_clock(1, &nanoseconds)) return system_call(SYSTEM_CALL_TIME, (long)result, 0, 0);
+    if (!read_clock(CLOCK_REALTIME, &nanoseconds)) return system_call(SYSTEM_CALL_TIME, (long)result, 0, 0);
     long seconds = (long)(nanoseconds / NANOSECONDS_PER_SECOND);
     if (result) *result = seconds;
     return seconds;

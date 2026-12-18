@@ -1,6 +1,14 @@
-/* kernel/hal/platform/time/rtc.c — CMOS real-time clock (MC146818-compatible); see docs/kernel/scheduler.md. */
+/* kernel/hal/platform/time/rtc.c — CMOS real-time clock (MC146818-compatible) and its wake alarm; see docs/drivers/sleep.md. */
 #include "rtc.h"
+#include "hal/platform/acpi/sleep/acpi_sleep.h"
+#include "hal/platform/io_apic.h"
+#include "hal/cpu/interrupts/idt.h"
 #include "hal/cpu/port_io.h"
+#include "hal/cpu/spinlock.h"
+#include "device/device.h"
+#include "lib/text/text.h"
+#include "power/sleep/system_sleep.h"
+#include <stddef.h>
 
 #define CMOS_ADDRESS_PORT       0x70
 #define CMOS_DATA_PORT          0x71
@@ -22,6 +30,17 @@
 #define SECONDS_PER_HOUR        3600
 #define SECONDS_PER_DAY         86400
 #define HOURS_PER_HALF_DAY      12
+#define CMOS_ALARM_SECONDS      0x01
+#define CMOS_ALARM_MINUTES      0x03
+#define CMOS_ALARM_HOURS        0x05
+#define CMOS_STATUS_C           0x0C
+#define CMOS_ALARM_INTERRUPT    0x20   /* status B AIE and status C AF */
+#define RTC_IRQ                 8
+#define EINVAL                  22
+#define EBUSY                   16
+
+static spinlock_t cmos_lock = SPINLOCK_INITIALIZER;   /* the index port makes every access two steps */
+static int64_t    alarm_seconds;                      /* armed alarm in Unix seconds, 0 = none */
 
 typedef struct {
     uint8_t seconds, minutes, hours, day, month, year, status_b;
@@ -70,7 +89,9 @@ static rtc_snapshot_t rtc_read_consistent(void) {
 }
 
 int64_t rtc_read_unix_seconds(void) {
+    uint64_t flags = spinlock_acquire_save(&cmos_lock);
     rtc_snapshot_t snapshot = rtc_read_consistent();
+    spinlock_release_restore(&cmos_lock, flags);
     int pm = snapshot.hours & CMOS_PM_BIT;
     uint32_t seconds = snapshot.seconds, minutes = snapshot.minutes, hours = snapshot.hours & (uint8_t)~CMOS_PM_BIT;
     uint32_t day = snapshot.day, month = snapshot.month, year = snapshot.year;
@@ -81,4 +102,110 @@ int64_t rtc_read_unix_seconds(void) {
     if (!(snapshot.status_b & CMOS_24_HOUR_MODE)) hours = (hours % HOURS_PER_HALF_DAY) + (pm ? HOURS_PER_HALF_DAY : 0);
     int64_t days = days_from_civil(CMOS_CENTURY_BASE + (int64_t)year, month, day);
     return days * SECONDS_PER_DAY + hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds;
+}
+
+/* ── Alarm: seconds, minutes and hours registers, so at most a day ahead (Linux rtc-cmos without a day alarm) ── */
+
+static void cmos_write(uint8_t index, uint8_t value) {
+    port_write8(CMOS_ADDRESS_PORT, index);
+    port_write8(CMOS_DATA_PORT, value);
+}
+
+static uint8_t to_cmos(uint32_t value, uint8_t status_b) {
+    return (status_b & CMOS_BINARY_MODE) ? (uint8_t)value : (uint8_t)((value / 10) << 4 | value % 10);
+}
+
+static uint8_t hours_to_cmos(uint32_t hours, uint8_t status_b) {
+    if (status_b & CMOS_24_HOUR_MODE) return to_cmos(hours, status_b);
+    uint32_t half_day_hours = hours % HOURS_PER_HALF_DAY ? hours % HOURS_PER_HALF_DAY : HOURS_PER_HALF_DAY;
+    return (uint8_t)(to_cmos(half_day_hours, status_b) | (hours >= HOURS_PER_HALF_DAY ? CMOS_PM_BIT : 0));
+}
+
+/* Interrupts off, cmos_lock held: 0 disarms. */
+static void alarm_program(int64_t seconds) {
+    uint8_t status_b = cmos_read(CMOS_STATUS_B) & (uint8_t)~CMOS_ALARM_INTERRUPT;
+    cmos_write(CMOS_STATUS_B, status_b);
+    cmos_read(CMOS_STATUS_C);
+    if (!seconds) return;
+    uint32_t second_of_day = (uint32_t)(seconds % SECONDS_PER_DAY);
+    cmos_write(CMOS_ALARM_SECONDS, to_cmos(second_of_day % SECONDS_PER_MINUTE, status_b));
+    cmos_write(CMOS_ALARM_MINUTES, to_cmos(second_of_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE, status_b));
+    cmos_write(CMOS_ALARM_HOURS, hours_to_cmos(second_of_day / SECONDS_PER_HOUR, status_b));
+    cmos_write(CMOS_STATUS_B, status_b | CMOS_ALARM_INTERRUPT);
+}
+
+static void alarm_set(int64_t seconds) {
+    uint64_t flags = spinlock_acquire_save(&cmos_lock);
+    alarm_seconds = seconds;
+    alarm_program(seconds);
+    spinlock_release_restore(&cmos_lock, flags);
+    acpi_rtc_wake_enable(seconds != 0);
+}
+
+/* Status C read-to-clear acknowledges the interrupt; an alarm ends s2idle like a key press. */
+static void rtc_interrupt_handler(void *context) {
+    (void)context;
+    spinlock_acquire(&cmos_lock);
+    int fired = (cmos_read(CMOS_STATUS_C) & CMOS_ALARM_INTERRUPT) && alarm_seconds;
+    if (fired) {
+        alarm_seconds = 0;
+        alarm_program(0);
+    }
+    spinlock_release(&cmos_lock);
+    if (fired) system_sleep_wakeup_event();
+}
+
+void rtc_resume(void) {
+    int64_t now = rtc_read_unix_seconds();
+    uint64_t flags = spinlock_acquire_save(&cmos_lock);
+    if (alarm_seconds && alarm_seconds <= now) alarm_seconds = 0;   // it woke the machine; the reset cleared status C
+    alarm_program(alarm_seconds);
+    spinlock_release_restore(&cmos_lock, flags);
+}
+
+/* ── /sys/class/rtc/rtc0: name, since_epoch and wakealarm as Linux rtc-sysfs has them ── */
+
+static int name_show(void *object, text_t *text) { (void)object; return text_append_line(text, "rtc_cmos"); }
+
+static int since_epoch_show(void *object, text_t *text) {
+    (void)object;
+    return text_append_decimal_line(text, (uint64_t)rtc_read_unix_seconds());
+}
+
+static int wakealarm_show(void *object, text_t *text) {
+    (void)object;
+    int64_t seconds = alarm_seconds;
+    if (seconds) text_append_decimal_line(text, (uint64_t)seconds);
+    return 0;
+}
+
+/* "+N" is relative to now; an absolute time in the past disarms; a second alarm needs a 0 write first (-EBUSY). */
+static int wakealarm_store(void *object, const char *buffer, uint64_t length) {
+    (void)object;
+    int relative = length && buffer[0] == '+';
+    uint64_t value;
+    if (!text_parse_decimal(buffer + relative, length - relative, &value)) return -EINVAL;
+    int64_t now = rtc_read_unix_seconds();
+    int64_t seconds = relative ? now + (int64_t)value : (int64_t)value;
+    if (seconds <= now) { alarm_set(0); return 0; }
+    if (alarm_seconds) return -EBUSY;
+    if (seconds - now >= SECONDS_PER_DAY) return -EINVAL;
+    alarm_set(seconds);
+    return 0;
+}
+
+static const device_attribute_t name_attribute = { "name", SYSFS_READ_ONLY, name_show, NULL };
+static const device_attribute_t since_epoch_attribute = { "since_epoch", SYSFS_READ_ONLY, since_epoch_show, NULL };
+static const device_attribute_t wakealarm_attribute = { "wakealarm", SYSFS_READ_WRITE, wakealarm_show, wakealarm_store };
+static const device_attribute_t *const rtc_attributes[] = { &name_attribute, &since_epoch_attribute, &wakealarm_attribute, NULL };
+static const device_class_t rtc_class = { .name = "rtc" };
+static device_t rtc_device = { .name = "rtc0", .class = &rtc_class, .attributes = rtc_attributes };
+
+void rtc_device_initialize(void) {
+    idt_register_handler(IDT_VECTOR_LEGACY_IRQ_BASE + RTC_IRQ, rtc_interrupt_handler, NULL);
+    uint64_t flags = spinlock_acquire_save(&cmos_lock);
+    alarm_program(0);
+    spinlock_release_restore(&cmos_lock, flags);
+    io_apic_route_legacy_irq(RTC_IRQ, IDT_VECTOR_LEGACY_IRQ_BASE + RTC_IRQ);
+    device_add(&rtc_device);
 }

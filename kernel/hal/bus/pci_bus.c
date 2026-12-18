@@ -282,7 +282,7 @@ static int set_power_state(const pci_device_t *pci, uint8_t capability, uint16_t
     return control != UINT16_MAX && (control & PCI_POWER_STATE_MASK) == state;
 }
 
-/* D3hot only for a bound driver that can bring the device back (it has resume); others keep power and state. */
+/* D3hot only for a bound driver that can bring the device back (it has resume) and no wake source; others keep power and state. */
 static int pci_suspend(device_t *device) {
     pci_function_t *function = (pci_function_t *)device;
     const pci_device_t *pci = pci_device_of(device);
@@ -292,7 +292,7 @@ static int pci_suspend(device_t *device) {
     msi_save(pci, &function->saved);
     if (!msix_save(pci, &function->saved)) return -ENOMEM;
     uint8_t power = pci_find_capability(pci, PCI_CAPABILITY_POWER, 0);
-    int driver_resumes = device->driver && device->driver->power && device->driver->power->resume;
+    int driver_resumes = device->driver && device->driver->power && device->driver->power->resume && !device->wakeup_armed;
     function->saved.entered_d3_hot = power && driver_resumes && set_power_state(pci, power, PCI_POWER_STATE_D3_HOT);
     if (function->saved.entered_d3_hot) { serial_puts("[PM] "); serial_puts(device->name); serial_puts(" entered D3hot\n"); }
     return 0;
@@ -310,8 +310,7 @@ static int restore_configuration(const pci_device_t *pci, pci_saved_state_t *sav
         if (pci_configuration_read32(pci, (uint16_t)(index * 4)) != saved->header[index])
             pci_configuration_write32(pci, (uint16_t)(index * 4), saved->header[index]);
     uint16_t command = (uint16_t)saved->header[PCI_OFFSET_COMMAND / 4];
-    if (saved->entered_d3_hot)
-        pci_configuration_write16(pci, PCI_OFFSET_COMMAND, command & ~PCI_COMMAND_BUS_MASTER);
+    pci_configuration_write16(pci, PCI_OFFSET_COMMAND, command & ~PCI_COMMAND_BUS_MASTER);   // the MSI-X table is in a BAR
     msi_restore(pci, saved);
     int result = msix_restore(pci, saved);
     if (!result) pci_configuration_write16(pci, PCI_OFFSET_COMMAND, command);

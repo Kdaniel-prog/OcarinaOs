@@ -275,6 +275,14 @@ void cpu_frequency_initialize(void) {
         if (per_cpu_online_mask & (1ULL << cpu)) sched_request_reschedule(cpu);
 }
 
+void cpu_frequency_resume(void) {
+    for (uint32_t cpu = 0; cpu < online_cpu_limit(); cpu++) {
+        policies[cpu].current_khz = 0;   // unknown after the reset: the next decision programs the hardware
+        policies[cpu].setup_pending = 1;
+        cpu_frequency_limits_changed(cpu);
+    }
+}
+
 /* ── Self-test: schedutil decisions on a fake four-step driver ───────────── */
 
 #define SELF_TEST_STEP_COUNT         4

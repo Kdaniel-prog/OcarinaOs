@@ -81,14 +81,29 @@ static int uart_detect(void) {
     return present;
 }
 
-void serial_init(void) {
+static void uart_program(void) {
     port_write8(COM1 + UART_INTERRUPT_ENABLE, 0);
     port_write8(COM1 + UART_LINE_CONTROL, LINE_CONTROL_DIVISOR);
     port_write8(COM1 + UART_DIVISOR_LOW, BAUD_DIVISOR_115200);
     port_write8(COM1 + UART_DIVISOR_HIGH, 0);
     port_write8(COM1 + UART_LINE_CONTROL, LINE_CONTROL_8N1);
     port_write8(COM1 + UART_FIFO_CONTROL, FIFO_ENABLE_AND_CLEAR);
+}
+
+void serial_init(void) {
+    uart_program();
     uart_present = uart_detect();
+}
+
+void serial_resume(void) {
+    if (!uart_present) return;
+    uint64_t flags = spinlock_acquire_save(&serial_lock);
+    uart_program();
+    port_write8(COM1 + UART_MODEM_CONTROL, MODEM_CONTROL_NORMAL);
+    transmitting = 0;   // the transmit-empty interrupt it waited for went with the reset
+    port_write8(COM1 + UART_INTERRUPT_ENABLE, interrupt_enable_bits());
+    if (ring_used()) start_transmit_locked();
+    spinlock_release_restore(&serial_lock, flags);
 }
 
 static void receive_bytes(void) {

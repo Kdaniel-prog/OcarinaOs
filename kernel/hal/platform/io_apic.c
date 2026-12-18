@@ -6,6 +6,7 @@
 #include "hal/cpu/interrupts/local_apic.h"
 #include "hal/cpu/spinlock.h"
 #include "mm/virtual/vmm.h"
+#include "mm/heap/heap.h"
 
 #define IO_APIC_REGISTER_SELECT     0x00
 #define IO_APIC_REGISTER_WINDOW     0x10
@@ -39,6 +40,7 @@ typedef struct {
 static io_apic_t io_apics[ACPI_MAXIMUM_IO_APICS];
 static int io_apic_count;
 static spinlock_t io_apic_lock = SPINLOCK_INITIALIZER;
+static uint64_t *saved_entries;   /* every redirection entry, high word first, allocated only over a sleep */
 
 static uint32_t io_apic_read(const io_apic_t *io_apic, uint32_t register_index) {
     io_apic->registers[IO_APIC_REGISTER_SELECT / sizeof(uint32_t)] = register_index;
@@ -92,6 +94,31 @@ void io_apic_initialize(void) {
         serial_puts("\n");
     }
     serial_puts("[APIC] IOAPIC routing active, 8259 PIC masked\n");
+}
+
+/* Linux ioapic_suspend: the entries survive S3 in RAM only. */
+int io_apic_suspend(void) {
+    uint32_t total = 0;
+    for (int index = 0; index < io_apic_count; index++) total += io_apics[index].input_count;
+    saved_entries = kmalloc(total * sizeof(uint64_t));
+    if (!saved_entries) return 0;
+    uint64_t *entry = saved_entries;
+    for (int index = 0; index < io_apic_count; index++)
+        for (uint32_t input = 0; input < io_apics[index].input_count; input++) {
+            uint32_t register_index = IO_APIC_REDIRECTION_TABLE + input * 2;
+            *entry++ = (uint64_t)io_apic_read(&io_apics[index], register_index + 1) << 32 | io_apic_read(&io_apics[index], register_index);
+        }
+    return 1;
+}
+
+void io_apic_resume(void) {
+    legacy_pic_disable();
+    const uint64_t *entry = saved_entries;
+    for (int index = 0; entry && index < io_apic_count; index++)
+        for (uint32_t input = 0; input < io_apics[index].input_count; input++, entry++)
+            io_apic_set_entry(&io_apics[index], input, (uint32_t)*entry, (uint32_t)(*entry >> 32));
+    kfree(saved_entries);
+    saved_entries = NULL;
 }
 
 int io_apic_override_line(uint8_t irq, io_apic_line_t *line) {
