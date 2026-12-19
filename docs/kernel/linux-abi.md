@@ -607,6 +607,13 @@ Shared file regions that may become writable count in `vnode_t.writable_mappings
 seal a writable shared `mmap` is `EPERM` and a read-only one cannot be made writable by `mprotect` (`EACCES`), as since
 Linux 6.7. Checked by `OCARINA-ABI-MEMFD-SEALS`.
 
+## Real-time clock
+`/dev/rtc0` (and the link `/dev/rtc`, character device 252:0, mode 0600) is the CMOS clock, kept in UTC, as Linux
+`drivers/rtc/dev.c` (`kernel/hal/platform/time/rtc_device.c`). `RTC_RD_TIME` fills a `struct rtc_time`; `RTC_SET_TIME`
+needs `CAP_SYS_TIME` (`EACCES` without it), checks the fields as `rtc_valid_tm` does (`EINVAL`) and writes the clock
+(`[RTC] set to <date> UTC` on the serial port); other requests give `ENOTTY`. The time daemon and the setup wizard's
+Date and time page use it after setting `CLOCK_REALTIME` ([time-sync.md](../desktop/time-sync.md)).
+
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts
   from the CMOS clock. The vDSO reads the clock only when the TSC is the clock source ([vDSO](#vdso)).

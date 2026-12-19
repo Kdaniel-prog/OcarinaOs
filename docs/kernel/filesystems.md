@@ -64,6 +64,15 @@ when it is linked, and each directory keeps its entries in cookie order. The `ge
 the last entry returned (plus 2, after `.` and `..`), so unlinking or creating names during a directory scan never
 skips or repeats a surviving entry, as on Linux.
 
+### Boot archives
+A Limine module whose command line is `archive:<name>` is a cpio archive in the `newc` format (what `cpio -H newc` and
+Linux initramfs use) that `boot_archive_install` (`kernel/vfs/pseudo_filesystems/ramfs/boot_archive.c`) unpacks into
+the ramfs at boot: directories, regular files (their data stays in the module's memory) and symbolic links; missing
+parent directories are created, other entry types are refused. The log says `[VFS] archive: unpacked <name>` or `damaged <name>`.
+`tools/cpio_archive.py` packs them at build time. The release ISO carries three: `keymaps` (the compositor's keymaps,
+[compositor.md](../desktop/compositor.md#keyboard-layouts)), `zoneinfo` (`/usr/share/zoneinfo`) and `voice` (the voice
+service, [voice.md](../desktop/voice.md)); one module instead of hundreds keeps the Limine configuration short.
+
 ### Change notification (`kernel/vfs/notify.c`)
 inotify (`kernel/compatibility/linux/file/inotify/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
 attached to a vnode (`vfs_notify_watch_attach`); the vnodes with watches live in an AVL tree keyed by address, so an
