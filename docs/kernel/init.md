@@ -44,8 +44,10 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 
 Shipped services: `splash` (`progress=yes`), `hello`, `drm_test`, `alsa_test`, `uevent_test` (run once), `compositor`
 (`/usr/bin/ocarina-compositor`, `restart=always`, `display=yes`, `ready=notify` once its Wayland socket listens, [compositor.md](../desktop/compositor.md)),
-`setup` (`/usr/bin/ocarina-setup`, `after=compositor`, `restart=on-failure`); `installer` (idle unless the
-boot entry has `ocarina.install=`, [installer.md](../desktop/installer.md)).
+`setup` (`/usr/bin/ocarina-setup`, `after=compositor mounts`, `restart=on-failure`, `ready=notify` once setup is over),
+`desktop` and `taskbar` (`after=compositor setup`, [setup-wizard.md](../desktop/setup-wizard.md#services));
+`installer` (idle unless the boot entry has `ocarina.install=`, [installer.md](../desktop/installer.md)).
+A service named in `after=` that is not installed counts as ready.
 
 ## Boot splash
 Init opens a pipe (`O_CLOEXEC`) and starts the `progress=yes` service first, with the read end as its standard input.

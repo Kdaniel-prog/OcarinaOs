@@ -1,4 +1,4 @@
 command=/usr/bin/ocarina-desktop
-after=compositor
+after=compositor setup
 restart=on-failure
 description=Starting the desktop icons

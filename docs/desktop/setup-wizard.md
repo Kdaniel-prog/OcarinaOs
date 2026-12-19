@@ -122,6 +122,16 @@ copied as `<user>.png`). Log: `[setup] account <user> saved`.
 The page shows the steps, the percentage and the time left; a failure shows the installer's reason and a way back.
 After `installed`, Done opens; Restart now runs `reboot`, and the installed system starts without the wizard.
 
+## Services
+Setup owns the screen and the keyboard until it is over, like the Windows first-boot setup: the `desktop` and
+`taskbar` services ([shell.md](shell.md)) list `setup` in `after=`, and the `setup` service has `ready=notify`
+([init.md](../kernel/init.md#service-files)). `ocarina-setup` writes its readiness line only when its window closes
+normally (Restart later, or Alt+F4), so in the live session the shell starts after setup and never next to it; Restart
+now reboots first. The descriptor is marked close-on-exec, so the installer setup starts never holds it. An installed
+system has no `setup` service (`--configured`), and init treats a missing dependency as ready, so it boots straight
+to the desktop. A system installed without the wizard (`ocarina.install=`, `--from-command-line`) keeps the service
+and runs setup once before the desktop. Keeping the shell out of the live session also saves its RAM there.
+
 ## Answers
 `setup_answers_t` holds every answer; `setup_answers_save` writes them whenever a page is left. Each file is written
 beside the old one (`<path>.new`) and renamed over it, so a reader never sees half a file. The files are `key=value`
@@ -170,7 +180,8 @@ lines (UTF-8, one setting per line). The wizard runs in the live session, so the
 `make test` step 38, `tools/test/system/setup_install_test.sh`: QEMU `q35` with OVMF, 1920×1080, an empty 64 GB
 (sparse) virtio disk. QMP walks every page with the keyboard as a user would (Enter on most pages; on the Account page
 it types the name "kovacs anna" and a password, Tab and Enter; on the Apps page it unticks Steam and ticks
-LibreOffice), Install runs, Restart now reboots. The host then checks the GPT (`sgdisk -v`), the ext4 root
+LibreOffice), Install runs, Restart now reboots; the desktop and taskbar must not start in that live session
+([Services](#services)). The host then checks the GPT (`sgdisk -v`), the ext4 root
 (`e2fsck -fn`, clean), every answer file and the account in `/etc/passwd`, and boots the disk alone: the root is found
 by PARTUUID, init starts the compositor, the wizard does not start again, and the desktop takes over: the desktop and
 the taskbar map their layer surfaces, QMP taps the Windows key, moves the mouse over a Start tile and back (the screen above the

@@ -203,6 +203,7 @@ for line in "[setup] page 1: Language" "[setup] page 7: Personal or work" "[setu
     expect_line "$work/live.log" "$line" "live: $line"
 done
 if grep -qF "[installer] FAILED" "$work/live.log"; then report FAIL "live: the installer reported no failure"; else report PASS "live: the installer reported no failure"; fi
+if grep -qE "\[init\] started (desktop|taskbar)" "$work/live.log"; then report FAIL "live: the desktop and taskbar wait until setup is over"; else report PASS "live: the desktop and taskbar wait until setup is over"; fi
 expect_no_crash "$work/live.log" "live: no CPU exception"
 disk_checks live
 

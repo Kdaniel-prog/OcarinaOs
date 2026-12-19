@@ -13,7 +13,9 @@ client drawn by the toolkit ([compositor.md](compositor.md#toolkit)); the compos
 | `ocarina-settings` | `distribution/desktop/settings/` | `xdg_toplevel` |
 | `ocarina-task-manager` | `distribution/desktop/task_manager/` | `xdg_toplevel` |
 
-The `desktop` and `taskbar` services start the first two after the compositor (`restart=on-failure`); the others are
+The `desktop` and `taskbar` services start the first two after the compositor and after setup is over
+(`after=compositor setup`, `restart=on-failure`): setup owns the screen while it runs, and an installed system has no
+setup service, so it starts them at once ([setup-wizard.md](setup-wizard.md#services)). The others are
 started from the taskbar, Start or the desktop. `distribution/wayland.mk` builds them, `distribution/image.mk` puts them in
 `/usr/bin` and `limine.conf` loads them as boot modules, so the live system and an installed one have the same files.
 

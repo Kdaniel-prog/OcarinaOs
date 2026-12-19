@@ -120,7 +120,8 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
 - <a id="layer-shell"></a>Layer shell (`layer_shell/`): surfaces on the background, bottom, top and overlay layers,
   placed by their anchors, size and margins. Exclusive surfaces go first, top layer down, each taking its zone off the
   usable area; maximized and snapped windows follow that area when it changes. A surface that asks for the keyboard
-  exclusively gets every key while it is mapped; an on-demand one gets the keyboard when clicked. A tap of the Windows
+  exclusively gets every key while it is mapped; an on-demand one gets the keyboard only when clicked, so mapping it
+  never takes the keyboard from a window. A tap of the Windows
   key alone goes to the surface with the namespace `taskbar`, which opens Start.
 - <a id="stacking"></a>Stacking (`scene.c`): background and bottom layers, then the windows (the one used last on top),
   then the top and overlay layers. A fullscreen window on top covers the taskbar too, like a game on Windows, until Start
