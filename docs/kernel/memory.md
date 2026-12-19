@@ -110,7 +110,14 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
   instead of 31 in the 128-byte class). `vnode_t` and `open_file_t` are exactly 64 bytes, so the 64-byte class already packs them.
 - **Partial list.** Each cache keeps a doubly linked list of slabs that have a free slot, and at most **one** fully
   free slab; a second empty slab goes straight back to the PMM. Idle cost: at most one spare page per cache.
-- **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock; counters are atomic.
+- **Per-CPU caches** (Linux SLUB's per-CPU freelists). Each CPU keeps up to 8 free slots of every size class in a
+  page made at its first allocation. `kmalloc` and `kfree` of a size class take and return slots there with interrupts
+  off and no lock, so an alloc/free pair on one CPU touches no shared cache line. An empty cache takes 4 slots from the
+  slabs, and a full one gives its oldest 4 back, each under one cache-lock hold. Slots in a CPU cache keep their
+  free tag, so a double free is still caught: the tag byte is swapped atomically. The byte counters per tag are per
+  CPU and summed by `heap_tag_bytes`. Idle cost: one page per CPU plus at most 8 slots per class, which may keep that
+  many slabs from going back to the PMM. Dedicated caches (`SLAB_CACHE`) stay on their lock.
+- **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock.
 - Network packets do not use the heap: drivers receive into their DMA rings and the stack works on static frames.
 - **No fixed object pools** for AF_UNIX sockets (endpoint from the 1008-byte class + a one-page receive ring, on a list
   for path lookup) and `/dev/shm` objects: they are allocated per object. NT handle tables are per process, allocated

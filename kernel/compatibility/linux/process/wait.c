@@ -158,6 +158,7 @@ static int deferred_wake_finished(void *queue) { return __atomic_load_n(&deferre
 
 /* A queue the services thread is waking right now is freed only after that wake. */
 void linux_wait_queue_destroy(linux_wait_queue_t *queue) {
+    if (!__atomic_load_n(&queue->deferred_events, __ATOMIC_ACQUIRE) && deferred_wake_finished(queue)) return;   /* no shared lock for the common case */
     uint64_t flags = spinlock_acquire_save(&deferred_lock);
     if (queue->deferred_events) deferred_unlink(queue);
     queue->deferred_events = 0;
