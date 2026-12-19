@@ -67,6 +67,8 @@ static void initcalls_run(void *argument)
            ? "TTM system and VRAM placement, exhaustion and reuse" : "FAILED: TTM resource placement");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_self_test()
            ? "DRM range, buddy, DMA reservation and scheduler job" : "FAILED: DRM memory, DMA reservation or scheduler");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_i2c_bit_self_test()
+           ? "i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM" : "FAILED: i2c-algo-bit DDC read");
 }
 
 void linux_compatibility_initialize(void)

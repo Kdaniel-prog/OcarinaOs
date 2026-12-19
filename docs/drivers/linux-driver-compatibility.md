@@ -299,6 +299,16 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
   page pool for a recycled pool page (`pp_recycle`) and to `page_frag_free` otherwise.
   `skb_add_rx_frag` still copies the fragment into the linear part, then drops its page reference the same way.
 
+### I2C and DDC
+- `device/i2c.c` is the part of Linux's I2C core GPU drivers use: `i2c_add_adapter` and `i2c_add_numbered_adapter`
+  number adapters with an IDA and register them as `i2c-<n>` devices, `i2c_del_adapter` waits for the release, and
+  `i2c_transfer` holds the adapter's bus lock (`lock_ops`, else one shared mutex) and retries on `-EAGAIN`.
+- Linux's `drivers/i2c/algos/i2c-algo-bit.c` is built unmodified (`CONFIG_I2C_ALGOBIT`): drivers that bit-bang DDC
+  over GPIO pins (radeon, i915's GMBUS fallback, many display bridges) hand it their line callbacks.
+- Boot self-test (`device/i2c_bit_self_test.c`): a simulated EDID EEPROM at address 0x50 answers on two open-drain
+  lines; `drm_probe_ddc` finds it, an offset write plus repeated-START read returns the 128-byte base block, and
+  `drm_edid_valid` accepts it (`[linux] self-test: i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM`).
+
 ### Write-combining
 - A Linux driver's memory type reaches the user's page tables. `vmf_insert_pfn` records the area's `vm_page_prot`,
   `remap_pfn_range` its own protection; `linux_compatibility_mapping_page` returns the physical address with the
@@ -330,7 +340,9 @@ The `linux-init` thread runs three checks before the initcalls; smoke step 7 exp
 - `request_firmware_nowait` runs the load on `system_wq`.
 - The VFS root is a ramfs filled from Limine modules: a module whose command line is `firmware:<name>` becomes
   `/lib/firmware/<name>` (`kernel/core/main.c`). The Linux-compat ISO packs `regulatory.db` this way.
-- Loading from the root disk comes with the H5 root filesystem.
+- The shim starts after `root=PARTUUID=` switched `/` to the disk (`root_filesystem_mount` runs first in `kmain`),
+  so an installed system loads `/lib/firmware/<name>` from its root partition; files must be stored uncompressed
+  (Linux's `.zst`/`.xz` fallback is not built).
 - `linux-firmware` has its own per-file licenses. Like the kernel source, it is fetched at build time, only the files
   a driver needs, and is never committed.
 
@@ -473,7 +485,8 @@ framebuffer.
     `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM. User mappings honour the driver's memory type and
     `set_pages_array_wc` flushes caches since 2026-12-19 (see "Write-combining"); the direct-map split is open.
   - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
-  - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration.
+  - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration. I2C adapters and
+    `i2c-algo-bit` done 2026-12-19 (see "I2C and DDC").
 - [ ] 2.3 **`/dev/dri/card0` and `renderD128`.**
   - Bridge `struct file_operations` (open, release, `unlocked_ioctl`, mmap, poll, read) onto devfs.
   - `vm_area_struct` + `vm_operations_struct.fault` onto the VMM page-fault path, so GEM objects can be mmapped.

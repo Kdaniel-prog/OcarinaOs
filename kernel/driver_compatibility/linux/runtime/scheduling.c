@@ -336,6 +336,11 @@ int __cond_resched(void)
     return 1;
 }
 
+void yield(void)
+{
+    task_yield();
+}
+
 void msleep(unsigned int milliseconds)
 {
     long timeout = (long)msecs_to_jiffies(milliseconds) + 1;

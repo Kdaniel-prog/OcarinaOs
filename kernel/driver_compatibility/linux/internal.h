@@ -37,6 +37,7 @@ bool linux_compatibility_workqueues_initialize(void);
 /* Boot self-tests (docs/drivers/linux-driver-compatibility.md, "Self-tests"); true when they pass. */
 bool linux_compatibility_workqueue_self_test(void);
 bool linux_compatibility_interrupt_self_test(void);
+bool linux_compatibility_i2c_bit_self_test(void);
 bool linux_compatibility_graphics_self_test(void);
 bool linux_compatibility_graphics_memory_self_test(void);
 bool linux_compatibility_graphics_address_self_test(void);
