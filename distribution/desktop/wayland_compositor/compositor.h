@@ -155,14 +155,29 @@ typedef struct {
     box_t     panel;
 } window_switcher_t;
 
+/* A display device under the shared renderer (output/output.c): /dev/fb0, or KMS on /dev/dri/card0. */
 typedef struct {
-    uint32_t          *framebuffer;        /* /dev/fb0 mapping */
-    uint32_t           width, height, stride_bytes;
+    const char *name;                      /* the device in the "[wayland] output" line */
+    /* Shows the damaged part of output.screen; the backend calls output_presented() once it is on the screen. */
+    void (*present)(compositor_t *compositor, pixman_region32_t *damage);
+    /* The pointer moved, or its image changed too; returns 1 when a hardware cursor shows it. NULL: never. */
+    int  (*cursor_update)(compositor_t *compositor, int image_changed);
+} output_backend_t;
+
+#define OUTPUT_DEFAULT_REFRESH_MILLIHERTZ 60000
+
+typedef struct {
+    const output_backend_t *backend;
+    uint32_t           width, height;
+    int32_t            refresh_millihertz;
     pixman_image_t    *screen;             /* shadow image the frame is composed in */
-    pixman_image_t    *scanout;            /* wraps the framebuffer */
     pixman_region32_t  damage;             /* screen coordinates, repainted on the next idle */
     int                repaint_scheduled;
-    struct wl_event_source *frame_timer;   /* frame callbacks fire one refresh after a repaint */
+    int                presenting;         /* a frame is on its way to the screen: new damage waits for output_presented() */
+    int                hardware_cursor;    /* the backend shows the pointer, so frames leave it out */
+    uint32_t           frames_presented;   /* logged on SIGUSR1 */
+    struct wl_event_source *frame_timer;   /* a refresh without a flip event: frame callbacks, or the fbdev frame */
+    struct wl_list     resources;          /* bound wl_output resources, told about a new mode */
     box_t              usable;             /* the screen less the layer surfaces' exclusive zones (the taskbar) */
 } output_t;
 
@@ -183,12 +198,26 @@ struct compositor {
 /* main.c */
 uint32_t compositor_time_milliseconds(void);
 
-/* output.c */
+/* output/output.c */
 int  output_initialize(compositor_t *compositor);
 void output_schedule_repaint(compositor_t *compositor);
 void output_damage_box(compositor_t *compositor, const box_t *box);
 void output_damage_region(compositor_t *compositor, pixman_region32_t *region);
 void output_damage_whole(compositor_t *compositor);
+/* The pointer moved, or its image changed too: the backend's cursor plane follows, or the frame draws it. */
+void output_cursor_update(compositor_t *compositor, int image_changed);
+/* For the backends: copy the screen image, report a shown frame, change the mode. */
+void output_copy_to(compositor_t *compositor, pixman_image_t *destination, pixman_region32_t *region);
+void output_presented(compositor_t *compositor);
+/* No flip event will come: the frame counts as shown one refresh later. */
+void output_presented_after_refresh(compositor_t *compositor);
+int  output_resize(compositor_t *compositor, uint32_t width, uint32_t height);
+
+/* output/framebuffer/framebuffer.c */
+int framebuffer_output_initialize(compositor_t *compositor);
+
+/* output/kms/kms.c: accept_firmware 0 leaves the firmware's display-only card to /dev/fb0 */
+int kms_output_initialize(compositor_t *compositor, int accept_firmware);
 
 /* surface.c */
 int        surface_globals_initialize(compositor_t *compositor);
@@ -223,9 +252,12 @@ box_t window_placement_box(compositor_t *compositor, window_placement_t placemen
 void window_resize_motion(window_t *window, position_t pointer, position_t start);
 /* The usable area changed (the taskbar appeared): maximized and snapped windows follow it. */
 void windows_usable_area_changed(compositor_t *compositor);
+/* Fullscreen windows get the new output size. */
+void windows_output_resized(compositor_t *compositor);
 
 /* layer_shell/layer_shell.c */
 int  layer_shell_initialize(compositor_t *compositor);
+void layer_shell_output_resized(compositor_t *compositor);
 void layer_surface_committed(layer_surface_t *layer, pixman_region32_t *damage);
 void layer_surface_destroyed(layer_surface_t *layer);
 /* The mapped layer surface with this namespace, or NULL. */
@@ -264,6 +296,13 @@ void seat_focus_surface(compositor_t *compositor, surface_t *surface);
 void seat_keyboard_exclusive_changed(compositor_t *compositor);
 void seat_begin_grab(compositor_t *compositor, window_t *window, grab_kind_t grab);
 void seat_cursor_committed(compositor_t *compositor);
+/* Draws the pointer into the frame, unless it is hidden or a hardware cursor shows it. */
 void seat_draw_cursor(compositor_t *compositor);
+/* Where the pointer image lies on the screen (its hotspot at the pointer). */
+box_t seat_cursor_box(compositor_t *compositor);
+/* Draws the pointer image with its top-left corner at x, y (into a hardware cursor buffer, too). */
+void seat_cursor_paint(compositor_t *compositor, pixman_image_t *destination, int32_t x, int32_t y);
+/* The pointer stays on a smaller screen. */
+void seat_output_resized(compositor_t *compositor);
 /* Refreshes the pointer focus after the scene changed under a still pointer. */
 void seat_pointer_refresh(compositor_t *compositor);

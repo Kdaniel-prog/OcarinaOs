@@ -76,3 +76,9 @@ void windows_usable_area_changed(compositor_t *compositor) {
     wl_list_for_each(window, &compositor->windows, link)
         if (window->placement != WINDOW_NORMAL) window_set_placement(window, window->placement);
 }
+
+void windows_output_resized(compositor_t *compositor) {
+    window_t *window;
+    wl_list_for_each(window, &compositor->windows, link)
+        if (window->fullscreen) window_send_configure(window, window->activated);
+}
