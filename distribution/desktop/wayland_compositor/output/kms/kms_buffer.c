@@ -53,14 +53,11 @@ void kms_buffer_destroy(int card, kms_buffer_t *buffer) {
 }
 
 int kms_buffers_create(kms_device_t *device) {
-    for (int index = 0; index < KMS_BUFFER_COUNT; index++) {
-        kms_buffer_t *buffer = &device->buffers[index];
-        buffer->width = device->pipe.mode.hdisplay;
-        buffer->height = device->pipe.mode.vdisplay;
-        if (kms_buffer_create(device->card, buffer, DRM_FORMAT_XRGB8888) < 0) { kms_buffers_destroy(device); return -1; }
-    }
-    device->front = 0;
-    return 0;
+    kms_buffer_t *buffer = &device->buffers[0];
+    buffer->width = device->pipe.mode.hdisplay;
+    buffer->height = device->pipe.mode.vdisplay;
+    device->front = device->drawn = 0;
+    return kms_buffer_create(device->card, buffer, DRM_FORMAT_XRGB8888);
 }
 
 void kms_buffers_destroy(kms_device_t *device) {

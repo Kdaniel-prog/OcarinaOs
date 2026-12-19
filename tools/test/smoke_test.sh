@@ -61,7 +61,7 @@ uefi_checks=(
     "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
-    "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once the DRM test has dropped it"
+    "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once, started after the DRM test has exited (ready=exit)"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"

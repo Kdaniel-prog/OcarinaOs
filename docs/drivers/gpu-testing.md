@@ -135,8 +135,8 @@ touched: the image runs from RAM.
 The desktop on a real card: as long as only the firmware scanout exists, the compositor draws on `/dev/fb0`
 (`[wayland] output WxH on /dev/fb0`). Once a native driver owns `/dev/dri/card0` and releases `/dev/fb0`, it must log
 `[wayland] output WxH on /dev/dri/card0 (KMS)` and `[wayland] KMS: atomic commits, hardware cursor plane` (or
-`legacy page flips`), then `[wayland] listening on wayland-0`. `KMS: commit failed` or `waiting for DRM master` without
-`DRM master acquired` points at the driver's atomic or master handling ([compositor.md](../desktop/compositor.md#output)).
+`legacy page flips`), then `[wayland] listening on wayland-0`. `KMS: commit failed`, `KMS: DIRTYFB failed` or
+`cannot become DRM master` points at the driver's atomic, dirty-framebuffer or master handling ([compositor.md](../desktop/compositor.md#output)).
 Plugging another monitor in must log a new `[wayland] output` line.
 
 ## Compatibility matrix

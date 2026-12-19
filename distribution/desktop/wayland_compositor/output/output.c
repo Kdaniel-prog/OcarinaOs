@@ -1,11 +1,13 @@
-/* distribution/desktop/wayland_compositor/output/output.c — the screen: shadow image, damage-based repaint, presentation, wl_output (docs/desktop/compositor.md#output). */
+/* distribution/desktop/wayland_compositor/output/output.c — the screen: damage-based repaint into the backend's image, presentation, wl_output (docs/desktop/compositor.md#output). */
 #include "compositor.h"
 #include <signal.h>
 #include <stdio.h>
+#include <time.h>
 
 #define REFRESH_MILLISECONDS 16
 #define BACKGROUND_COLOR     { 0x0200, 0x0600, 0x1800, 0xFFFF }   /* the splash background until the shell draws a wallpaper */
 #define OUTPUT_VERSION       4
+#define SECONDS_PER_MINUTE   60
 
 static void output_send_frame_callbacks(compositor_t *compositor) {
     uint32_t time = compositor_time_milliseconds();
@@ -36,14 +38,6 @@ void output_presented_after_refresh(compositor_t *compositor) {
     wl_event_source_timer_update(compositor->output.frame_timer, REFRESH_MILLISECONDS);
 }
 
-void output_copy_to(compositor_t *compositor, pixman_image_t *destination, pixman_region32_t *region) {
-    output_t *output = &compositor->output;
-    pixman_image_set_clip_region32(destination, region);
-    pixman_image_composite32(PIXMAN_OP_SRC, output->screen, NULL, destination, 0, 0, 0, 0, 0, 0,
-                             (int32_t)output->width, (int32_t)output->height);
-    pixman_image_set_clip_region32(destination, NULL);
-}
-
 static void output_compose(compositor_t *compositor) {
     output_t *output = &compositor->output;
     pixman_image_set_clip_region32(output->screen, &output->damage);
@@ -63,6 +57,8 @@ static void output_repaint(void *data) {
     output->repaint_scheduled = 0;
     if (output->presenting) return;   /* output_presented() repaints what came in meanwhile */
     if (pixman_region32_not_empty(&output->damage)) {
+        output->screen = output->backend->frame_begin(compositor, &output->damage);
+        if (!output->screen) return;   /* the backend damages the screen again once it can show it */
         output_compose(compositor);
         output->presenting = 1;
         wl_event_source_timer_update(output->frame_timer, 0);
@@ -134,21 +130,11 @@ static void output_announce(const output_t *output) {
     fprintf(stderr, "[wayland] output %ux%u on %s\n", output->width, output->height, output->backend->name);
 }
 
-static int output_screen_create(output_t *output) {
-    pixman_image_t *screen = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, (int)output->width, (int)output->height, NULL, 0);
-    if (!screen) return -1;
-    if (output->screen) pixman_image_unref(output->screen);
-    output->screen = screen;
-    return 0;
-}
-
 /* A hot-plugged display with another mode: clients, layers and windows follow the new size. */
-int output_resize(compositor_t *compositor, uint32_t width, uint32_t height) {
+void output_resize(compositor_t *compositor, uint32_t width, uint32_t height) {
     output_t *output = &compositor->output;
-    uint32_t old_width = output->width, old_height = output->height;
     output->width = width;
     output->height = height;
-    if (output_screen_create(output) < 0) { output->width = old_width; output->height = old_height; return -1; }
     output_announce(output);
     struct wl_resource *resource;
     wl_resource_for_each(resource, &output->resources) output_send_mode(resource, output);
@@ -156,14 +142,13 @@ int output_resize(compositor_t *compositor, uint32_t width, uint32_t height) {
     layer_shell_output_resized(compositor);
     windows_output_resized(compositor);
     output_damage_whole(compositor);
-    return 0;
 }
 
-/* SIGUSR1 logs how many frames reached the screen, so a test can see that an idle desktop shows none. */
+/* SIGUSR1 logs the frames shown so far and the second of the minute: a test sees that an idle desktop shows none outside the clock's minute tick. */
 static int output_report_requested(int signal_number, void *data) {
     (void)signal_number;
     const compositor_t *compositor = data;
-    fprintf(stderr, "[wayland] frames presented: %u\n", compositor->output.frames_presented);
+    fprintf(stderr, "[wayland] frames presented: %u at second %ld\n", compositor->output.frames_presented, (long)(time(NULL) % SECONDS_PER_MINUTE));
     return 0;
 }
 
@@ -179,7 +164,7 @@ int output_initialize(compositor_t *compositor) {
     wl_list_init(&output->resources);
     output->refresh_millihertz = OUTPUT_DEFAULT_REFRESH_MILLIHERTZ;
     output->frame_timer = wl_event_loop_add_timer(compositor->loop, output_frame_timer_fired, compositor);
-    if (!output->frame_timer || output_backend_initialize(compositor) < 0 || output_screen_create(output) < 0) return -1;
+    if (!output->frame_timer || output_backend_initialize(compositor) < 0) return -1;
     output->usable = (box_t){ 0, 0, (int32_t)output->width, (int32_t)output->height };
     if (!wl_global_create(compositor->display, &wl_output_interface, OUTPUT_VERSION, compositor, output_bind)) return -1;
     if (!wl_event_loop_add_signal(compositor->loop, SIGUSR1, output_report_requested, compositor)) return -1;

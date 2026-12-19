@@ -11,13 +11,12 @@
 #define FIRMWARE_DRIVER_NAME      "simpledrm"   /* our firmware scanout, named like Linux's */
 #define DRIVER_NAME_SIZE          32
 #define EVENT_BUFFER_SIZE         1024
-#define MASTER_RETRY_MILLISECONDS 500           /* only while another program holds DRM master */
 #define DEFAULT_CURSOR_SIZE       64
 #define MILLIHERTZ_PER_HERTZ      1000
 
 kms_device_t kms_device;
 
-static const output_backend_t kms_backend = { KMS_CARD_PATH " (KMS)", kms_present, kms_cursor_update };
+static const output_backend_t kms_backend = { KMS_CARD_PATH " (KMS)", kms_frame_begin, kms_present, kms_cursor_update };
 
 int64_t kms_ioctl(int card, unsigned long request, void *argument) {
     int result;
@@ -48,29 +47,30 @@ void kms_display_restart(kms_device_t *device) {
     device->cursor.image_dirty = 1;
     for (int index = 0; index < KMS_BUFFER_COUNT; index++) {
         kms_buffer_t *buffer = &device->buffers[index];
+        if (!buffer->width) continue;
         pixman_region32_reset(&buffer->stale, &(pixman_box32_t){ 0, 0, (int32_t)buffer->width, (int32_t)buffer->height });
     }
     output_damage_whole(device->compositor);
 }
 
-static int master_acquire(kms_device_t *device) {
-    if (kms_ioctl(device->card, DRM_IOCTL_SET_MASTER, NULL)) return -1;
+/* Init starts the compositor after the boot's DRM test has exited (docs/kernel/init.md), so the card is free. */
+static int64_t master_acquire(kms_device_t *device) {
+    int64_t result = kms_ioctl(device->card, DRM_IOCTL_SET_MASTER, NULL);
+    if (result) return result;
     device->master = 1;
     fprintf(stderr, "[wayland] KMS: DRM master acquired\n");
     return 0;
 }
 
-static int master_retry(void *data) {
-    kms_device_t *device = data;
-    if (master_acquire(device) < 0) wl_event_source_timer_update(device->master_timer, MASTER_RETRY_MILLISECONDS);
-    else kms_display_restart(device);
-    return 0;
+void kms_master_lost(kms_device_t *device) {
+    if (device->master) fprintf(stderr, "[wayland] KMS: DRM master lost, the screen waits until it is back\n");
+    device->master = 0;
 }
 
-void kms_master_lost(kms_device_t *device) {
-    fprintf(stderr, device->master ? "[wayland] KMS: DRM master lost, waiting for it\n" : "[wayland] KMS: waiting for DRM master\n");
-    device->master = 0;
-    wl_event_source_timer_update(device->master_timer, MASTER_RETRY_MILLISECONDS);
+int kms_master_regain(kms_device_t *device) {
+    if (master_acquire(device)) return -1;
+    kms_display_restart(device);
+    return 0;
 }
 
 /* Flip events of our commits; a read may carry several. */
@@ -108,6 +108,12 @@ static int device_open(kms_device_t *device, int accept_firmware) {
         close(device->card);
         return -1;
     }
+    int64_t master = master_acquire(device);
+    if (master) {
+        fprintf(stderr, "[wayland] KMS: cannot become DRM master of " KMS_CARD_PATH ": %s\n", strerror((int)-master));
+        close(device->card);
+        return -1;
+    }
     device->atomic = client_capability_set(device->card, DRM_CLIENT_CAP_ATOMIC);
     if (device->atomic) client_capability_set(device->card, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT);
     if (kms_pipe_choose(device, &device->pipe) == 0 && kms_buffers_create(device) == 0) return 0;
@@ -117,8 +123,7 @@ static int device_open(kms_device_t *device, int accept_firmware) {
 
 static int device_events_initialize(kms_device_t *device) {
     struct wl_event_loop *loop = device->compositor->loop;
-    device->master_timer = wl_event_loop_add_timer(loop, master_retry, device);
-    if (!device->master_timer || !wl_event_loop_add_fd(loop, device->card, WL_EVENT_READABLE, card_readable, device)) return -1;
+    if (kms_frame_initialize(device) < 0 || !wl_event_loop_add_fd(loop, device->card, WL_EVENT_READABLE, card_readable, device)) return -1;
     if (kms_hotplug_initialize(device) < 0) fprintf(stderr, "[wayland] KMS: no uevent socket, displays plugged in later stay dark\n");
     return 0;
 }
@@ -132,7 +137,11 @@ int kms_output_initialize(compositor_t *compositor, int accept_firmware) {
     kms_device_t *device = &kms_device;
     device->compositor = compositor;
     if (device_open(device, accept_firmware) < 0) return -1;
-    if (device_events_initialize(device) < 0) { close(device->card); return -1; }
+    if (device_events_initialize(device) < 0) {
+        kms_buffers_destroy(device);
+        close(device->card);
+        return -1;
+    }
     cursor_initialize(device);
     device->connected = 1;
     compositor->output.width = device->pipe.mode.hdisplay;
@@ -142,6 +151,5 @@ int kms_output_initialize(compositor_t *compositor, int accept_firmware) {
     fprintf(stderr, "[wayland] KMS: %s, %s\n", device->atomic ? "atomic commits" : "legacy page flips",
             !device->cursor.supported ? "no hardware cursor" : device->cursor.legacy ? "legacy hardware cursor" : "hardware cursor plane");
     device->modeset_needed = device->cursor_dirty = device->cursor.image_dirty = 1;
-    if (master_acquire(device) < 0) kms_master_lost(device);
     return 0;
 }

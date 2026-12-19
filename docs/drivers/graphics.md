@@ -244,14 +244,18 @@ return to its baseline afterwards.
 Untested: `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes, INTx completion.
 
 The Wayland compositor is the everyday KMS client ([compositor.md](../desktop/compositor.md#output)): on virtio-gpu it
-holds DRM master, flips two dumb buffers with nonblocking atomic commits (the first one with `ALLOW_MODESET`), moves
-the pointer on the cursor plane and reprobes the connectors on the card's `HOTPLUG=1` uevent. On the firmware scanout
-it keeps using `/dev/fb0` while that works. At boot `drm_test` opens `card0` first and is master until it exits; the
-compositor waits and retries `SET_MASTER`, so the UEFI boot of `make test` step 3 checks both
-(`[wayland] KMS: DRM master acquired` after the `drm-test` lines). Step 29 boots the compositor alone on virtio-gpu:
-KMS output, cursor plane, an idle desktop that presents (almost) no frames, and a QMP screendump of the scanout.
-A console resize through QEMU's D-Bus display (`SetUIInfo` on `Console_0`) changes the preferred mode; the
-compositor follows with new buffers and `[wayland] output 1024x768 on /dev/dri/card0 (KMS)` (checked by hand).
+holds DRM master and draws straight into a dumb buffer: one buffer updated with `DIRTYFB` while frames are sparse,
+a second one flipped with nonblocking atomic commits while they come back to back (the first commit with
+`ALLOW_MODESET`). It moves the pointer on the cursor plane and reprobes the connectors on the card's `HOTPLUG=1`
+uevent. On the firmware scanout it keeps using `/dev/fb0` while that works. At boot `drm_test` opens `card0` first and
+is master until it exits; init starts the compositor only after that (`after=drm_test`, `ready=exit`), so the UEFI
+boot of `make test` step 3 checks both (`[wayland] KMS: DRM master acquired` after the `drm-test` lines). Step 29
+boots the compositor alone on virtio-gpu: KMS output, cursor plane, an idle desktop that presents no frame, and a QMP
+screendump of the scanout. The kernel keeps no RAM copy of the console for virtio-gpu: the boot framebuffer it can
+fall back to is the card's VGA memory, so there is nothing to free once the compositor is master (only the firmware
+`simpledrm` driver saves the console in RAM while a client's buffer is shown, and the compositor leaves that card to
+`/dev/fb0`). A console resize through QEMU's D-Bus display (`SetUIInfo` on `Console_0`) changes the preferred mode;
+the compositor follows with a new buffer and `[wayland] output 1024x768 on /dev/dri/card0 (KMS)` (checked by hand).
 
 GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD/NVIDIA/Intel compatibility matrix:
 [gpu-testing.md](gpu-testing.md). Every boot logs one `[GPU]` line per display adapter
