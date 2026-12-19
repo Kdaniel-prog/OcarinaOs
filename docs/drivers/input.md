@@ -28,6 +28,9 @@ evdev_unregister(device);                            /* hot-unplug */
   device. On overflow the ring is emptied and a `SYN_DROPPED` event is queued, as in Linux.
 - `read` never blocks (`-EAGAIN` when empty). Readers poll first, as libevdev and the compositor do. Poll reports
   `POLLIN`. `EV_SYN` asks the kernel services thread to wake pollers.
+- Locking: a spinlock per device (interrupts off) guards the ring and the key, switch and axis state, which the
+  emitting interrupt handlers and the readers share. The node's operations are `lock_free`: no kernel lock
+  ([filesystems.md](../kernel/filesystems.md#locking)). Node numbers are claimed atomically.
 - Ioctls: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS` and `EVIOCGUNIQ` (`-ENOENT`), `EVIOCGPROP`,
   `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (switch state, `EV_SW`), `EVIOCGBIT` for every type, `EVIOCGABS` with real absinfo
   (value, minimum, maximum, fuzz, flat), and `EVIOCGRAB` and `EVIOCSCLOCKID` (accepted, no effect).

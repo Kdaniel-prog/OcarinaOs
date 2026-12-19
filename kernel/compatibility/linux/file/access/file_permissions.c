@@ -71,12 +71,20 @@ static vfs_attributes_t attributes_of(const vnode_t *vnode) {
     return (vfs_attributes_t){ .permissions = vfs_vnode_mode(vnode) & VFS_PERMISSION_BITS, .uid = vnode->uid, .gid = vnode->gid };
 }
 
-int linux_change_mode(vnode_t *vnode, uint32_t mode) {
+static int mode_change(vnode_t *vnode, uint32_t mode) {
     if (!linux_owner_or_capable(vnode)) return -EPERM;
     vfs_attributes_t attributes = attributes_of(vnode);
     attributes.permissions = mode & VFS_PERMISSION_BITS;
     if (!in_group_or_capable(vnode->gid)) attributes.permissions &= ~(uint32_t)MODE_SET_GROUP_ID;
     return vfs_set_attributes(vnode, &attributes);
+}
+
+/* The check, the read and the write share one hold of the vnode's operation lock, so racing chmod and chown lose nothing (Linux inode_lock). */
+int linux_change_mode(vnode_t *vnode, uint32_t mode) {
+    int kernel = vfs_operation_begin(vnode);
+    int result = mode_change(vnode, mode);
+    vfs_operation_end(kernel);
+    return result;
 }
 
 /* Linux chown_ok and chgrp_ok; ID_UNCHANGED keeps an ID without a check. */
@@ -90,7 +98,7 @@ static int owner_change_permitted(const vnode_t *vnode, uint32_t uid, uint32_t g
 }
 
 /* Linux chown_common: a non-directory loses set-user-ID, and set-group-ID when group-executable or not in the group. */
-int linux_change_owner(vnode_t *vnode, uint32_t uid, uint32_t gid) {
+static int owner_change(vnode_t *vnode, uint32_t uid, uint32_t gid) {
     if (!owner_change_permitted(vnode, uid, gid)) return -EPERM;
     vfs_attributes_t attributes = attributes_of(vnode);
     if (vnode->type != VFS_TYPE_DIR) {
@@ -103,6 +111,13 @@ int linux_change_owner(vnode_t *vnode, uint32_t uid, uint32_t gid) {
     return vfs_set_attributes(vnode, &attributes);
 }
 
+int linux_change_owner(vnode_t *vnode, uint32_t uid, uint32_t gid) {
+    int kernel = vfs_operation_begin(vnode);
+    int result = owner_change(vnode, uid, gid);
+    vfs_operation_end(kernel);
+    return result;
+}
+
 /* Linux access_override_creds: real IDs as filesystem IDs; root keeps its permitted set unless SECBIT_NO_SETUID_FIXUP. */
 int linux_access_credentials_begin(credentials_t **saved) {
     linux_thread_t *thread = linux_current_thread();
@@ -112,13 +127,10 @@ int linux_access_credentials_begin(credentials_t **saved) {
     override->fsgid = override->gid;
     if (!(override->securebits & SECBIT_NO_SETUID_FIXUP))
         override->effective = override->uid == 0 ? override->permitted : 0;
-    *saved = thread->credentials;
-    thread->credentials = override;
+    *saved = linux_thread_credentials_swap(thread, override);
     return 0;
 }
 
 void linux_access_credentials_end(credentials_t *saved) {
-    linux_thread_t *thread = linux_current_thread();
-    credentials_put(thread->credentials);
-    thread->credentials = saved;
+    credentials_put(linux_thread_credentials_swap(linux_current_thread(), saved));
 }

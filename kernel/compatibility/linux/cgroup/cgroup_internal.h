@@ -12,6 +12,7 @@
 #define CGROUP_FILE_SLOT_SHIFT  8     /* the cgroup_notify_slot_t of a notifying file, in the bits above the flags */
 #define CGROUP_FILE_NOTIFY(slot) (CGROUP_FILE_NOTIFIES | ((slot) << CGROUP_FILE_SLOT_SHIFT))
 #define CGROUP_FILE_DELEGATED   0x4   /* owned by the cgroup directory's owner, so a delegatee may write it */
+#define CGROUP_FILE_LOCKS_ITSELF 0x8  /* write runs without the cgroup lock: it takes locks ranked before it (migration, reclaim) */
 
 typedef enum { CGROUP_CONTROLLER_CPUSET, CGROUP_CONTROLLER_CPU, CGROUP_CONTROLLER_IO, CGROUP_CONTROLLER_MEMORY, CGROUP_CONTROLLER_PIDS, CGROUP_CONTROLLER_COUNT } cgroup_controller_index_t;
 
@@ -152,6 +153,9 @@ extern const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COU
 extern const cgroup_file_t cgroup_core_files[];
 extern const uint32_t      cgroup_core_file_count;
 cgroup_t *cgroup_root(void);
+/* The cgroup lock (docs/kernel/scheduler.md, "Cgroup lock"): the hierarchy, membership, counts, references and freezer. */
+void      cgroup_lock_acquire(void);
+void      cgroup_lock_release(void);
 void      cgroup_get(cgroup_t *cgroup);
 void      cgroup_put(cgroup_t *cgroup);
 cgroup_t *cgroup_child_find(cgroup_t *parent, const char *name);
@@ -165,12 +169,13 @@ const cgroup_t *cgroup_common_ancestor(const cgroup_t *first, const cgroup_t *se
 int       cgroup_migration_permitted(const linux_process_t *process, const cgroup_t *destination);
 /* The content of a notifying file changed: wakes its pollers and raises IN_MODIFY on its vnode. */
 void      cgroup_notify(cgroup_t *cgroup, cgroup_notify_slot_t slot);
-/* Directory vnode freed: the cgroup goes too once nothing references it. */
+/* Directory vnode freed, under the cgroup lock: the cgroup goes too once nothing references it. */
 void      cgroup_directory_released(cgroup_t *cgroup);
 
 /* Filesystem (cgroup_filesystem.c) */
 void      cgroup_filesystem_initialize(cgroup_t *root);
 void      cgroup_directory_initialize(cgroup_t *cgroup);
+/* The cgroup of a cgroup directory descriptor with a reference (cgroup_put), or NULL. */
 cgroup_t *cgroup_from_descriptor(int descriptor);
 /* A controller's files appeared in or vanished from cgroup: drop cached names. */
 void      cgroup_files_changed(cgroup_t *cgroup, const cgroup_controller_t *controller);

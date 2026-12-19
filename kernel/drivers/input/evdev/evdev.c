@@ -9,6 +9,7 @@
 #include "compatibility/linux/process/wait.h"
 #include "mm/virtual/user_memory.h"
 #include "device/device.h"
+#include "hal/cpu/spinlock.h"
 #include "power/sleep/system_sleep.h"
 #include <stddef.h>
 
@@ -81,6 +82,7 @@ struct evdev_device {
     int           gone;
     uint32_t      open_files;
     linux_wait_queue_t queue;   /* readers poll it; interrupt handlers defer the wake-up */
+    spinlock_t    lock;         /* the ring and the key, switch and axis state: interrupt handlers emit */
     char          name[EVDEV_NAME_LENGTH];
     input_id_t    id;
     uint32_t      event_types;
@@ -165,9 +167,7 @@ static void ring_push(evdev_device_t *device, uint16_t type, uint16_t code, int3
     device->ring_tail = next;
 }
 
-void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
-    if (device->gone) return;
-    if (type == EV_KEY && value) system_sleep_wakeup_event();   // a key or button press ends s2idle
+static void state_update(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
     if (type == EV_KEY && code < EVDEV_KEY_BYTES * 8) {
         if (value) bit_set(device->key_state, code);
         else device->key_state[code / 8] &= (uint8_t)~(1u << (code % 8));
@@ -180,12 +180,29 @@ void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t va
         evdev_axis_t *axis = axis_find(device, code);
         if (axis) axis->info.value = value;
     }
+}
+
+void evdev_emit(evdev_device_t *device, uint16_t type, uint16_t code, int32_t value) {
+    if (device->gone) return;
+    if (type == EV_KEY && value) system_sleep_wakeup_event();   // a key or button press ends s2idle
+    uint64_t flags = spinlock_acquire_save(&device->lock);
+    state_update(device, type, code, value);
     ring_push(device, type, code, value);
+    spinlock_release_restore(&device->lock, flags);
     if (type == EV_SYN) linux_wait_queue_wake_deferred(&device->queue, POLLIN);
 }
 
+static void number_release(int number) { __atomic_fetch_and(&numbers_in_use, ~(1u << number), __ATOMIC_RELEASE); }
+
+/* The lowest free node number, taken atomically: a device may go while another registers. */
+static int number_claim(void) {
+    for (int number = EVDEV_FIRST_NUMBER; number <= EVDEV_LAST_NUMBER; number++)
+        if (!(__atomic_fetch_or(&numbers_in_use, 1u << number, __ATOMIC_ACQ_REL) & (1u << number))) return number;
+    return -1;
+}
+
 static void evdev_free(evdev_device_t *device) {
-    numbers_in_use &= ~(1u << device->number);
+    number_release(device->number);
     linux_wait_queue_destroy(&device->queue);
     kfree(device->vnode);
     kfree(device);
@@ -211,34 +228,50 @@ static void evdev_release(vnode_t *vnode) {
     if (vnode_release_finish(vnode) && vnode->link_count == 0) evdev_free(vnode->private);
 }
 
-/* Never blocks: readers poll() first, as libevdev and the compositor do. */
+/* Never blocks: readers poll() first, as libevdev and the compositor do. buffer is the kernel's bounce buffer. */
 static int64_t evdev_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t length) {
     (void)offset;
     evdev_device_t *device = vnode->private;
     if (device->gone) return -ENODEV;
     if (length < sizeof(input_event_t)) return -EINVAL;
-    if (device->ring_head == device->ring_tail) return -EAGAIN;
     uint64_t copied = 0;
+    uint64_t flags = spinlock_acquire_save(&device->lock);
     while (device->ring_head != device->ring_tail && copied + sizeof(input_event_t) <= length) {
         bytes_copy((uint8_t *)buffer + copied, &device->ring[device->ring_head], sizeof(input_event_t));
         device->ring_head = (device->ring_head + 1) % EVDEV_RING_EVENTS;
         copied += sizeof(input_event_t);
     }
-    return (int64_t)copied;
+    spinlock_release_restore(&device->lock, flags);
+    return copied ? (int64_t)copied : -EAGAIN;
 }
 
 static int evdev_poll(vnode_t *vnode, int events, poll_table_t *table) {
     evdev_device_t *device = vnode->private;
     poll_wait(table, &device->queue);
     if (device->gone) return POLLERR | POLLHUP;
-    return (events & POLLIN) && device->ring_head != device->ring_tail ? POLLIN : 0;
+    return (events & POLLIN) && __atomic_load_n(&device->ring_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&device->ring_tail, __ATOMIC_ACQUIRE) ? POLLIN : 0;
 }
+
 
 /* Copies a bitmap or string reply, truncated to the caller's buffer; returns the bytes copied. */
 static int64_t reply(uint64_t argument, uint64_t capacity, const void *data, uint64_t length) {
     if (length > capacity) length = capacity;
     if (copy_to_user(argument, data, length) < 0) return -EFAULT;
     return (int64_t)length;
+}
+
+typedef struct {
+    uint64_t argument;   /* the caller's buffer */
+    uint64_t capacity;
+} reply_target_t;
+
+/* Key, switch or axis state copied under the lock, then out to the caller without it. */
+static int64_t state_reply(evdev_device_t *device, const void *state, uint64_t length, const reply_target_t *target) {
+    uint8_t snapshot[EVDEV_KEY_BYTES];
+    uint64_t flags = spinlock_acquire_save(&device->lock);
+    bytes_copy(snapshot, state, length);
+    spinlock_release_restore(&device->lock, flags);
+    return reply(target->argument, target->capacity, snapshot, length);
 }
 
 static int64_t evdev_bits(evdev_device_t *device, uint8_t type, uint64_t argument, uint64_t capacity) {
@@ -260,13 +293,14 @@ static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
     if (((request >> 8) & 0xFF) != EVDEV_IOCTL_TYPE) return -ENOTTY;
     uint8_t number = (uint8_t)request;
     uint64_t size = (request >> 16) & 0x3FFF;
+    reply_target_t target = { .argument = argument, .capacity = size };
     static const uint8_t empty[EVDEV_KEY_BYTES];
     if (number >= EVDEV_GET_BITS_FIRST && number <= EVDEV_GET_BITS_LAST)
         return evdev_bits(device, (uint8_t)(number - EVDEV_GET_BITS_FIRST), argument, size);
     if (number >= EVDEV_GET_AXIS_FIRST && number <= EVDEV_GET_AXIS_LAST) {
         evdev_axis_t *axis = axis_find(device, (uint16_t)(number - EVDEV_GET_AXIS_FIRST));
         if (!axis) return -EINVAL;
-        return reply(argument, size, &axis->info, sizeof(input_absinfo_t)) < 0 ? -EFAULT : 0;
+        return state_reply(device, &axis->info, sizeof(input_absinfo_t), &target) < 0 ? -EFAULT : 0;
     }
     switch (number) {
     case EVDEV_GET_VERSION: {
@@ -284,16 +318,18 @@ static int64_t evdev_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) 
     case EVDEV_GET_PROPERTIES:
     case EVDEV_GET_LED_STATE:
     case EVDEV_GET_SOUND_STATE:  return reply(argument, size, empty, sizeof(empty));
-    case EVDEV_GET_SWITCH_STATE: return reply(argument, size, &device->switch_state, sizeof(device->switch_state));
-    case EVDEV_GET_KEY_STATE:    return reply(argument, size, device->key_state, sizeof(device->key_state));
+    case EVDEV_GET_SWITCH_STATE: return state_reply(device, &device->switch_state, sizeof(device->switch_state), &target);
+    case EVDEV_GET_KEY_STATE:    return state_reply(device, device->key_state, sizeof(device->key_state), &target);
     case EVDEV_GRAB:
     case EVDEV_SET_CLOCK:        return 0;
     default:                     return -EINVAL;
     }
 }
 
+/* lock_free: the device lock serializes with the interrupt handlers, the VFS lock with unplug (filesystems.md, "Locking"). */
 static vnode_ops_t evdev_operations = {
     .open = evdev_open, .close = evdev_close, .release = evdev_release, .read = evdev_read, .poll = evdev_poll, .ioctl = evdev_ioctl,
+    .lock_free = 1,
 };
 
 static void node_name(char name[12], int number) {
@@ -466,18 +502,25 @@ static void class_devices_add(evdev_device_t *device, const char *node) {
 
 int evdev_register(evdev_device_t *device) {
     vnode_t *input_directory;
-    int number = EVDEV_FIRST_NUMBER;
-    while (number <= EVDEV_LAST_NUMBER && (numbers_in_use & (1u << number))) number++;
-    if (number > EVDEV_LAST_NUMBER || vfs_lookup("/dev/input", &input_directory) != 0) { kfree(device); return -1; }
+    int number = number_claim();
+    if (number < 0) { kfree(device); return -1; }
+    if (vfs_lookup("/dev/input", &input_directory) != 0) {
+        number_release(number);
+        kfree(device);
+        return -1;
+    }
     char name[12];
     node_name(name, number);
     device->vnode = ramfs_set_access(ramfs_create_node(input_directory, name, VFS_TYPE_CHR, &evdev_operations, device),
                                      DEVICE_GROUP_MODE, DEVICE_GROUP_INPUT);
     vnode_release(input_directory);
-    if (!device->vnode) { kfree(device); return -1; }
+    if (!device->vnode) {
+        number_release(number);
+        kfree(device);
+        return -1;
+    }
     device->number = number;
     device->vnode->represented_device = vfs_device_encode(INPUT_MAJOR, EVDEV_MINOR_BASE + (uint32_t)number);
-    numbers_in_use |= 1u << number;
     log_device(device, name);
     class_devices_add(device, name);
     return 0;

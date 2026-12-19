@@ -1,7 +1,7 @@
 /* kernel/compatibility/linux/system/time/time.c — clock and sleep syscalls on the nanosecond system clock (see docs/kernel/scheduler.md). */
 #include "compatibility/linux/process/task.h"
 #include "sched/sched.h"
-#include "sched/kernel_lock.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "compatibility/linux/vdso/vdso.h"
 #include <stddef.h>
@@ -242,9 +242,12 @@ uint64_t linux_deadline_from_timespec(const struct timespec *time, int clock, in
     return deadline ? deadline : 1;
 }
 
+/* The thread list changes under the process lock. */
 static uint64_t process_runtime(const process_t *process) {
     uint64_t runtime = 0;
+    process_lock_acquire();
     for (const thread_t *thread = process->threads; thread; thread = thread->process_next) runtime += sched_thread_runtime(thread);
+    process_lock_release();
     return runtime;
 }
 
@@ -252,8 +255,7 @@ static void fill_timespec(struct timespec *destination, int clock) {
     switch (clock) {
     case CLOCK_REALTIME:
     case CLOCK_REALTIME_COARSE:   nanoseconds_to_timespec((uint64_t)realtime_nanoseconds(), destination); return;
-    case CLOCK_PROCESS_CPUTIME_ID: kernel_lock_acquire();   /* walks the thread list; the return path drops the lock */
-                                   nanoseconds_to_timespec(process_runtime(sched_current()->process), destination); return;
+    case CLOCK_PROCESS_CPUTIME_ID: nanoseconds_to_timespec(process_runtime(sched_current()->process), destination); return;
     case CLOCK_THREAD_CPUTIME_ID:  nanoseconds_to_timespec(sched_thread_runtime(sched_current()), destination); return;
     case CLOCK_BOOTTIME:           nanoseconds_to_timespec(system_timer_nanoseconds() + system_timer_suspended_nanoseconds(), destination); return;
     default:                       nanoseconds_to_timespec(system_timer_nanoseconds(), destination); return;

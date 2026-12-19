@@ -4,6 +4,7 @@
 #include "compatibility/linux/file/access/file_permissions.h"
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
+#include "vfs/vfs_lock.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
 
@@ -18,7 +19,8 @@
 #define MAX_RW_COUNT                  0x7FFFF000ULL /* Linux caps one transfer at INT_MAX rounded down to a page */
 
 static fd_table_t *current_files(void) { return linux_current_process()->files; }
-static open_file_t *current_file(int64_t fd) { return fd_get(current_files(), (int)fd); }
+/* A referenced descriptor for calls that only use its vnode, whose operations lock themselves (vfs_operation_begin). */
+static open_file_t *current_file(int64_t fd) { return fd_get_current_reference((int)fd); }
 /* Keeps the file alive if another thread closes fd during a sleep (docs/kernel/scheduler.md, "Files without the kernel lock"). */
 static open_file_t *current_file_reference(int64_t fd) { return fd_get_call_reference((int)fd); }
 
@@ -83,6 +85,13 @@ static int64_t write_limit_apply(const open_file_t *file, int64_t offset, uint64
     return 0;
 }
 
+/* Gives bytes back to the shared position under the VFS lock, where lock-free files move it (filesystems.md, "Locking"). */
+static void position_rewind(open_file_t *file, uint64_t length) {
+    vfs_lock_acquire();
+    file->position -= length;
+    vfs_lock_release();
+}
+
 /* offset < 0 uses and advances the shared file position; otherwise the position never moves (Linux pread). */
 int64_t open_file_read_memory(open_file_t *file, const transfer_memory_t *memory, uint64_t count, int64_t offset) {
     int allowed = file_read_allowed(file);
@@ -97,7 +106,7 @@ int64_t open_file_read_memory(open_file_t *file, const transfer_memory_t *memory
         int64_t result = chunk_read(file, bounce, chunk, &offset);
         if (result < 0) { if (!total) total = result; break; }
         if (memory->copy_out(memory->context, (uint64_t)total, bounce, (uint64_t)result) < 0) {
-            if (offset < 0 && file_repeats_transfer(file)) file->position -= (uint64_t)result;   /* undelivered bytes stay unread */
+            if (offset < 0 && file_repeats_transfer(file)) position_rewind(file, (uint64_t)result);   /* undelivered bytes stay unread */
             if (!total) total = -EFAULT;
             break;
         }
@@ -249,10 +258,7 @@ static int64_t sys_pwrite64(int64_t fd, uint64_t buffer, uint64_t count, int64_t
     return positional_transfer(fd, &(struct iovec){ .iov_base = buffer, .iov_len = count }, offset, 1);
 }
 
-static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    if (!file->vnode) return -ESPIPE;
+static int64_t position_set(open_file_t *file, int64_t offset, uint64_t whence) {
     int64_t base;
     switch (whence) {
     case SEEK_SET: base = 0; break;
@@ -264,6 +270,20 @@ static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
     file->position = (uint64_t)(base + offset);
     if (file->type == VFS_TYPE_DIR && file->position == 0) file->directory_cursor = 0;
     return (int64_t)file->position;
+}
+
+/* A lock-free file's position moves under the VFS lock, as its reads and writes do; other files hold the kernel lock. */
+static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
+    open_file_t *file = current_file_reference(fd);
+    if (!file) return -EBADF;
+    int64_t result = -ESPIPE;
+    if (file->vnode) {
+        vfs_lock_acquire();
+        result = position_set(file, offset, whence);
+        vfs_lock_release();
+    }
+    open_file_release(file);
+    return result;
 }
 
 /* ── open / close ────────────────────────────────────────────────────── */
@@ -301,7 +321,7 @@ static int64_t sys_openat(int64_t dirfd, uint64_t path_address, uint64_t flags, 
     if (result == 0) result = open_file_from_dentry(dentry, status, &file);
     dentry_release(dentry);
     if (result < 0) return result;
-    return fd_install(process->files, file, 0, (flags & O_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & O_CLOEXEC) != 0);
 }
 
 static int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode) { return sys_openat(AT_FDCWD, path, flags, mode); }
@@ -317,29 +337,45 @@ static int64_t sys_close(int64_t fd) {
     return result;
 }
 
-/* CLOSE_RANGE_UNSHARE: a descriptor table shared with another process (CLONE_FILES) becomes a private copy. */
-int linux_files_unshare(void) {
+/* The process's reference and the caller's own: more means another process shares the table. */
+#define FILES_UNSHARED_REFERENCES 2
+
+/* Another thread of the process may have unshared first: then its table stays and the copy goes. */
+static void files_replace(fd_table_t *shared, fd_table_t *copy) {
     linux_process_t *process = linux_current_process();
-    if (__atomic_load_n(&process->files->reference_count, __ATOMIC_ACQUIRE) <= 1) return 0;
-    fd_table_t *copy = fd_table_copy(process->files);
-    if (!copy) return -ENOMEM;
-    fd_table_t *shared = process->files;
     uint64_t flags = spinlock_acquire_save(&process->files_lock);
-    process->files = copy;
+    int replaced = process->files == shared;
+    if (replaced) process->files = copy;
     spinlock_release_restore(&process->files_lock, flags);
-    fd_table_release(shared);
-    return 0;
+    fd_table_release(replaced ? shared : copy);
 }
 
+/* CLOSE_RANGE_UNSHARE and unshare(CLONE_FILES): a table shared with another process (CLONE_FILES) becomes a private copy. */
+int linux_files_unshare(void) {
+    fd_table_t *shared = fd_table_current_reference();
+    if (!shared) return 0;
+    int result = 0;
+    if (__atomic_load_n(&shared->reference_count, __ATOMIC_ACQUIRE) > FILES_UNSHARED_REFERENCES) {
+        fd_table_t *copy = fd_table_copy(shared);
+        if (copy) files_replace(shared, copy);
+        else result = -ENOMEM;
+    }
+    fd_table_release(shared);
+    return result;
+}
+
+/* Each step finds the next descriptor under the table lock, so the table may grow or shrink meanwhile. */
 static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > last || (flags & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))) return -EINVAL;
     if ((flags & CLOSE_RANGE_UNSHARE) && linux_files_unshare() < 0) return -ENOMEM;
-    fd_table_t *table = current_files();
     if (first > INT32_MAX) return 0;
-    for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {
+    fd_table_t *table = fd_table_current_reference();
+    if (!table) return 0;
+    for (int fd = fd_next_open_locked(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open_locked(table, fd + 1)) {
         if (flags & CLOSE_RANGE_CLOEXEC) fd_close_on_exec_set(table, fd, 1);
         else fd_close(table, fd);
     }
+    fd_table_release(table);
     return 0;
 }
 
@@ -372,10 +408,9 @@ static int64_t sys_dup2(int64_t old_fd, int64_t new_fd) {
     return new_fd;
 }
 
-static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
+/* file is held by the caller's reference: a close in another thread may free it without the kernel lock. */
+static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uint64_t argument) {
     fd_table_t *table = current_files();
-    open_file_t *file = fd_get(table, (int)fd);
-    if (!file) return -EBADF;
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
@@ -391,7 +426,7 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
         return 0;
     case F_GETLK: case F_SETLK: case F_SETLKW:
     case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
-        return file_lock_fcntl(table, (int)fd, (int)command, argument);
+        return file_lock_fcntl(file, &(record_lock_call_t){ (int)fd, (int)command, argument });
     case F_ADD_SEALS: return memfd_add_seals(file, (uint32_t)argument);
     case F_GET_SEALS: return memfd_get_seals(file);
     default:
@@ -399,10 +434,16 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
     }
 }
 
-static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
-    fd_table_t *table = current_files();
-    open_file_t *file = fd_get(table, (int)fd);
+static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
+    open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
+    int64_t result = file_control(file, fd, command, argument);
+    open_file_release(file);
+    return result;
+}
+
+static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
+    fd_table_t *table = current_files();
     switch (request) {
     case FIOCLEX:  fd_close_on_exec_set(table, (int)fd, 1); return 0;
     case FIONCLEX: fd_close_on_exec_set(table, (int)fd, 0); return 0;
@@ -413,32 +454,47 @@ static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
         else file->status_flags &= ~(uint32_t)O_NONBLOCK;
         return 0;
     }
-    default: {
-        if (!file->operations->ioctl) return -ENOTTY;
-        open_file_retain(file);
-        int64_t result = file->operations->ioctl(file, request, argument);
-        open_file_release(file);
-        return result;
+    default:
+        return file->operations->ioctl ? file->operations->ioctl(file, request, argument) : -ENOTTY;
     }
-    }
+}
+
+static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    int64_t result = file_ioctl(file, fd, request, argument);
+    open_file_release(file);
+    return result;
+}
+
+/* Both ends go into table; Linux reports EFAULT and leaves no descriptors behind. */
+static int64_t pipe_install(fd_table_t *table, open_file_t *ends[2], uint64_t fds_address, int close_on_exec) {
+    int read_fd = fd_install(table, ends[0], 0, close_on_exec);
+    if (read_fd < 0) { open_file_release(ends[1]); return read_fd; }
+    int write_fd = fd_install(table, ends[1], 0, close_on_exec);
+    if (write_fd < 0) { fd_close(table, read_fd); return write_fd; }
+    int32_t descriptors[2] = { read_fd, write_fd };
+    if (copy_to_user(fds_address, descriptors, sizeof(descriptors)) == 0) return 0;
+    fd_close(table, read_fd);
+    fd_close(table, write_fd);
+    return -EFAULT;
 }
 
 static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
     if (flags & ~(uint64_t)(O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
-    open_file_t *read_end, *write_end;
-    if (pipe_create(&read_end, &write_end) < 0) return -ENOMEM;
-    read_end->status_flags  |= (uint32_t)flags & O_NONBLOCK;
-    write_end->status_flags |= (uint32_t)flags & O_NONBLOCK;
-    int close_on_exec = (flags & O_CLOEXEC) != 0;
-    int read_fd = fd_install(current_files(), read_end, 0, close_on_exec);
-    if (read_fd < 0) { open_file_release(write_end); return read_fd; }
-    int write_fd = fd_install(current_files(), write_end, 0, close_on_exec);
-    if (write_fd < 0) { fd_close(current_files(), read_fd); return write_fd; }
-    int32_t descriptors[2] = { read_fd, write_fd };
-    if (copy_to_user(fds_address, descriptors, sizeof(descriptors)) == 0) return 0;
-    fd_close(current_files(), read_fd);   /* Linux reports EFAULT and leaves no descriptors behind */
-    fd_close(current_files(), write_fd);
-    return -EFAULT;
+    open_file_t *ends[2];
+    if (pipe_create(&ends[0], &ends[1]) < 0) return -ENOMEM;
+    ends[0]->status_flags |= (uint32_t)flags & O_NONBLOCK;
+    ends[1]->status_flags |= (uint32_t)flags & O_NONBLOCK;
+    fd_table_t *table = fd_table_current_reference();   /* calls without the kernel lock hold the table */
+    if (!table) {
+        open_file_release(ends[0]);
+        open_file_release(ends[1]);
+        return -EBADF;
+    }
+    int64_t result = pipe_install(table, ends, fds_address, (flags & O_CLOEXEC) != 0);
+    fd_table_release(table);
+    return result;
 }
 
 static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0); }
@@ -455,7 +511,7 @@ typedef struct copy_request {
 /* The bytes of a short write go back to the input, so the next call sends them again (Linux splice). */
 static void input_rewind(open_file_t *input, int64_t *offset, uint64_t length) {
     if (*offset >= 0) *offset -= (int64_t)length;
-    else if (open_file_seekable(input)) input->position -= length;
+    else if (open_file_seekable(input)) position_rewind(input, length);
 }
 
 static int64_t file_copy(copy_request_t *request) {
@@ -555,6 +611,7 @@ static int64_t sys_copy_file_range(int64_t input_fd, uint64_t input_offset, int6
 /* ── stat family ─────────────────────────────────────────────────────── */
 
 static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
+    int kernel = vfs_operation_begin(vn);
     memory_set(status, 0, sizeof(*status));
     status->st_dev     = vfs_device_number(vn);
     status->st_rdev    = vn->represented_device;
@@ -567,6 +624,7 @@ static void fill_stat_from_vnode(struct stat *status, const vnode_t *vn) {
     status->st_blksize = BLOCK_SIZE;
     status->st_blocks  = (int64_t)((vn->size + STAT_BLOCK_SIZE - 1) / STAT_BLOCK_SIZE);
     status->st_atime   = status->st_mtime = status->st_ctime = (uint64_t)vn->modification_time;
+    vfs_operation_end(kernel);
 }
 
 static void fill_stat_from_file(struct stat *status, const open_file_t *file) {
@@ -578,7 +636,7 @@ static void fill_stat_from_file(struct stat *status, const open_file_t *file) {
     status->st_blksize = BLOCK_SIZE;
 }
 
-/* dirfd + path of the *at calls to a referenced vnode (*out may be NULL for AT_EMPTY_PATH on a vnode-less fd). */
+/* dirfd + path of the *at calls to a referenced vnode (*out may be NULL for AT_EMPTY_PATH on a vnode-less fd); *file is referenced too. */
 static int lookup_at(int64_t dirfd, uint64_t path_address, uint64_t flags, vnode_t **out, open_file_t **file) {
     *file = NULL;
     char first_character;
@@ -604,16 +662,18 @@ static int64_t sys_newfstatat(int64_t dirfd, uint64_t path, uint64_t status_addr
     if (file) fill_stat_from_file(&status, file);
     else fill_stat_from_vnode(&status, vn);
     vnode_release(vn);
+    if (file) open_file_release(file);
     return copy_to_user(status_address, &status, sizeof(status));
 }
 
 static int64_t sys_stat(uint64_t path, uint64_t status)  { return sys_newfstatat(AT_FDCWD, path, status, 0); }
 static int64_t sys_lstat(uint64_t path, uint64_t status) { return sys_newfstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW); }
 static int64_t sys_fstat(int64_t fd, uint64_t status_address) {
-    open_file_t *file = current_file(fd);
+    open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
     struct stat status;
     fill_stat_from_file(&status, file);
+    open_file_release(file);
     return copy_to_user(status_address, &status, sizeof(status));
 }
 
@@ -627,6 +687,7 @@ static int64_t sys_statx(int64_t dirfd, uint64_t path, uint64_t flags, uint64_t 
     if (file) fill_stat_from_file(&status, file);
     else fill_stat_from_vnode(&status, vn);
     vnode_release(vn);
+    if (file) open_file_release(file);
     struct statx extended_status;
     struct statx *extended = &extended_status;
     memory_set(extended, 0, sizeof(*extended));
@@ -658,6 +719,7 @@ static int64_t sys_faccessat2(int64_t dirfd, uint64_t path, uint64_t mode, uint6
     result = lookup_at(dirfd, path, flags, &vn, &file);
     if (result == 0 && vn && mode) result = vfs_permission(vn, (int)mode);
     if (vn) vnode_release(vn);
+    if (file) open_file_release(file);
     if (saved) linux_access_credentials_end(saved);
     return result;
 }
@@ -672,14 +734,11 @@ typedef struct directory_record_buffer {
     uint8_t               record[sizeof(struct linux_dirent64) + VFS_NAME_MAX + 1 + sizeof(uint64_t)] __attribute__((aligned(8)));
 } directory_record_buffer_t;
 
-/* Each record is built in kernel memory and copied out alone; a fault after the first record returns the bytes so far. */
-static int64_t sys_getdents64(int64_t fd, uint64_t buffer, uint64_t count) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    if (!file->vnode || file->type != VFS_TYPE_DIR) return -ENOTDIR;
+/* Records are copied out one at a time under the position lock (Linux f_pos_lock); a fault after the first returns the bytes so far. */
+static int64_t directory_records_copy(open_file_t *file, uint64_t buffer, uint64_t count) {
     directory_record_buffer_t *scratch = kmalloc(sizeof(directory_record_buffer_t));
     if (!scratch) return -ENOMEM;
-    open_file_retain(file);
+    sleep_lock_acquire(&file->position_lock);
     uint64_t used = 0;
     int64_t result = 0;
     for (;;) {
@@ -707,13 +766,25 @@ static int64_t sys_getdents64(int64_t fd, uint64_t buffer, uint64_t count) {
         used += record_length;
         file->directory_cursor = cursor;
     }
+    sleep_lock_release(&file->position_lock);
     kfree(scratch);
-    open_file_release(file);
     return result < 0 ? result : (int64_t)used;
 }
 
+static int64_t sys_getdents64(int64_t fd, uint64_t buffer, uint64_t count) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    int64_t result = file->vnode && file->type == VFS_TYPE_DIR ? directory_records_copy(file, buffer, count) : -ENOTDIR;
+    open_file_release(file);
+    return result;
+}
+
+/* Another thread's chdir changes the name under the VFS lock, so it is copied out under that lock first. */
 static int64_t sys_getcwd(uint64_t buffer, uint64_t size) {
-    const char *directory = linux_current_process()->current_directory;
+    char directory[VFS_PATH_MAX];
+    vfs_lock_acquire();
+    string_copy(directory, linux_current_process()->current_directory, VFS_PATH_MAX);
+    vfs_lock_release();
     uint64_t length = string_length(directory) + 1;
     if (size < length) return -ERANGE;
     if (copy_to_user(buffer, directory, length) < 0) return -EFAULT;
@@ -728,11 +799,15 @@ static int change_directory(const char *path) {
     if (dentry->vnode->type != VFS_TYPE_DIR) result = -ENOTDIR;
     else result = vfs_permission(dentry->vnode, VFS_MAY_EXEC);
     linux_process_t *process = linux_current_process();
+    vfs_lock_acquire();
     if (result == 0) result = dentry_path(dentry, process->current_directory, VFS_PATH_MAX);
-    if (result < 0) { dentry_release(dentry); return result; }
-    dentry_release(process->working_directory);
-    process->working_directory = dentry;
-    return 0;
+    if (result == 0) {
+        dentry_release(process->working_directory);
+        process->working_directory = dentry;
+    }
+    vfs_lock_release();
+    if (result < 0) dentry_release(dentry);
+    return result;
 }
 
 static int64_t sys_chdir(uint64_t path_address) {
@@ -744,10 +819,9 @@ static int64_t sys_chdir(uint64_t path_address) {
 static int64_t sys_fchdir(int64_t fd) {
     open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
-    if (!file->dentry || file->type != VFS_TYPE_DIR) return -ENOTDIR;
     char *path = kmalloc(VFS_PATH_MAX);
-    if (!path) return -ENOMEM;
-    int result = open_file_path(file, path, VFS_PATH_MAX);
+    int result = !file->dentry || file->type != VFS_TYPE_DIR ? -ENOTDIR : !path ? -ENOMEM : open_file_path(file, path, VFS_PATH_MAX);
+    open_file_release(file);
     if (result == 0) result = change_directory(path);
     kfree(path);
     return result;
@@ -840,16 +914,18 @@ static int64_t sys_readlink(uint64_t path, uint64_t buffer, uint64_t size) {
 
 /* ── truncate, permissions, times ────────────────────────────────────── */
 
-static int64_t sys_ftruncate(int64_t fd, int64_t length) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
+static int truncate_open_file(open_file_t *file, int64_t length) {
     if (length < 0 || !file->vnode || file->type != VFS_TYPE_REG) return -EINVAL;
     if ((file->status_flags & O_ACCMODE) == O_RDONLY) return -EINVAL;
     if ((uint64_t)length > fsize_limit()) return fsize_limit_exceeded();
-    vnode_t *vnode = file->vnode;
-    vnode_retain(vnode);
-    int result = vfs_truncate(vnode, (uint64_t)length);
-    vnode_release(vnode);
+    return vfs_truncate(file->vnode, (uint64_t)length);
+}
+
+static int64_t sys_ftruncate(int64_t fd, int64_t length) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    int result = truncate_open_file(file, length);
+    open_file_release(file);
     return result;
 }
 
@@ -881,7 +957,9 @@ static int64_t sys_chmod(uint64_t path, uint64_t mode) { return sys_fchmodat(AT_
 static int64_t sys_fchmod(int64_t fd, uint64_t mode) {
     open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
-    return file->vnode ? linux_change_mode(file->vnode, (uint32_t)mode) : 0;
+    int result = file->vnode ? linux_change_mode(file->vnode, (uint32_t)mode) : 0;
+    open_file_release(file);
+    return result;
 }
 
 static int64_t sys_fchownat(int64_t dirfd, uint64_t path, uint64_t owner, uint64_t group, uint64_t flags) {
@@ -889,16 +967,18 @@ static int64_t sys_fchownat(int64_t dirfd, uint64_t path, uint64_t owner, uint64
     open_file_t *file;
     int result = lookup_at(dirfd, path, flags, &vn, &file);
     if (result < 0) return result;
-    if (!vn) return 0;
-    result = linux_change_owner(vn, (uint32_t)owner, (uint32_t)group);
+    if (vn) result = linux_change_owner(vn, (uint32_t)owner, (uint32_t)group);
     vnode_release(vn);
+    if (file) open_file_release(file);
     return result;
 }
 
 static int64_t sys_fchown(int64_t fd, uint64_t owner, uint64_t group) {
     open_file_t *file = current_file(fd);
     if (!file) return -EBADF;
-    return file->vnode ? linux_change_owner(file->vnode, (uint32_t)owner, (uint32_t)group) : 0;
+    int result = file->vnode ? linux_change_owner(file->vnode, (uint32_t)owner, (uint32_t)group) : 0;
+    open_file_release(file);
+    return result;
 }
 
 static int64_t sys_chown(uint64_t path, uint64_t owner, uint64_t group) {
@@ -906,6 +986,14 @@ static int64_t sys_chown(uint64_t path, uint64_t owner, uint64_t group) {
 }
 static int64_t sys_lchown(uint64_t path, uint64_t owner, uint64_t group) {
     return sys_fchownat(AT_FDCWD, path, owner, group, AT_SYMLINK_NOFOLLOW);
+}
+
+/* The time changes under the vnode's operation lock, like every other attribute. */
+static void modification_time_touch(vnode_t *vnode) {
+    int kernel = vfs_operation_begin(vnode);
+    vnode->modification_time = linux_realtime_seconds();
+    vfs_operation_end(kernel);
+    vfs_notify_vnode(vnode, VFS_NOTIFY_ATTRIB);
 }
 
 static int64_t sys_utimensat(int64_t dirfd, uint64_t path, uint64_t times, uint64_t flags) {
@@ -922,12 +1010,19 @@ static int64_t sys_utimensat(int64_t dirfd, uint64_t path, uint64_t times, uint6
         if (result < 0) return result;
     }
     int result = !vn || linux_owner_or_capable(vn) ? 0 : vfs_permission(vn, VFS_MAY_WRITE);
-    if (vn && result == 0) { vn->modification_time = linux_realtime_seconds(); vfs_notify_vnode(vn, VFS_NOTIFY_ATTRIB); }
+    if (vn && result == 0) modification_time_touch(vn);
     vnode_release(vn);
+    if (file) open_file_release(file);
     return result;
 }
 
-static int64_t sys_flock(int64_t fd, uint64_t operation) { return file_lock_flock(current_files(), (int)fd, (int)operation); }
+static int64_t sys_flock(int64_t fd, uint64_t operation) {
+    open_file_t *file = current_file(fd);
+    if (!file) return -EBADF;
+    int64_t result = file_lock_flock(file, (int)operation);
+    open_file_release(file);
+    return result;
+}
 /* fsync, fdatasync and syncfs commit the file's whole filesystem and flush the device cache. */
 int64_t open_file_sync(open_file_t *file) {
     if (!file->vnode) return 0;
@@ -939,7 +1034,10 @@ int64_t open_file_sync(open_file_t *file) {
 }
 static int64_t sys_fsync(int64_t fd) {
     open_file_t *file = current_file(fd);
-    return file ? open_file_sync(file) : -EBADF;
+    if (!file) return -EBADF;
+    int64_t result = open_file_sync(file);
+    open_file_release(file);
+    return result;
 }
 static int64_t sys_sync(void) { vfs_sync_all(); return 0; }
 

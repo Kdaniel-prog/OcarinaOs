@@ -1,7 +1,7 @@
 #include "futex.h"
 #include "sched/sched.h"
 #include "mm/heap/heap.h"
-#include "sched/kernel_lock.h"
+#include "compatibility/linux/process/process_lock.h"
 #include <stddef.h>
 
 /* Hashed waiter buckets like Linux futex_hash, run without the kernel lock; see docs/kernel/linux-abi.md ("Futexes"). */
@@ -349,7 +349,6 @@ static int64_t sys_futex(uint64_t address, uint64_t operation, uint64_t value,
     case FUTEX_UNLOCK_PI:
     case FUTEX_WAIT_REQUEUE_PI:
     case FUTEX_CMP_REQUEUE_PI:
-        kernel_lock_acquire();   /* the priority-inheritance state still lives under the kernel lock */
         return futex_priority_inheritance_command(&call);
     default:                 return -ENOSYS;
     }
@@ -493,10 +492,13 @@ static int64_t sys_set_robust_list(uint64_t head, uint64_t length) {
 }
 
 static int64_t sys_get_robust_list(int64_t tid, uint64_t head_address, uint64_t length_address) {
+    process_lock_acquire();
     linux_thread_t *thread = tid ? linux_thread_find((int32_t)tid) : linux_current_thread();
+    uint64_t head = thread ? thread->robust_list_head : 0;
+    process_lock_release();
     if (!thread) return -ESRCH;
     if (put_user((uint64_t)(3 * sizeof(uint64_t)), length_address) < 0) return -EFAULT;   /* Linux order: length, then head */
-    return put_user(thread->robust_list_head, head_address);
+    return put_user(head, head_address);
 }
 
 void linux_register_futex_syscalls(syscall_fn_t *table) {

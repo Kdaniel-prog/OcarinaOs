@@ -36,8 +36,7 @@ static int64_t signalled_fence_ioctl(vnode_t *vnode, uint64_t request, uint64_t 
     struct sync_merge_data merge;
     if (copy_from_user(&merge, argument, sizeof(merge)) < 0) return -EFAULT;
     if (merge.flags || merge.pad) return -EINVAL;
-    vnode_t *other = drm_file_descriptor_vnode(merge.fd2);
-    if (!other || other->ops != &signalled_fence_operations) return -ENOENT;
+    if (!drm_file_descriptor_has_operations(merge.fd2, &signalled_fence_operations)) return -ENOENT;
     int64_t file_descriptor = drm_file_descriptor_install(&signalled_fence, DRM_CLOEXEC);
     if (file_descriptor < 0) return file_descriptor;
     merge.fence = (int32_t)file_descriptor;
@@ -343,8 +342,7 @@ static int64_t execbuffer_flags_check(drm_file_t *file, const struct drm_virtgpu
         return -EINVAL;
     if ((execbuffer->flags & VIRTGPU_EXECBUF_RING_IDX) && execbuffer->ring_idx >= file->ring_count) return -EINVAL;
     if (execbuffer->flags & VIRTGPU_EXECBUF_FENCE_FD_IN) {
-        vnode_t *fence = drm_file_descriptor_vnode(execbuffer->fence_fd);
-        if (!fence || fence->ops != &signalled_fence_operations) return -EINVAL;
+        if (!drm_file_descriptor_has_operations(execbuffer->fence_fd, &signalled_fence_operations)) return -EINVAL;
     }
     return 0;
 }

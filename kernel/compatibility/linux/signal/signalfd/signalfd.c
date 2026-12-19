@@ -1,5 +1,6 @@
 /* kernel/compatibility/linux/signal/signalfd/signalfd.c — signalfd(2): pending signals read as a file, like Linux fs/signalfd.c. */
 #include "signalfd.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
 
@@ -36,7 +37,7 @@ typedef struct {
 
 _Static_assert(sizeof(signalfd_siginfo_t) == 128, "Linux struct signalfd_siginfo");
 
-/* Sits on the list of the last process that read or polled it; see docs/kernel/linux-abi.md#signalfd. */
+/* Sits on the list of the last process that read or polled it, under the process lock; see docs/kernel/linux-abi.md#signalfd. */
 typedef struct signalfd {
     uint64_t            mask;
     linux_wait_queue_t  queue;
@@ -54,12 +55,15 @@ static void signalfd_detach(signalfd_t *context) {
 }
 
 static void signalfd_attach(signalfd_t *context, linux_process_t *process) {
-    if (context->owner == process) return;
-    signalfd_detach(context);
-    context->owner = process;
-    context->owner_next = process->signalfds;
-    if (process->signalfds) process->signalfds->owner_previous = context;
-    process->signalfds = context;
+    process_lock_acquire();
+    if (context->owner != process) {
+        signalfd_detach(context);
+        context->owner = process;
+        context->owner_next = process->signalfds;
+        if (process->signalfds) process->signalfds->owner_previous = context;
+        process->signalfds = context;
+    }
+    process_lock_release();
 }
 
 void signalfd_notify(linux_process_t *process, int signal) {
@@ -68,7 +72,9 @@ void signalfd_notify(linux_process_t *process, int signal) {
 }
 
 void signalfd_process_released(linux_process_t *process) {
+    process_lock_acquire();
     while (process->signalfds) signalfd_detach(process->signalfds);
+    process_lock_release();
 }
 
 static int signalfd_poll(open_file_t *file, poll_table_t *table) {
@@ -111,13 +117,34 @@ static int64_t signalfd_read(open_file_t *file, void *buffer, uint64_t count) {
     return (int64_t)(taken * sizeof(signalfd_siginfo_t));
 }
 
+/* A lock-free sender may have left the queue on the deferred wake-up list, so it is taken off before the free. */
 static void signalfd_release(open_file_t *file) {
     signalfd_t *context = file->private_data;
+    process_lock_acquire();
     signalfd_detach(context);
+    process_lock_release();
+    linux_wait_queue_destroy(&context->queue);
     kfree(context);
 }
 
-static const file_operations_t signalfd_operations = { .read = signalfd_read, .poll = signalfd_poll, .release = signalfd_release };
+static const file_operations_t signalfd_operations = {
+    .read = signalfd_read, .poll = signalfd_poll, .release = signalfd_release, .lock_free = 1, .release_lock_free = 1,
+};
+
+/* A signalfd's descriptor gets the new mask, which senders read under the process lock. */
+static int64_t signalfd_mask_change(int fd, uint64_t mask) {
+    open_file_t *file = fd_get_call_reference(fd);
+    if (!file) return -EBADF;
+    int64_t result = -EINVAL;
+    if (file->operations == &signalfd_operations) {
+        signalfd_t *context = file->private_data;
+        __atomic_store_n(&context->mask, mask, __ATOMIC_RELAXED);
+        linux_wait_queue_wake(&context->queue, POLLIN);
+        result = fd;
+    }
+    open_file_release(file);
+    return result;
+}
 
 /* fd -1 makes a new signalfd; a signalfd's fd gets the new mask (Linux do_signalfd4). */
 static int64_t sys_signalfd4(int64_t fd_argument, uint64_t mask_address, uint64_t mask_size, uint64_t flags_argument) {
@@ -127,24 +154,15 @@ static int64_t sys_signalfd4(int64_t fd_argument, uint64_t mask_address, uint64_
     uint64_t mask;
     if (get_user(mask, mask_address) < 0) return -EFAULT;
     mask &= ~UNBLOCKABLE_SIGNALS;
-    linux_process_t *process = linux_current_process();
-    if (fd != -1) {
-        open_file_t *file = fd_get(process->files, fd);
-        if (!file) return -EBADF;
-        if (file->operations != &signalfd_operations) return -EINVAL;
-        signalfd_t *context = file->private_data;
-        context->mask = mask;
-        linux_wait_queue_wake(&context->queue, POLLIN);
-        return fd;
-    }
+    if (fd != -1) return signalfd_mask_change(fd, mask);
     signalfd_t *context = kmalloc(sizeof(signalfd_t));
     open_file_t *file = open_file_create(&signalfd_operations, O_RDWR | (flags & SFD_NONBLOCK), 0);
     if (!context || !file) { kfree(context); kfree(file); return -ENOMEM; }
     memory_set(context, 0, sizeof(*context));
     context->mask = mask;
-    signalfd_attach(context, process);
+    signalfd_attach(context, linux_current_process());
     file->private_data = context;
-    return fd_install(process->files, file, 0, (flags & SFD_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & SFD_CLOEXEC) != 0);
 }
 
 static int64_t sys_signalfd(int64_t fd, uint64_t mask_address, uint64_t mask_size) {

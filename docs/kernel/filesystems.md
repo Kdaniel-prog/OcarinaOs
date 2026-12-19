@@ -81,6 +81,38 @@ directory scan (a hash lookup in ramfs, disk reads in ext4 or FAT). They come fr
 are stored inline. A dentry nobody references stays hashed on an LRU list, bounded at 1024 entries; the oldest ones
 are freed first, which also drops their vnodes from the filesystems' node caches.
 
+### Locking
+The **VFS lock** (`kernel/vfs/vfs_lock.c`, a recursive sleeping mutex from `kernel/lib/locks/recursive_lock.c`) replaces
+the kernel lock for the namespace: the dentry cache (every public `dentry_*` call takes it), path walks, the mount
+table, change notification and the inotify queues, each process's cwd (`chdir` writes it, the path resolver and `getcwd`
+copy it under the lock) and the ramfs. A filesystem chooses the lock of its operations with `lock_free` in its
+`vnode_ops_t`, and every call into a table goes through `vfs_operation_begin`/`vfs_operation_end`:
+- `lock_free` tables (ramfs files, directories, symlinks, sockets and boot modules) run under the VFS lock. The ramfs
+  helpers for kernel code (`ramfs_mkdir`, `ramfs_create_node`, `ramfs_remove`, ...) take it themselves, and an open
+  ramfs file gets the `lock_free` file operations, so its reads, writes and `lseek` move the shared position under the
+  VFS lock (Linux `f_pos_lock`), without the kernel lock.
+- A driver's table may be `lock_free` too once the driver locks its own state: evdev (`/dev/input/event*`, a
+  spinlock per device that its interrupt handlers share). Its `open`, `read`, `poll` and `release` then run under
+  the VFS lock, its `ioctl` under no lock at all, so the ioctl copies to user memory freely.
+- Every other table (ext4, FAT, exFAT, NTFS, procfs, sysfs, cgroup2, other device nodes) still runs under the kernel lock.
+  Their namespace operations (`lookup`, `create`, `unlink`, `rename`, `symlink`, `readdir`, `follow`, `readlink`) are
+  called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
+  `ioctl`, `poll`, `page`) hold only the kernel lock.
+
+So every file and filesystem system call except `mount` and `umount2` runs without the kernel lock and leaves the choice
+to `vfs_operation_begin` (the list is in [scheduler.md](scheduler.md#lock-free-system-calls)). Calls on a descriptor
+hold the open file by a reference. `chmod` and `chown` hold the vnode's operation lock across the permission check and
+the change, so two of them never lose an update. Page-cache write-back writes each dirty page under its own vnode's
+operation lock, so `sync` needs no lock of its own. `getdents64` keeps the directory cursor under the open file's
+position lock while it copies records out (Linux `f_pos_lock`).
+
+Lock order: address-space lock, network lock, VFS lock, kernel lock (dropped on every sleep, so it may come anywhere),
+then volume locks. So under the VFS lock a filesystem may take the kernel lock and its volume lock, but never an
+address-space lock or the network lock, and nothing copies user memory under it (the syscall layer works in kernel
+buffers). Content operations of procfs (`/proc/<pid>/maps` takes the address-space lock, `/proc/net/route` the network
+lock) are why they stay outside the VFS lock. The lock serializes the namespace on one CPU at a time; a read-mostly
+path walk is ticket VFS-LOCK in [backlog.md](../backlog.md).
+
 ### Filesystem helpers
 - **Node hash** (`node_hash.c`): ext4, FAT, exFAT and NTFS find their in-memory nodes by inode number (or entry
   position) in a chained hash table with Fibonacci hashing. It doubles when it holds more than two nodes per bucket
@@ -108,7 +140,7 @@ are freed first, which also drops their vnodes from the filesystems' node caches
 ### Advisory file locks
 `flock`, POSIX record locks and OFD locks are kept above the VFS, keyed by vnode identity, so they work the same on
 every filesystem ([linux-abi.md](linux-abi.md#file-locks)). An open file holds a vnode reference, which keeps that
-identity stable; no filesystem needs a lock operation.
+identity stable; no filesystem needs a lock operation. The lock table has its own sleeping lock, not the VFS lock.
 
 ### sysfs
 `/sys` is a ramfs directory with Linux paths and formats, built by the driver model

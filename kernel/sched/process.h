@@ -92,6 +92,7 @@ typedef struct thread {
     timer_event_t   sleep_timer;          // deadline of sched_block_current
     uint32_t        kernel_lock_depth;
     struct thread  *kernel_lock_next;
+    uint8_t         starts_without_kernel_lock; // user threads: sched_thread_start skips the kernel lock
     uint8_t         fpu_state[THREAD_FPU_STATE_SIZE] __attribute__((aligned(16)));   // FXSAVE area
 } thread_t;
 
@@ -121,11 +122,16 @@ process_t *process_create(personality_t personality);
 process_t *process_create_init(personality_t personality);
 /* The one process teardown for every personality: release hook, user pages and page tables, PCB. No thread is left. */
 void       process_release(process_t *process);
+/* Removes process from the PID lookup; process_release then skips that step. */
+void       process_unpublish(process_t *process);
 /* Personality state that process_release frees first (the NT handle table). */
 void       process_set_release_hook(personality_t personality, void (*hook)(process_t *process));
 /* Ends the calling thread of a single-threaded NT or Mach process; the reaper then releases the process. */
 void       process_exit_current(int exit_code) __attribute__((noreturn));
 thread_t  *thread_create(process_t *proc, void (*entry)(void));
+/* thread_create in two steps: thread_attach links the thread into its process and gives it its TID. */
+thread_t  *thread_allocate(process_t *process, void (*entry)(void));
+void       thread_attach(thread_t *thread);
 void       thread_destroy(thread_t *thread);   // frees the TCB and kernel stack of a dead thread
 /* Frees a finished thread of a kernel, NT or Mach process; the last one takes the process along (process_release). */
 void       thread_release_finished(thread_t *thread);

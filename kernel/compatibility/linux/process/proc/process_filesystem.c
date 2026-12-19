@@ -318,12 +318,23 @@ static int descriptor_access(const process_view_t *view) {
     return process_may_access(view->process) ? 0 : -EACCES;
 }
 
+/* The process's file at descriptor with a reference: another thread may close it and free it without the kernel lock. */
+static open_file_t *descriptor_file(const process_view_t *view, int32_t descriptor) {
+    return view->process->files ? fd_get_reference(view->process->files, descriptor) : NULL;
+}
+
+static int descriptor_open(const process_view_t *view, int32_t descriptor) {
+    open_file_t *file = descriptor_file(view, descriptor);
+    if (file) open_file_release(file);
+    return file != NULL;
+}
+
 static int descriptors_lookup(vnode_t *directory, const process_node_t *node, const char *name, vnode_t **out) {
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0 || (result = descriptor_access(&view)) < 0) return result;
     int32_t descriptor;
-    if (!parse_number(name, &descriptor) || !view.process->files || !fd_get(view.process->files, descriptor)) return VFS_ERROR_NOT_FOUND;
+    if (!parse_number(name, &descriptor) || !descriptor_open(&view, descriptor)) return VFS_ERROR_NOT_FOUND;
     node_kind_t kind = node->entry->directory == DIRECTORY_DESCRIPTORS ? NODE_DESCRIPTOR_LINK : NODE_DESCRIPTOR_INFORMATION;
     *out = descriptor_node_create(directory, node, kind, descriptor);
     return *out ? 0 : -ENOMEM;
@@ -454,8 +465,9 @@ static int64_t shown_read(const process_node_t *node, const process_view_t *view
     text_t text = { content, 0, TEXT_CAPACITY, 0 };
     content[0] = '\0';
     if (node->kind == NODE_DESCRIPTOR_INFORMATION) {
-        open_file_t *file = view->process->files ? fd_get(view->process->files, node->descriptor) : NULL;
+        open_file_t *file = descriptor_file(view, node->descriptor);
         if (file) descriptor_information(file, &text);
+        if (file) open_file_release(file);
     } else {
         node->entry->show(view, &text);
     }
@@ -510,8 +522,11 @@ static int64_t link_read(vnode_t *vnode, char *buffer, uint64_t size) {
     if (!process_may_access(view.process)) return -EACCES;
     if (node->kind == NODE_NAMESPACE_LINK) return namespace_link(view.process, node->descriptor, buffer, size);
     if (node->kind == NODE_ENTRY) return node->entry->link(&view, buffer, size);
-    open_file_t *file = view.process->files ? fd_get(view.process->files, node->descriptor) : NULL;
-    return file ? descriptor_link(file, buffer, size) : -ENOENT;
+    open_file_t *file = descriptor_file(&view, node->descriptor);
+    if (!file) return -ENOENT;
+    int64_t length = descriptor_link(file, buffer, size);
+    open_file_release(file);
+    return length;
 }
 
 static int namespace_link_follow(vnode_t *vnode, dentry_t **target) {

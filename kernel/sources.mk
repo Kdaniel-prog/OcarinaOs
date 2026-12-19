@@ -82,6 +82,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
             kernel/lib/checksum/crc32.c \
+            kernel/lib/locks/recursive_lock.c \
             kernel/lib/text/format.c \
             kernel/lib/data_structures/id_table.c \
             kernel/lib/data_structures/range_allocator.c \
@@ -158,6 +159,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/linux/system/log/kmsg.c \
             kernel/compatibility/linux/system/reboot/reboot_syscalls.c \
             kernel/compatibility/linux/process/task.c \
+            kernel/compatibility/linux/process/process_lock.c \
             kernel/compatibility/linux/system/time/time.c \
             kernel/compatibility/linux/vdso/vdso.c \
             kernel/compatibility/linux/process/scheduler_syscalls.c \
@@ -167,6 +169,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/windows/handle.c \
             kernel/compatibility/windows/nt_syscall.c \
             kernel/vfs/vfs.c \
+            kernel/vfs/vfs_lock.c \
             kernel/vfs/cache/dentry.c \
             kernel/vfs/notify.c \
             kernel/vfs/pseudo_filesystems/ramfs/ramfs.c \

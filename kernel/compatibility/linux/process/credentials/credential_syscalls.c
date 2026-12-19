@@ -1,5 +1,6 @@
 /* kernel/compatibility/linux/process/credentials/credential_syscalls.c — user and group IDs, groups, capabilities (Linux kernel/sys.c, capability.c, commoncap.c). */
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "mm/heap/heap.h"
 #include "sched/sched.h"
 #include <stddef.h>
@@ -224,6 +225,15 @@ static int capability_words(uint64_t header_address, uint32_t *words) {
     return -EINVAL;
 }
 
+static void capability_data_fill(capability_data_t data[2], const credentials_t *credentials) {
+    for (uint32_t word = 0; word < 2; word++) {
+        data[word].effective   = (uint32_t)(credentials->effective >> (32 * word));
+        data[word].permitted   = (uint32_t)(credentials->permitted >> (32 * word));
+        data[word].inheritable = (uint32_t)(credentials->inheritable >> (32 * word));
+    }
+}
+
+/* Another thread's credentials are read under the process lock, which it replaces them under. */
 static int64_t sys_capget(uint64_t header_address, uint64_t data_address) {
     uint32_t words;
     int result = capability_words(header_address, &words);
@@ -231,18 +241,12 @@ static int64_t sys_capget(uint64_t header_address, uint64_t data_address) {
     int32_t pid;
     if (get_user(pid, header_address + sizeof(uint32_t)) < 0) return -EFAULT;
     if (pid < 0) return -EINVAL;
-    const credentials_t *target = current_credentials();
-    if (pid && pid != (int32_t)sched_current()->tid) {
-        linux_thread_t *thread = linux_thread_find(pid);
-        if (!thread) return -ESRCH;
-        target = thread->credentials;
-    }
     capability_data_t data[2];
-    for (uint32_t word = 0; word < 2; word++) {
-        data[word].effective   = (uint32_t)(target->effective >> (32 * word));
-        data[word].permitted   = (uint32_t)(target->permitted >> (32 * word));
-        data[word].inheritable = (uint32_t)(target->inheritable >> (32 * word));
-    }
+    process_lock_acquire();
+    linux_thread_t *thread = pid && pid != (int32_t)sched_current()->tid ? linux_thread_find(pid) : linux_current_thread();
+    if (thread) capability_data_fill(data, thread->credentials);
+    process_lock_release();
+    if (!thread) return -ESRCH;
     return copy_to_user(data_address, data, words * sizeof(capability_data_t));
 }
 

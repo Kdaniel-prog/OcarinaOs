@@ -133,6 +133,8 @@ void             address_space_release(address_space_t *space);
 int64_t address_space_map(address_space_t *space, const region_request_t *request);
 int     address_space_unmap(address_space_t *space, uint64_t start, uint64_t length);
 int     address_space_protect(address_space_t *space, uint64_t start, uint64_t length, uint32_t protection);
+/* Linux brk: moves the program break to requested; returns the new break, or the old one when it cannot move. */
+uint64_t address_space_set_break(address_space_t *space, uint64_t requested);
 /* Moves, grows or shrinks a mapping, moving its page table entries (Linux mremap); new address or negative errno. */
 int64_t address_space_remap(address_space_t *space, const remap_request_t *request);
 /* MADV_DONTNEED of [start, end): drops the pages, the next touch refills them from the region's backing. */
