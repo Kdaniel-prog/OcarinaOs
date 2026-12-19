@@ -34,9 +34,11 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   region redraws. A press and release on the same region activates it. Tab and Shift+Tab move the keyboard focus
   over focusable regions, Enter and Space activate the focused one, the focus ring shows only after keyboard use (like
   Windows). Typed text goes to a focused text field; other keys go to the application's `key` handler. The wheel moves
-  the offset of the scrollable region under the pointer. Keys repeat from a timerfd at the compositor's rate.
+  the offset of the scrollable region under the pointer, and so does a press that moves 10 px up or down inside it (a
+  finger on a touch screen): it scrolls and presses nothing. Keys repeat from a timerfd at the compositor's rate.
   Regions recorded while a clip is set are cut to it, so a row scrolled half out of a list takes clicks only where it
-  shows. A disabled region keeps its place in the order but is never hovered, pressed, focused or activated. Regions
+  shows; clips nest (`toolkit_clip_narrow` returns the clip `toolkit_clip_restore` puts back, for a card inside a
+  scrolled page). A disabled region keeps its place in the order but is never hovered, pressed, focused or activated. Regions
   of one radio group (numbers 1 to 31 per frame) share the focus: Tab stops only at the checked member and the arrow
   keys move focus and choice to the neighbouring member. `toolkit_focus_reset` forgets focus, press and an open
   dropdown when an application shows a new page.
@@ -74,8 +76,19 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
     transparent region under it closes it on an outside click, and while it is open it takes every key (arrows, Home,
     End, Enter or Space choose, Escape or Tab close). Options and the choice must outlive the frame.
   - `toolkit_draw_progress`: a rounded bar with the purple-to-accent gradient.
-- **Read aloud:** planned: widgets get an accessible name and role, so the read-aloud key (Ctrl+Alt+R) can speak the
-  page once the voice service exists ([ui-design.md](ui-design.md)).
+  - `toolkit_slider`: a track, the filled part and a thumb; drag, click on the track, or Left and Right in steps.
+- **Vector images:** `toolkit_vector_open` parses an SVG once (nanosvg) and `toolkit_vector_draw` renders it into an
+  image with a paint callback per shape id, so a page recolours parts of a drawing (the Time zone page's map) without
+  parsing it again.
+- **Event sources:** `toolkit_window_add_source` adds a file descriptor to the loop's `poll` with a callback (the setup
+  wizard follows the installer's pipe this way); `toolkit_redraw_after` asks for one frame after a delay (a clock).
+- <a id="high-contrast"></a>**High contrast:** `toolkit_window_set_high_contrast` draws like the Windows "Aquatic"
+  theme: a black background, see-through tints and overlays left out, solid surfaces dark grey, text white, the accent
+  and links light cyan, strokes at least 2 px.
+- <a id="read-aloud"></a>**Read aloud:** every focusable region can carry a name (`toolkit_next(canvas,
+  &(toolkit_next_t){ name, first_focus })` before the widget); with `read_focus` on, the name of the region the keyboard
+  moves to is sent to the voice service, with ", selected" for a checked one. `toolkit_speak` reads any text
+  ([voice.md](voice.md)).
 
 ## Compositor
 - Socket `$XDG_RUNTIME_DIR/wayland-0`; globals `wl_compositor`, `wl_subcompositor`, `wl_shm` (ARGB8888, XRGB8888),
@@ -87,9 +100,16 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   handled by event type (relative and absolute motion, buttons, wheel, keys), so mice and tablets need no sorting;
   libinput later. The ACPI power button and the lid switch stay unopened: the kernel powers off on the power button
   when no program reads it ([drivers/platform.md](../drivers/platform.md)).
-- Keymaps: `tools/compile_keymap.c` (host, libxkbcommon) writes the full keymap of a layout at build time
-  (`/usr/share/ocarina/keymaps/<layout>.xkb`, about 64 KiB each), so the image carries no xkb data directory. The
-  compositor sends it to clients in a memfd.
+- Touch screens: an absolute device's `BTN_TOUCH` is the left button, so a tap clicks and a drag scrolls in toolkit
+  windows; multi-touch gestures and `wl_touch` come with the shell.
+- <a id="keyboard-layouts"></a>Keyboard layouts: `distribution/desktop/keyboard_layouts.table` (`name|title|letters`,
+  name `layout` or `layout-variant`) is the one list; `tools/compile_keymap.c` (host, libxkbcommon) writes the full
+  keymap of every row at build time (`/usr/share/ocarina/keymaps/<name>.xkb.gz`, about 10 KiB each, gzip-compressed), so the
+  image carries no xkb data directory. They ship with the table (`/usr/share/ocarina/keyboard-layouts.table`, read by
+  the setup wizard) as the `archive:keymaps` boot module. The compositor reads `/etc/ocarina/keyboard.conf`
+  (`layout=hu,us`, `variant=,intl`: comma lists like Debian's `/etc/default/keyboard`; `us` without the file), watches
+  it with inotify (a change applies at once) and switches to the next layout on Win+Space. Clients get the active
+  keymap in a sealed memfd, again after every switch.
 - It draws the pointer itself; the kernel draws nothing on the screen once the splash is gone.
 - Idle means no work: one `epoll` loop, redraw only damaged regions on a client commit or an input event, frame
   callbacks only after a flip.
@@ -97,14 +117,14 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
 
 ## Build
 `distribution/wayland.mk` builds everything with the host `gcc` into `build/wayland/`: the xdg-shell glue from
-`wayland-scanner`, `ocarina-compositor`, `libocarina-toolkit.so.0`, `ocarina-setup`, `wayland_test`, `us.xkb` from
-`tools/compile_keymap.c`, the icon pack and the logo image. HarfBuzz 15.2.0 and Inter 4.1 are release downloads,
+`wayland-scanner`, `ocarina-compositor`, `libocarina-toolkit.so.0`, `ocarina-setup`, `wayland_test`, the keymaps
+archive from `tools/compile_keymap.c`, the icon pack and the logo image. HarfBuzz 15.2.0 and Inter 4.1 are release downloads,
 checked by sha256 and unpacked into the ignored `third_party/harfbuzz/` and `third_party/inter/` by
 `tools/fetch_release.sh` (cached in `~/.cache/ocarina-os/releases`). The build host needs `libwayland-dev`,
 `wayland-protocols`, `libpixman-1-dev`, `libxkbcommon-dev` and `libfreetype-dev` (Ubuntu 24.04 packages) and `g++`.
 The release ISO carries `/usr/bin/ocarina-compositor` (it tells init it is ready once its socket listens, `ready=notify` in
 [init.md](../kernel/init.md)), `/usr/bin/ocarina-setup` (the `setup` service, `after=compositor`), the toolkit and its libraries as `lib:` boot modules, the font,
-the keymap, the icon pack, the logo, and the licence texts of the icons, the font and HarfBuzz in
+the keymaps, the icon pack, the logo, and the licence texts of the icons, the font and HarfBuzz in
 `/usr/share/licenses/` (files on the ISO, not modules). `make iso-wayland-test` adds the test client as a service
 (`ocarina-wayland-test.iso`), which `make test` step 29 boots ([testing.md](../testing.md)).
 
@@ -114,10 +134,9 @@ Compositor: `distribution/desktop/wayland_compositor/` (`main.c`, `output.c`, `s
 move; popups are dismissed at once). `distribution/userspace/wayland_test/` is the boot check: an upstream
 libwayland-client window that must get a configure, a frame callback, keyboard focus and the keymap.
 
-Setup wizard ([setup-wizard.md](setup-wizard.md)): the page framework (page table with hooks, sidebar, heading with the
-read-aloud control, Back and Next, answers saved to `/etc` on every page change), page 1 (welcome and language: search,
-scrolling list, arrow keys, mouse) and page 7 (personal or work use) are done and checked by `make test` step 2; the
-other pages are next ([backlog.md](../backlog.md), UI-1).
+Setup wizard ([setup-wizard.md](setup-wizard.md)): all 14 pages, every answer saved and applied, the install through
+`ocarina-install`; `make test` step 2 checks the first page change and step 38 walks every page, installs and boots the
+result ([backlog.md](../backlog.md), UI-1).
 
 The kernel has `signalfd` (libwayland's `wl_event_loop_add_signal`) and memfd seals, which the keymap memfd uses
 ([linux-abi.md](../kernel/linux-abi.md#signalfd)).
@@ -128,8 +147,9 @@ The kernel has `signalfd` (libwayland's `wl_event_loop_add_signal`) and memfd se
 2. ✅ 2026-12-17: toolkit: window, input and focus, shapes, gradients, wallpaper, text (Inter), icons, images, buttons,
    text fields, keycaps; ✅ 2026-12-18: toggles, radio and checkbox marks, checkboxes, selectable cards and rows,
    segmented controls, dropdowns, progress bars, radio groups on the arrow keys.
-3. Setup pages 1–14 (page 1 ✅ 2026-12-17; page framework, answers and page 7 ✅ 2026-12-18) with real actions (language, text size and voice, keyboard, time zone, date, network, disk and
-   install through `ocarina-install`, account, privacy, apps, summary). Every state, click, key and touch works.
+3. ✅ 2026-12-19: setup pages 1–14 with real actions (language, text size and voice, keyboard, time zone, date, network,
+   disk and install through `ocarina-install`, account, privacy, apps, summary). Every state, click, key and touch works
+   (what is left: [setup-wizard.md](setup-wizard.md#not-done-yet)).
 4. ✅ 2026-12-17: the old compositor, setup, terminal, `proto.h`, `kernel/wayland/` and the kernel cursor are deleted;
    `make test` steps 2, 3, 23 and 27 check the new compositor.
 5. Shell: wallpaper, taskbar, Start menu, File Explorer, terminal, notifications, like `design/desktop-mockup.png`.

@@ -1,4 +1,4 @@
-userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(SPLASH_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF) $(WAYLAND_OUTPUTS)
+userspace: $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) $(DRM_TEST_ELF) $(ALSA_TEST_ELF) $(INIT_ELF) $(SPLASH_ELF) $(UEVENT_TEST_ELF) $(INSTALLER_ELF) $(MOUNT_ELF) $(WAYLAND_OUTPUTS)
 
 $(USER_HELLO_ELF): $(USER_HELLO_OBJ)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $< -o $@
@@ -66,6 +66,10 @@ distribution/desktop/splash/splash.o: distribution/desktop/splash/splash.c
 
 $(INSTALLER_ELF): $(INSTALLER_OBJS)
 	x86_64-linux-gnu-ld -static -nostdlib -e _start $(INSTALLER_OBJS) -o $@
+	@echo "[LD] $@"
+
+$(MOUNT_ELF): $(MOUNT_OBJS)
+	x86_64-linux-gnu-ld -static -nostdlib -e _start $(MOUNT_OBJS) -o $@
 	@echo "[LD] $@"
 
 distribution/installer/start.o: distribution/installer/start.asm

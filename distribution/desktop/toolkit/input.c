@@ -81,6 +81,7 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t f
     xkb_keymap_unref(input->keymap);
     input->keymap = keymap;
     input->state = xkb_state_new(keymap);
+    ((toolkit_window_t *)data)->redraw_requested = 1;   /* key labels drawn from the keymap change */
 }
 
 static void repeat_arm(toolkit_input_t *input, uint32_t key) {
@@ -128,6 +129,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t seri
         if (key == input->repeat_key) repeat_arm(input, 0);
         return;
     }
+    input->last_key = code;
     key_deliver(window, key);
     repeat_arm(input, xkb_keymap_key_repeats(input->keymap, key) ? key : 0);
 }
@@ -187,4 +189,17 @@ int toolkit_input_initialize(toolkit_window_t *window) {
     if (!input->context || input->repeat_timer < 0) return -1;
     wl_seat_add_listener(window->seat, &seat_listener, window);
     return 0;
+}
+
+int toolkit_key_label(const toolkit_canvas_t *canvas, uint32_t code, char *text, int capacity) {
+    const toolkit_input_t *input = &canvas->window->input;
+    const xkb_keysym_t *symbols = NULL;
+    text[0] = 0;
+    if (!input->keymap || xkb_keymap_key_get_syms_by_level(input->keymap, code + XKB_KEYCODE_OFFSET, 0, 0, &symbols) < 1) return 0;
+    if (xkb_keysym_to_utf8(symbols[0], text, (size_t)capacity) <= 0) text[0] = 0;
+    return xkb_keysym_to_upper(symbols[0]) != xkb_keysym_to_lower(symbols[0]);
+}
+
+uint32_t toolkit_last_key(const toolkit_canvas_t *canvas) {
+    return canvas->window->input.last_key;
 }

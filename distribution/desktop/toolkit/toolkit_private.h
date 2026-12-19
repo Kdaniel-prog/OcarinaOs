@@ -12,6 +12,15 @@
 
 typedef struct toolkit_text_engine toolkit_text_engine_t;
 
+/* A file image maps its pixels (mapping, size); a created one owns them (mapping NULL). */
+struct toolkit_image {
+    void           *mapping;          /* the mapped file of toolkit_image_open, NULL otherwise */
+    size_t          size;
+    uint32_t       *memory;           /* the pixels of a loaded photo, NULL otherwise */
+    pixman_image_t *pixels;
+    pixman_image_t *circle;           /* toolkit_draw_image_round's mask, kept for the last size */
+};
+
 typedef struct {
     struct wl_buffer *buffer;
     pixman_image_t   *image;
@@ -45,14 +54,16 @@ typedef struct {
     int                 repeat_timer;           /* timerfd, -1 until the keyboard arrives */
     int                 repeat_delay, repeat_rate;   /* milliseconds, keys per second */
     uint32_t            repeat_key;             /* evdev code + 8 of the held key, 0: none */
+    uint32_t            last_key;               /* evdev code of the key pressed last */
 } toolkit_input_t;
 
 #define TOOLKIT_REGION_LIMIT  128
 #define TOOLKIT_PENDING_TEXT  64
 #define TOOLKIT_NO_REGION     (-1)
+#define TOOLKIT_SPOKEN_NAME   128
 
 typedef struct {
-    toolkit_rectangle_t area;
+    toolkit_rectangle_t area;           /* cut to the clip */
     uint32_t            flags;
     int                 scrollable;
     int                 group;
@@ -65,9 +76,22 @@ typedef struct {
     int   hovered, pressed, focused, activated, scroll_target;
     int   focus_visible;
     int   activation_used;                      /* a widget reacted, so the frame is drawn again */
+    int   focus_requested;                      /* toolkit_focus_next: the next focusable region of this frame takes the focus */
     char  pending_text[TOOLKIT_PENDING_TEXT];
     int   pending_text_length, pending_backspace;
     float pending_scroll;
+    int   drag_target;                          /* the scrolled region a press started in, while the button or finger is down */
+    int   drag_scrolling;                       /* the press moved far enough: it scrolls drag_target instead of pressing */
+    float drag_start_y, drag_last_y;
+    int   pending_step;                         /* arrow key for the focused adjustable region */
+    int   first_focus_open;                     /* toolkit_focus_reset ran and no region took the focus yet */
+    int   focus_moved;                          /* the keyboard moved the focus: read it and scroll it into view */
+    int   read_after_activation;                /* Enter or Space changed the focused widget: read its new state */
+    int   moved_area_frames;                    /* frames left in which toolkit_focus_moved_area offers moved_area */
+    toolkit_rectangle_t moved_area;
+    char  spoken_name[TOOLKIT_SPOKEN_NAME];     /* the focused region's name, sent to the voice service at frame end */
+    toolkit_next_t next;                        /* toolkit_next options for the next region; its name points at next_name */
+    char  next_name[TOOLKIT_SPOKEN_NAME];
 } toolkit_interaction_t;
 
 /* The open dropdown: its list is drawn after the page, so it lies on top and takes the input (dropdown.c). */
@@ -86,6 +110,16 @@ typedef struct {
 } toolkit_dropdown_state_t;
 
 #define TOOLKIT_CORNER_CACHE_SIZE 32
+#define TOOLKIT_WALLPAPER_CACHE   2   /* the screen and one preview (setup's text size page) */
+#define TOOLKIT_VARIANT_CAPACITY  16   /* bytes of a language or variant name */
+
+typedef struct {
+    int    socket;                     /* -1 until the first request */
+    char   language[TOOLKIT_VARIANT_CAPACITY];
+    char   variant[TOOLKIT_VARIANT_CAPACITY];
+    float  speed;
+    int    read_focus;
+} toolkit_speech_client_t;
 
 typedef struct {
     int             radius, stroke;   /* device pixels */
@@ -111,11 +145,17 @@ struct toolkit_window {
     icon_library_t           *icons;
     toolkit_corner_mask_t     corner_masks[TOOLKIT_CORNER_CACHE_SIZE];
     toolkit_text_engine_t    *text;
-    pixman_image_t           *wallpaper;        /* rendered once per size by toolkit_draw_wallpaper */
+    pixman_image_t           *wallpapers[TOOLKIT_WALLPAPER_CACHE];   /* rendered once per size by toolkit_draw_wallpaper, newest first */
+    toolkit_source_t          sources[TOOLKIT_SOURCE_LIMIT];
+    int                       source_count;
+    toolkit_speech_client_t   speech;
+    int                       high_contrast;
     float                     scale;            /* options.scale, lowered when the screen is too narrow */
     int                       configured;
     int                       width, height;     /* surface pixels from the last configure */
     int                       redraw_requested;
+    int                       redraw_timer;      /* timerfd behind toolkit_redraw_after, -1 until first asked for */
+    int                       redraw_after;      /* the shortest delay asked for in the frame being drawn, -1: none */
     int                       closed;
 };
 
@@ -129,6 +169,15 @@ void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed);
 void toolkit_interaction_scroll(toolkit_window_t *window, float delta);
 void toolkit_interaction_key(toolkit_window_t *window, const toolkit_key_t *key, const char *text);
 int  toolkit_region_last_has_focus(const toolkit_canvas_t *canvas);
+/* Takes the toolkit_next options of the widget being drawn (they apply once); copy what is needed before the next call. */
+toolkit_next_t toolkit_next_take(toolkit_canvas_t *canvas);
+toolkit_rectangle_t toolkit_rectangle_intersection(const toolkit_rectangle_t *first, const toolkit_rectangle_t *second);
+
+/* toolkit_region with the widget's own read-aloud name (NULL: none) and first-focus choice. */
+uint32_t toolkit_region_with(toolkit_canvas_t *canvas, const toolkit_region_t *region, const char *name, int first_focus);
+void toolkit_speech_focus_send(toolkit_window_t *window);
+/* The colour text uses: itself, or its high-contrast replacement (draw.c). */
+toolkit_color_t toolkit_text_color(const toolkit_canvas_t *canvas, toolkit_color_t color);
 void toolkit_dropdown_close(toolkit_window_t *window);
 void toolkit_dropdown_list_draw(toolkit_canvas_t *canvas);
 int  toolkit_dropdown_key(toolkit_window_t *window, const toolkit_key_t *key);

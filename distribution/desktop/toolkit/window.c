@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #define COMPOSITOR_VERSION 4u
@@ -16,8 +17,12 @@
 #define DEFAULT_WIDTH      1024
 #define DEFAULT_HEIGHT     720
 #define DEFAULT_SCALE      1.25f
+#define DEFAULT_VOICE_LANGUAGE "en"
+#define DEFAULT_VOICE_VARIANT  "f1"
 #define BYTES_PER_PIXEL    4
 #define MINIMUM_FULLSCREEN_WIDTH 1280.0f   /* logical pixels the mockups need; narrower screens get a smaller scale */
+#define MILLISECONDS_PER_SECOND 1000
+#define NANOSECONDS_PER_MILLISECOND 1000000L
 
 static uint32_t version_limit(uint32_t offered, uint32_t wanted) {
     return offered < wanted ? offered : wanted;
@@ -134,18 +139,72 @@ static float effective_scale(const toolkit_window_t *window) {
     return fitting > 1 ? fitting : 1;
 }
 
+/* The pointer is kept in logical pixels, so a new scale moves it to where the device pixel still is. */
+static void pointer_rescale(toolkit_window_t *window, float scale) {
+    toolkit_input_t *input = &window->input;
+    if (input->pointer_x < 0) return;
+    input->pointer_x *= window->scale / scale;
+    input->pointer_y *= window->scale / scale;
+}
+
+void toolkit_window_set_scale(toolkit_window_t *window, float scale) {
+    if (scale <= 0 || scale == window->options.scale) return;
+    window->options.scale = scale;
+    window->redraw_requested = 1;
+}
+
+void toolkit_window_set_high_contrast(toolkit_window_t *window, int on) {
+    window->high_contrast = on != 0;
+    window->redraw_requested = 1;
+}
+
+int toolkit_window_add_source(toolkit_window_t *window, const toolkit_source_t *source) {
+    if (window->source_count >= TOOLKIT_SOURCE_LIMIT) return -1;
+    window->sources[window->source_count++] = *source;
+    return 0;
+}
+
+void toolkit_window_remove_source(toolkit_window_t *window, int descriptor) {
+    for (int index = 0; index < window->source_count; index++)
+        if (window->sources[index].descriptor == descriptor) window->sources[index--] = window->sources[--window->source_count];
+}
+
+/* Arms the one-shot timer for the delay the frame asked for, or disarms it. */
+static void redraw_timer_arm(toolkit_window_t *window) {
+    if (window->redraw_after < 0 && window->redraw_timer < 0) return;
+    if (window->redraw_timer < 0) window->redraw_timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (window->redraw_timer < 0) return;
+    int delay = window->redraw_after > 0 ? window->redraw_after : window->redraw_after == 0 ? 1 : 0;
+    struct itimerspec timer = { .it_value = { delay / MILLISECONDS_PER_SECOND, delay % MILLISECONDS_PER_SECOND * NANOSECONDS_PER_MILLISECOND } };
+    timerfd_settime(window->redraw_timer, 0, &timer, NULL);
+}
+
+void toolkit_redraw_after(toolkit_canvas_t *canvas, int milliseconds) {
+    toolkit_window_t *window = canvas->window;
+    if (milliseconds >= 0 && (window->redraw_after < 0 || milliseconds < window->redraw_after)) window->redraw_after = milliseconds;
+}
+
+void toolkit_pointer_position(const toolkit_canvas_t *canvas, float *x, float *y) {
+    *x = canvas->window->input.pointer_x;
+    *y = canvas->window->input.pointer_y;
+}
+
 /* One frame: draw into a free buffer, attach, and ask to hear when the compositor shows it. */
 static void window_draw(toolkit_window_t *window) {
     if (toolkit_buffers_resize(window, window->width, window->height) < 0) { window->closed = 1; return; }
     toolkit_buffer_t *buffer = toolkit_buffers_free_one(window);
     if (!buffer) return;   /* the release event wakes the loop again */
-    float scale = window->scale = effective_scale(window);
+    float scale = effective_scale(window);
+    if (scale != window->scale) pointer_rescale(window, scale);
+    window->scale = scale;
     toolkit_canvas_t canvas = { .image = buffer->image, .scale = scale, .width = (float)window->width / scale,
                                 .height = (float)window->height / scale, .window = window };
     pixman_image_composite32(PIXMAN_OP_CLEAR, buffer->image, NULL, buffer->image, 0, 0, 0, 0, 0, 0, window->width, window->height);
     window->redraw_requested = 0;
+    window->redraw_after = -1;
     toolkit_interaction_frame_begin(&window->interaction);
     window->options.handlers.draw(&canvas, window->options.handlers.context);
+    redraw_timer_arm(window);
     toolkit_canvas_clip(&canvas, NULL);
     toolkit_dropdown_list_draw(&canvas);
     toolkit_interaction_frame_end(window);
@@ -177,6 +236,9 @@ toolkit_window_t *toolkit_window_create(const toolkit_window_options_t *options)
     window->width = (int)(DEFAULT_WIDTH * window->options.scale);
     window->height = (int)(DEFAULT_HEIGHT * window->options.scale);
     window->input.repeat_timer = -1;
+    window->speech.socket = -1;
+    toolkit_window_set_voice(window, &(toolkit_voice_t){ DEFAULT_VOICE_LANGUAGE, DEFAULT_VOICE_VARIANT, 1.0f, 0 });
+    window->redraw_timer = window->redraw_after = -1;
     toolkit_interaction_reset(&window->interaction);
     window->dropdown = (toolkit_dropdown_state_t){ .owner = TOOLKIT_NO_REGION, .changed = TOOLKIT_NO_REGION };
     window->icons = icon_library_open(ICON_PACK_PATH);
@@ -199,18 +261,40 @@ toolkit_window_t *toolkit_window_create(const toolkit_window_options_t *options)
     return window;
 }
 
-/* Sleeps until the compositor sends something or the held key repeats; no other wake-ups. */
+enum { WAIT_DISPLAY, WAIT_REPEAT, WAIT_REDRAW, WAIT_FIXED_COUNT };
+
+/* Matched by descriptor: a ready callback may remove sources (at most TOOLKIT_SOURCE_LIMIT, so the scan stays tiny). */
+static void sources_dispatch(toolkit_window_t *window, const struct pollfd *ready, int count) {
+    for (int index = 0; index < count; index++) {
+        if (!(ready[index].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        for (int source = 0; source < window->source_count; source++) {
+            if (window->sources[source].descriptor != ready[index].fd) continue;
+            toolkit_source_t found = window->sources[source];
+            found.ready(found.descriptor, found.context);
+            window->redraw_requested = 1;
+            break;
+        }
+    }
+}
+
+/* Sleeps until the compositor sends something, the held key repeats a timed redraw is due or a source is ready; no other wake-ups. */
 static int window_wait(toolkit_window_t *window) {
     if (wl_display_prepare_read(window->display) != 0) return 0;
     wl_display_flush(window->display);
-    struct pollfd sources[] = {
-        { wl_display_get_fd(window->display), POLLIN, 0 },
-        { window->input.repeat_timer, POLLIN, 0 },
+    struct pollfd waits[WAIT_FIXED_COUNT + TOOLKIT_SOURCE_LIMIT] = {
+        [WAIT_DISPLAY] = { wl_display_get_fd(window->display), POLLIN, 0 },
+        [WAIT_REPEAT] = { window->input.repeat_timer, POLLIN, 0 },
+        [WAIT_REDRAW] = { window->redraw_timer, POLLIN, 0 },
     };
-    if (poll(sources, sizeof(sources) / sizeof(sources[0]), -1) < 0) { wl_display_cancel_read(window->display); return 0; }
-    if (sources[0].revents & POLLIN) { if (wl_display_read_events(window->display) < 0) return -1; }
+    for (int index = 0; index < window->source_count; index++) waits[WAIT_FIXED_COUNT + index] = (struct pollfd){ window->sources[index].descriptor, POLLIN, 0 };
+    int count = window->source_count;
+    if (poll(waits, (nfds_t)(WAIT_FIXED_COUNT + count), -1) < 0) { wl_display_cancel_read(window->display); return 0; }
+    if (waits[WAIT_DISPLAY].revents & POLLIN) { if (wl_display_read_events(window->display) < 0) return -1; }
     else wl_display_cancel_read(window->display);
-    if (sources[1].revents & POLLIN) toolkit_input_repeat(window);
+    if (waits[WAIT_REPEAT].revents & POLLIN) toolkit_input_repeat(window);
+    uint64_t expirations;
+    if ((waits[WAIT_REDRAW].revents & POLLIN) && read(window->redraw_timer, &expirations, sizeof(expirations)) > 0) window->redraw_requested = 1;
+    sources_dispatch(window, &waits[WAIT_FIXED_COUNT], count);
     return 0;
 }
 
@@ -221,6 +305,10 @@ int toolkit_window_run(toolkit_window_t *window) {
         if (window_wait(window) < 0) return -1;
     }
     return 0;
+}
+
+void toolkit_window_close(toolkit_window_t *window) {
+    window->closed = 1;
 }
 
 float toolkit_canvas_width(const toolkit_canvas_t *canvas) {
@@ -241,4 +329,15 @@ void toolkit_canvas_clip(toolkit_canvas_t *canvas, const toolkit_rectangle_t *ar
                               (unsigned)lroundf(area->width * scale), (unsigned)lroundf(area->height * scale));
     pixman_image_set_clip_region32(canvas->image, &region);
     pixman_region32_fini(&region);
+}
+
+toolkit_clip_t toolkit_clip_narrow(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
+    toolkit_clip_t saved = { canvas->clip, canvas->clipped };
+    toolkit_rectangle_t narrowed = canvas->clipped ? toolkit_rectangle_intersection(area, &canvas->clip) : *area;
+    toolkit_canvas_clip(canvas, &narrowed);
+    return saved;
+}
+
+void toolkit_clip_restore(toolkit_canvas_t *canvas, const toolkit_clip_t *saved) {
+    toolkit_canvas_clip(canvas, saved->clipped ? &saved->area : NULL);
 }

@@ -33,12 +33,16 @@ UEVENT_TEST_OBJS := distribution/userspace/uevent_test/start.o \
                     distribution/userspace/uevent_test/uevent_test.o
 UEVENT_TEST_ELF  := distribution/userspace/uevent_test/uevent_test
 
-INSTALLER_SOURCES := installer block_file checksum ext4 ext4_files ext4_metadata fat32 gpt runtime tree volumes
+INSTALLER_SOURCES := installer block_file boot_menu checksum ext4 ext4_files ext4_metadata fat32 gpt gpt_table plan plan_install plan_table progress \
+                     runtime swap target tree volumes
 INSTALLER_OBJS := distribution/installer/start.o $(addprefix distribution/installer/,$(addsuffix .o,$(INSTALLER_SOURCES)))
 INSTALLER_ELF  := distribution/installer/installer
+MOUNT_SOURCES  := mount_all block_file checksum gpt_table runtime volumes
+MOUNT_OBJS     := distribution/installer/start.o $(addprefix distribution/installer/,$(addsuffix .o,$(MOUNT_SOURCES)))
+MOUNT_ELF      := distribution/installer/mount
 
 INSTALL_TEST_OBJS := distribution/userspace/install_test/start.o distribution/userspace/install_test/install_test.o
 INSTALL_TEST_ELF  := distribution/userspace/install_test/install_test
 
-USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(INSTALL_TEST_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(SPLASH_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS))
+USERSPACE_C_OBJECTS := $(filter-out %/start.o,$(INSTALL_TEST_OBJS) $(DRM_TEST_OBJS) $(ALSA_TEST_OBJS) $(INIT_OBJS) $(SPLASH_OBJS) $(UEVENT_TEST_OBJS) $(INSTALLER_OBJS) distribution/installer/mount_all.o)
 DEPENDENCY_FILES := $(C_OBJS:.o=.d) $(UACPI_OBJECTS:.o=.d) $(LINUX_COMPATIBILITY_OBJECTS:.o=.d) $(USERSPACE_C_OBJECTS:.o=.d)

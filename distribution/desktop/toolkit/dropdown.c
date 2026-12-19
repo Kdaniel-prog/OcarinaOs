@@ -43,7 +43,10 @@ int toolkit_dropdown(toolkit_canvas_t *canvas, const toolkit_dropdown_t *dropdow
     toolkit_dropdown_state_t *state = &window->dropdown;
     const toolkit_rectangle_t *area = &dropdown->area;
     int index = window->interaction.recording_count;
-    uint32_t region = toolkit_region(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE, NULL, 0 });
+    int chosen = *dropdown->selected;
+    const char *name = chosen >= 0 && chosen < dropdown->count ? dropdown->options[chosen].label : NULL;
+    toolkit_next_t next = toolkit_next_take(canvas);
+    uint32_t region = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE, NULL, 0 }, next.name ? next.name : name, next.first_focus);
     if ((region & TOOLKIT_ACTIVATED) && state->owner != index) dropdown_open(window, dropdown, index);
     int open = state->owner == index, changed = state->changed == index;
     if (open) {
@@ -59,11 +62,11 @@ int toolkit_dropdown(toolkit_canvas_t *canvas, const toolkit_dropdown_t *dropdow
     int selected = *dropdown->selected;
     if (selected >= 0 && selected < dropdown->count) {
         float maximum = area->width - 3 * CONTROL_PADDING - CHEVRON_SIZE;
-        toolkit_canvas_clip(canvas, &(toolkit_rectangle_t){ area->x + CONTROL_PADDING, area->y, maximum, area->height });
+        toolkit_clip_t saved = toolkit_clip_narrow(canvas, &(toolkit_rectangle_t){ area->x + CONTROL_PADDING, area->y, maximum, area->height });
         toolkit_draw_text(canvas, &(toolkit_text_t){ dropdown->options[selected].label, area->x + CONTROL_PADDING,
                                                      area->y + (area->height - toolkit_text_line_height(canvas, TEXT_SIZE)) / 2, TEXT_SIZE,
                                                      TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, 0 });
-        toolkit_canvas_clip(canvas, NULL);
+        toolkit_clip_restore(canvas, &saved);
     }
     chevron_draw(canvas, area);
     if (region & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, area, CONTROL_RADIUS);

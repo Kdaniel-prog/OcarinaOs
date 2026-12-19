@@ -264,7 +264,7 @@ static layout_t layout_of(toolkit_canvas_t *canvas, const toolkit_text_t *text) 
 float toolkit_draw_text(toolkit_canvas_t *canvas, const toolkit_text_t *text) {
     if (!canvas->window->text || !text->text) return 0;
     layout_t layout = layout_of(canvas, text);
-    pixman_color_t color = toolkit_pixman_color(text->color);
+    pixman_color_t color = toolkit_pixman_color(toolkit_text_color(canvas, text->color));
     layout.source = pixman_image_create_solid_fill(&color);
     if (!layout.source) return 0;
     layout.canvas = canvas;

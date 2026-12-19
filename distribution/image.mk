@@ -15,17 +15,17 @@ define iso_create
 	$(LIMINE_DIR)/limine bios-install $(2)
 endef
 
-iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
+iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS) $(TIME_OUTPUTS) $(VOICE_ARCHIVE)
 	@mkdir -p iso/boot/limine iso/userspace iso/lib/x86_64-linux-gnu
 	cp distribution/boot/limine.conf iso/boot/limine/
 	cp $(USER_HELLO_ELF)   iso/userspace/hello
 	cp $(USER_WINTEST_PE)  iso/userspace/wintest.exe
 	cp $(USER_MACTEST_BIN) iso/userspace/mactest
-	mkdir -p iso/usr/bin iso/usr/share/ocarina/keymaps iso/usr/share/fonts/inter
+	mkdir -p iso/usr/bin iso/usr/share/ocarina iso/usr/share/fonts/inter
 	cp $(WAYLAND_COMPOSITOR_ELF) iso/usr/bin/ocarina-compositor
 	strip -o iso/usr/bin/ocarina-setup $(SETUP_ELF)
 	strip -o iso/lib/x86_64-linux-gnu/$(TOOLKIT_LIBRARY_NAME) $(TOOLKIT_LIBRARY)
-	cp $(KEYMAP_US)        iso/usr/share/ocarina/keymaps/us.xkb
+	cp $(KEYMAP_ARCHIVE)   iso/usr/share/ocarina/keymaps.cpio
 	cp $(ICON_PACK)        iso/usr/share/ocarina/icons.pack
 	cp $(LOGO_IMAGE)       iso/usr/share/ocarina/ocarina-logo.image
 	cp $(INTER_FONT)       iso/usr/share/fonts/inter/InterVariable.ttf
@@ -33,6 +33,8 @@ iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
 	cp docs/design/icons/LICENSE-fluentui-system-icons.txt iso/usr/share/licenses/fluentui-system-icons/LICENSE.txt
 	cp $(INTER_DIRECTORY)/LICENSE.txt iso/usr/share/licenses/inter/LICENSE.txt
 	cp $(HARFBUZZ_DIRECTORY)/COPYING iso/usr/share/licenses/harfbuzz/COPYING
+	$(call time_files_install,iso)
+	cp $(VOICE_ARCHIVE)    iso/usr/share/ocarina/voice.cpio
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	bash tools/fetch_busybox.sh iso/userspace/busybox
@@ -41,6 +43,7 @@ iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
 	rm -rf iso/services && cp -r distribution/boot/services iso/services
 	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
 	cp $(INSTALLER_ELF)    iso/userspace/installer
+	cp $(MOUNT_ELF)        iso/userspace/mount
 	cp $(LIMINE_DIR)/BOOTX64.EFI iso/boot/limine/
 	@echo "[LIBS] Copying glibc and Wayland libraries..."
 	@for lib in $(GLIBC_LIBS) $(WAYLAND_LIBRARIES); do \

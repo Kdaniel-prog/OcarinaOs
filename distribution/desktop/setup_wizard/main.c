@@ -13,5 +13,7 @@ int main(void) {
         fprintf(stderr, "[setup] cannot open a window\n");
         return 1;
     }
+    wizard.window = window;
+    setup_accessibility_apply(&wizard);
     return toolkit_window_run(window) < 0;
 }

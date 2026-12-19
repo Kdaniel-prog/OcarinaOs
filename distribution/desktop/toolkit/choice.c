@@ -1,5 +1,6 @@
 /* distribution/desktop/toolkit/choice.c — toggle switches, radio and checkbox marks, checkboxes, selectable cards, segmented controls, progress bars (docs/design/mockups.css). */
 #include "toolkit_private.h"
+#include <stdio.h>
 
 #define CONTROL_TEXT_SIZE      14.0f
 #define CONTROL_RADIUS         4.0f
@@ -39,6 +40,13 @@
 #define SEGMENT_UNDERLINE      2.0f
 #define SEGMENT_ICON_SIZE      16.0f
 #define SEGMENT_ICON_GAP       8.0f
+#define PERMISSION_SEGMENT_HEIGHT 44.0f
+#define PERMISSION_MINIMUM_WIDTH  96.0f
+#define PERMISSION_PADDING_X   12.0f
+#define PERMISSION_ICON_GAP    6.0f
+#define PERMISSION_RADIUS      6.0f
+#define PERMISSION_OUTER_RADIUS 8.0f
+#define PERMISSION_INSET       4.0f          /* the 1 px border and 3 px padding */
 #define PROGRESS_TRACK         0x1AFFFFFFu
 #define PROGRESS_ANGLE         90.0f
 
@@ -91,7 +99,10 @@ static void toggle_knob(toolkit_canvas_t *canvas, const toolkit_rectangle_t *tra
 
 int toolkit_toggle(toolkit_canvas_t *canvas, const toolkit_toggle_t *toggle) {
     const toolkit_rectangle_t *area = &toggle->area;
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *area, region_flags(toggle->disabled, 0), NULL, 0 });
+    toolkit_next_t next = toolkit_next_take(canvas);
+    char name[TOOLKIT_SPOKEN_NAME];
+    snprintf(name, sizeof(name), "%s, %s", next.name ? next.name : "", *toggle->on ? "On" : "Off");
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(toggle->disabled, 0), NULL, 0 }, name, next.first_focus);
     int flipped = (state & TOOLKIT_ACTIVATED) != 0;
     if (flipped) *toggle->on = !*toggle->on;
     int on = *toggle->on;
@@ -112,7 +123,10 @@ int toolkit_toggle(toolkit_canvas_t *canvas, const toolkit_toggle_t *toggle) {
 
 int toolkit_checkbox(toolkit_canvas_t *canvas, const toolkit_checkbox_t *checkbox) {
     const toolkit_rectangle_t *area = &checkbox->area;
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *area, region_flags(checkbox->disabled, 0), NULL, 0 });
+    toolkit_next_t next = toolkit_next_take(canvas);
+    char name[TOOLKIT_SPOKEN_NAME];
+    snprintf(name, sizeof(name), "%s, %s", next.name ? next.name : checkbox->label, *checkbox->checked ? "checked" : "not checked");
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(checkbox->disabled, 0), NULL, 0 }, name, next.first_focus);
     int toggled = (state & TOOLKIT_ACTIVATED) != 0;
     if (toggled) *checkbox->checked = !*checkbox->checked;
     float size = checkbox->text_size > 0 ? checkbox->text_size : CONTROL_TEXT_SIZE, box = CHECKBOX_SIZE;
@@ -153,7 +167,11 @@ static void card_chosen(toolkit_canvas_t *canvas, const toolkit_card_t *card, fl
 
 uint32_t toolkit_card(toolkit_canvas_t *canvas, const toolkit_card_t *card) {
     int disabled = (card->flags & TOOLKIT_CARD_DISABLED) != 0, grouped = card->style == TOOLKIT_CARD_CHOICE ? card->group : 0;
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ card->area, region_flags(disabled, grouped && card->chosen), NULL, grouped });
+    toolkit_next_t next = toolkit_next_take(canvas);
+    char name[TOOLKIT_SPOKEN_NAME];
+    snprintf(name, sizeof(name), "%s%s", next.name ? next.name : "", card->chosen && !grouped ? ", selected" : "");
+    uint32_t state = (card->flags & TOOLKIT_CARD_STATIC) ? 0 : toolkit_region_with(canvas, &(toolkit_region_t){ card->area, region_flags(disabled, grouped && card->chosen), NULL, grouped },
+                                         next.name ? name : NULL, next.first_focus);
     float radius = card->radius > 0 ? card->radius : CARD_RADIUS;
     if (card->chosen && !disabled) card_chosen(canvas, card, radius, state);
     else {
@@ -181,7 +199,8 @@ static void segment_content(toolkit_canvas_t *canvas, const toolkit_segment_t *s
 
 static int segment_draw(toolkit_canvas_t *canvas, const toolkit_segmented_t *segmented, int index, const toolkit_rectangle_t *area) {
     int selected = *segmented->selected == index;
-    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *area, region_flags(0, selected), NULL, segmented->group });
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(0, selected), NULL, segmented->group },
+                                         segmented->segments[index].label, 0);
     if (selected) {
         toolkit_draw_box(canvas, &(toolkit_box_t){ *area, CONTROL_RADIUS, SEGMENT_SELECTED_FILL, NULL, 0, 0 });
         toolkit_draw_box(canvas, &(toolkit_box_t){ { area->x + CONTROL_RADIUS, area->y + area->height - SEGMENT_UNDERLINE, area->width - 2 * CONTROL_RADIUS,
@@ -205,6 +224,73 @@ int toolkit_segmented(toolkit_canvas_t *canvas, const toolkit_segmented_t *segme
         toolkit_rectangle_t segment = { area->x + SEGMENTED_INSET + index * (width + SEGMENTED_INSET), area->y + SEGMENTED_INSET, width,
                                         area->height - 2 * SEGMENTED_INSET };
         if (segment_draw(canvas, segmented, index, &segment)) { *segmented->selected = index; changed = 1; }
+    }
+    return changed;
+}
+
+typedef struct {
+    toolkit_color_t fill, text;
+} tone_colors_t;
+
+static const tone_colors_t tone_colors[] = {
+    [TOOLKIT_TONE_NEUTRAL]  = { 0x17FFFFFFu, TOOLKIT_COLOR_TEXT_PRIMARY },   /* rgba(255, 255, 255, 0.09) */
+    [TOOLKIT_TONE_POSITIVE] = { 0x296CCB5Fu, 0xFF9BE28Fu },                  /* rgba(108, 203, 95, 0.16) */
+    [TOOLKIT_TONE_NEGATIVE] = { 0x26FF6373u, 0xFFFF99A4u },                  /* rgba(255, 99, 115, 0.15), --danger */
+};
+
+/* Measured in the chosen (semibold) weight, so choosing never moves the segments. */
+static float permission_option_width(toolkit_canvas_t *canvas, const toolkit_permission_option_t *option) {
+    toolkit_text_t label = { option->segment.label, 0, 0, CONTROL_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, 0, 0 };
+    float icon = option->segment.icon ? SEGMENT_ICON_SIZE + PERMISSION_ICON_GAP : 0;
+    float width = 2 * PERMISSION_PADDING_X + icon + toolkit_text_width(canvas, &label);
+    return width > PERMISSION_MINIMUM_WIDTH ? width : PERMISSION_MINIMUM_WIDTH;
+}
+
+float toolkit_permission_choice_height(void) {
+    return PERMISSION_SEGMENT_HEIGHT + 2 * PERMISSION_INSET;
+}
+
+static float permission_choice_width(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice) {
+    float width = 2 * PERMISSION_INSET + (choice->count - 1) * SEGMENTED_INSET;
+    for (int index = 0; index < choice->count; index++) width += permission_option_width(canvas, &choice->options[index]);
+    return width;
+}
+
+static void permission_content(toolkit_canvas_t *canvas, const toolkit_segment_t *segment, const toolkit_rectangle_t *area, toolkit_color_t color, int chosen) {
+    toolkit_text_t label = { segment->label, 0, centred(area->y, area->height, toolkit_text_line_height(canvas, CONTROL_TEXT_SIZE)), CONTROL_TEXT_SIZE,
+                             chosen ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR, color, 0 };
+    float icon_width = segment->icon ? SEGMENT_ICON_SIZE + PERMISSION_ICON_GAP : 0;
+    float x = centred(area->x, area->width, icon_width + toolkit_text_width(canvas, &label));
+    if (segment->icon)
+        toolkit_draw_icon(canvas, &(toolkit_icon_t){ segment->icon, { x, centred(area->y, area->height, SEGMENT_ICON_SIZE), SEGMENT_ICON_SIZE, SEGMENT_ICON_SIZE }, color });
+    label.x = x + icon_width;
+    toolkit_draw_text(canvas, &label);
+}
+
+static int permission_option_draw(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice, int index, const toolkit_rectangle_t *area) {
+    const toolkit_permission_option_t *option = &choice->options[index];
+    int chosen = *choice->selected == index;
+    uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *area, region_flags(0, chosen), NULL, choice->group });
+    const tone_colors_t *colors = &tone_colors[option->tone];
+    if (chosen) toolkit_draw_box(canvas, &(toolkit_box_t){ *area, PERMISSION_RADIUS, colors->fill, NULL, colors->text, 1 });
+    else if (state & (TOOLKIT_HOVERED | TOOLKIT_PRESSED))
+        toolkit_draw_box(canvas, &(toolkit_box_t){ *area, PERMISSION_RADIUS, (state & TOOLKIT_PRESSED) ? TOOLKIT_COLOR_CONTROL_PRESSED : TOOLKIT_COLOR_CONTROL_HOVER,
+                                                   NULL, 0, 0 });
+    permission_content(canvas, &option->segment, area, chosen ? colors->text : TOOLKIT_COLOR_TEXT_SECONDARY, chosen);
+    if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, area, PERMISSION_RADIUS);
+    return (state & TOOLKIT_ACTIVATED) && !chosen;
+}
+
+int toolkit_permission_choice(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice) {
+    toolkit_rectangle_t area = { choice->x, choice->y, permission_choice_width(canvas, choice), toolkit_permission_choice_height() };
+    toolkit_draw_box(canvas, &(toolkit_box_t){ area, PERMISSION_OUTER_RADIUS, SEGMENTED_FILL, NULL, TOOLKIT_COLOR_STROKE_SUBTLE, 1 });
+    float x = area.x + PERMISSION_INSET;
+    int changed = 0;
+    for (int index = 0; index < choice->count; index++) {
+        float width = permission_option_width(canvas, &choice->options[index]);
+        toolkit_rectangle_t segment = { x, area.y + PERMISSION_INSET, width, PERMISSION_SEGMENT_HEIGHT };
+        if (permission_option_draw(canvas, choice, index, &segment)) { *choice->selected = index; changed = 1; }
+        x += width + SEGMENTED_INSET;
     }
     return changed;
 }

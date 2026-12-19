@@ -1,4 +1,4 @@
-/* distribution/desktop/setup_wizard/page_edition.c — page 7: personal or work use (docs/design/setup-edition-mockup.png). */
+/* distribution/desktop/setup_wizard/edition/page_edition.c — page 7: personal or work use (docs/design/setup-edition-mockup.png). */
 #include "setup_wizard.h"
 #include <stddef.h>
 
@@ -64,7 +64,7 @@ static const option_t options[] = {
         { "ic_fluent_shield_lock_24_regular", "Only administrators install apps" },
         { "ic_fluent_server_24_regular", "Join a directory (Active Directory, LDAP)" },
         { "ic_fluent_lock_closed_20_regular", "Disk encryption on by default" } },
-      { "ic_fluent_key_24_regular", "Next step asks for your organisation's licence or directory server" } },
+      { "ic_fluent_key_24_regular", "Add your organisation's licence or directory server later in Settings" } },
 };
 
 static const feature_t shared_features[] = {
@@ -118,7 +118,7 @@ static toolkit_text_t description(const option_t *option, float x, float width) 
 
 /* The pill sits beside the title, or on a line of its own when both do not fit. */
 static int pill_wraps(toolkit_canvas_t *canvas, const option_t *option, const toolkit_text_t *title) {
-    return toolkit_text_width(canvas, title) + PILL_GAP + setup_pill_width(canvas, option->pill) > title->maximum_width;
+    return toolkit_text_width(canvas, title) + PILL_GAP + setup_pill_width(canvas, &(setup_pill_t){ option->pill, 0, 0, option->pill_style }) > title->maximum_width;
 }
 
 static toolkit_text_t title_text(const option_t *option, float x, float width) {
@@ -220,6 +220,7 @@ static float shared_draw(toolkit_canvas_t *canvas, float x, float y, float width
     return height;
 }
 
+/* Work use is saved and setup goes on; the licence and directory settings come later in Settings (roadmap U9). */
 static void edition_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
     const toolkit_rectangle_t *body = &layout->body;
     float width = (body->width - (OPTION_COUNT - 1) * OPTION_GAP) / OPTION_COUNT, tallest = 0, inner = width - 2 * OPTION_PADDING_X;
@@ -233,17 +234,10 @@ static void edition_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const
     float y = body->y + height + SHARED_TOP;
     y += shared_draw(canvas, body->x, y, body->width) + HINT_TOP;
     setup_hint_draw(canvas, "ic_fluent_settings_20_regular", "Change it later in Settings → System → Edition.", &(toolkit_rectangle_t){ body->x, y, body->width, 0 });
-    if (wizard->answers.edition == SETUP_EDITION_WORK)
-        setup_footer_note(canvas, layout, "ic_fluent_info_20_regular", "The Business edition comes with a later version. Choose personal use for now.");
-}
-
-/* The work edition needs its licence or directory step (roadmap U9), which does not exist yet. */
-static int edition_can_continue(const setup_wizard_t *wizard) {
-    return wizard->answers.edition == SETUP_EDITION_PERSONAL;
 }
 
 const setup_page_t setup_page_edition = {
     .title = "How will you use this computer?",
     .lead = "This decides who can change settings and install apps. You can switch later without reinstalling.",
-    .draw = edition_draw, .can_continue = edition_can_continue,
+    .draw = edition_draw,
 };

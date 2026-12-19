@@ -1,0 +1,2 @@
+command=/usr/bin/ocarina-time-sync
+restart=on-failure

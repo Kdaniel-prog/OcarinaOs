@@ -10,6 +10,15 @@
 #define DEGREES_PER_HALF_TURN 180.0f
 #define WALLPAPER_GLOW_STOPS 2
 #define DASH_LENGTH         4.0f   /* logical pixels of each dash and each gap */
+#define RGB_MASK            0x00FFFFFFu
+#define OPAQUE_ENOUGH       0xC0u            /* fills at least this opaque stay visible in high contrast */
+#define CONTRAST_BACKGROUND 0xFF000000u      /* Windows "Aquatic" high-contrast theme, with a black desktop */
+#define CONTRAST_SURFACE    0xFF202020u
+#define CONTRAST_TEXT       0xFFFFFFFFu
+#define CONTRAST_LINK       0xFF75E9FCu
+#define CONTRAST_SELECTED   0xFF8EE3F0u
+#define CONTRAST_ON_SELECTED 0xFF263B50u
+#define CONTRAST_STROKE_MINIMUM 2.0f
 
 typedef struct {
     float                   x, y, radius_x, radius_y;
@@ -59,6 +68,28 @@ static pixman_color_t straight_color(toolkit_color_t color) {
         (uint16_t)(((color >> 16) & 0xFF) * CHANNEL_TO_16_BITS), (uint16_t)(((color >> 8) & 0xFF) * CHANNEL_TO_16_BITS),
         (uint16_t)((color & 0xFF) * CHANNEL_TO_16_BITS), (uint16_t)((color >> 24) * CHANNEL_TO_16_BITS),
     };
+}
+
+static int is_accent(toolkit_color_t color) {
+    return (color & RGB_MASK) == (TOOLKIT_COLOR_ACCENT & RGB_MASK);
+}
+
+/* High contrast: solid surfaces and the accent stay, see-through tints and overlays go (docs/desktop/compositor.md#high-contrast). */
+static toolkit_color_t fill_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
+    if (!canvas->window->high_contrast || !(color >> 24)) return color;
+    if ((color >> 24) < OPAQUE_ENOUGH) return 0;
+    return is_accent(color) ? CONTRAST_SELECTED : CONTRAST_SURFACE;
+}
+
+static toolkit_color_t stroke_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
+    if (!canvas->window->high_contrast || !(color >> 24)) return color;
+    return is_accent(color) ? CONTRAST_LINK : CONTRAST_TEXT;
+}
+
+toolkit_color_t toolkit_text_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
+    if (!canvas->window->high_contrast) return color;
+    if (color == TOOLKIT_COLOR_TEXT_ON_ACCENT) return CONTRAST_ON_SELECTED;
+    return is_accent(color) ? CONTRAST_LINK : CONTRAST_TEXT;
 }
 
 static device_box_t device_box(const toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
@@ -191,18 +222,25 @@ static int device_radius(const toolkit_canvas_t *canvas, float radius, const dev
     return result < 0 ? 0 : result > limit ? limit : result;
 }
 
+static pixman_image_t *fill_source(const toolkit_canvas_t *canvas, const toolkit_box_t *box) {
+    if (box->fill_gradient) return canvas->window->high_contrast ? NULL : gradient_source(canvas, box->fill_gradient);
+    toolkit_color_t color = fill_color(canvas, box->fill);
+    return (color >> 24) ? solid_source(color) : NULL;
+}
+
 static void box_paint(toolkit_canvas_t *canvas, const toolkit_box_t *box, int dashed) {
     device_box_t area = device_box(canvas, &box->area);
     int radius = device_radius(canvas, box->radius, &area);
-    pixman_image_t *fill = box->fill_gradient ? gradient_source(canvas, box->fill_gradient) : (box->fill >> 24) ? solid_source(box->fill) : NULL;
+    pixman_image_t *fill = fill_source(canvas, box);
     if (fill) {
         rounded_paint(canvas, &(rounded_shape_t){ fill, area, radius, 0, 0 });
         pixman_image_unref(fill);
     }
     if (!(box->stroke >> 24)) return;
-    pixman_image_t *stroke = solid_source(box->stroke);
+    pixman_image_t *stroke = solid_source(stroke_color(canvas, box->stroke));
     if (!stroke) return;
-    int stroke_width = (int)lroundf(box->stroke_width * canvas->scale);
+    float width = canvas->window->high_contrast && box->stroke_width < CONTRAST_STROKE_MINIMUM ? CONTRAST_STROKE_MINIMUM : box->stroke_width;
+    int stroke_width = (int)lroundf(width * canvas->scale);
     int dash = dashed ? (int)lroundf(DASH_LENGTH * canvas->scale) : 0;
     rounded_paint(canvas, &(rounded_shape_t){ stroke, area, radius, stroke_width > 0 ? stroke_width : 1, dash });
     pixman_image_unref(stroke);
@@ -217,6 +255,7 @@ void toolkit_draw_dashed_box(toolkit_canvas_t *canvas, const toolkit_box_t *box)
 }
 
 void toolkit_draw_gradient(toolkit_canvas_t *canvas, const toolkit_gradient_t *gradient) {
+    if (canvas->window->high_contrast) return;   /* glows and tints only lower the contrast */
     pixman_image_t *source = gradient_source(canvas, gradient);
     if (!source) return;
     paint(canvas, &(piece_t){ source, NULL, 0, 0, device_box(canvas, &gradient->area) });
@@ -226,7 +265,7 @@ void toolkit_draw_gradient(toolkit_canvas_t *canvas, const toolkit_gradient_t *g
 void toolkit_draw_icon(toolkit_canvas_t *canvas, const toolkit_icon_t *icon) {
     if (!canvas->window->icons) return;
     device_box_t area = device_box(canvas, &icon->area);
-    icon_request_t request = { icon->name, area.x1 - area.x0, icon->color };
+    icon_request_t request = { icon->name, area.x1 - area.x0, toolkit_text_color(canvas, icon->color) };
     pixman_image_t *image = icon_library_image(canvas->window->icons, &request);
     if (!image) return;
     pixman_image_composite32(PIXMAN_OP_OVER, image, NULL, canvas->image, 0, 0, 0, 0, area.x0, area.y0, request.size, request.size);
@@ -256,20 +295,36 @@ static void wallpaper_render(toolkit_canvas_t *canvas, const toolkit_rectangle_t
     }
 }
 
-/* Four full-size gradients are slow, so the wallpaper is rendered once per size and copied after that. */
+/* The cached rendering of this size, moved to the front; the oldest one is replaced on a miss (two sizes: a short scan). */
+static pixman_image_t *wallpaper_cached(toolkit_canvas_t *canvas, int width, int height) {
+    pixman_image_t **cache = canvas->window->wallpapers;
+    int slot = 0;
+    while (slot < TOOLKIT_WALLPAPER_CACHE - 1 && !(cache[slot] && pixman_image_get_width(cache[slot]) == width && pixman_image_get_height(cache[slot]) == height))
+        slot++;
+    pixman_image_t *image = cache[slot];
+    int hit = image && pixman_image_get_width(image) == width && pixman_image_get_height(image) == height;
+    for (; slot > 0; slot--) cache[slot] = cache[slot - 1];
+    if (hit) return cache[0] = image;
+    if (image) pixman_image_unref(image);
+    image = cache[0] = pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0);
+    if (!image) return NULL;
+    toolkit_canvas_t target = { .image = image, .scale = canvas->scale, .width = (float)width / canvas->scale,
+                                .height = (float)height / canvas->scale, .window = canvas->window };
+    wallpaper_render(&target, &(toolkit_rectangle_t){ 0, 0, target.width, target.height });
+    return image;
+}
+
+/* Four full-size gradients are slow, so the wallpaper is rendered once per size and copied after that; black in high contrast. */
 void toolkit_draw_wallpaper(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area) {
-    toolkit_window_t *window = canvas->window;
     device_box_t box = device_box(canvas, area);
     int width = box.x1 - box.x0, height = box.y1 - box.y0;
     if (width <= 0 || height <= 0) return;
-    pixman_image_t *cache = window->wallpaper;
-    if (!cache || pixman_image_get_width(cache) != width || pixman_image_get_height(cache) != height) {
-        if (cache) pixman_image_unref(cache);
-        cache = window->wallpaper = pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0);
-        if (!cache) return;
-        toolkit_canvas_t target = { .image = cache, .scale = canvas->scale, .width = (float)width / canvas->scale,
-                                    .height = (float)height / canvas->scale, .window = window };
-        wallpaper_render(&target, &(toolkit_rectangle_t){ 0, 0, target.width, target.height });
+    if (canvas->window->high_contrast) {
+        pixman_image_t *black = solid_source(CONTRAST_BACKGROUND);
+        if (black) paint(canvas, &(piece_t){ black, NULL, 0, 0, box });
+        if (black) pixman_image_unref(black);
+        return;
     }
-    pixman_image_composite32(PIXMAN_OP_SRC, cache, NULL, canvas->image, 0, 0, 0, 0, box.x0, box.y0, width, height);
+    pixman_image_t *image = wallpaper_cached(canvas, width, height);
+    if (image) pixman_image_composite32(PIXMAN_OP_SRC, image, NULL, canvas->image, 0, 0, 0, 0, box.x0, box.y0, width, height);
 }

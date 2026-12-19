@@ -47,6 +47,17 @@ struct window {
     int                 fullscreen;        /* covers the output at 0,0 */
 };
 
+#define KEYBOARD_LAYOUT_LIMIT 2           /* the layout and an optional second one (Win+Space) */
+#define KEYBOARD_LAYOUT_NAME  48          /* "hu-101_qwerty_comma_dead" */
+
+/* One keymap of /etc/ocarina/keyboard.conf, compiled at build time (docs/desktop/compositor.md#keyboard-layouts). */
+typedef struct {
+    char               name[KEYBOARD_LAYOUT_NAME];   /* "<layout>" or "<layout>-<variant>" */
+    struct xkb_keymap *keymap;
+    int                file;              /* sealed memfd sent with wl_keyboard.keymap */
+    uint32_t           size;
+} keyboard_layout_t;
+
 typedef struct {
     struct wl_list       pointers, keyboards;   /* wl_pointer and wl_keyboard resources of every client */
     double               pointer_x, pointer_y;
@@ -58,10 +69,11 @@ typedef struct {
     window_t            *moving_window;    /* xdg_toplevel.move in progress */
     uint32_t             buttons_down;
     struct xkb_context  *xkb_context;
-    struct xkb_keymap   *keymap;
-    struct xkb_state    *xkb_state;
-    int                  keymap_file;      /* memfd sent with wl_keyboard.keymap */
-    uint32_t             keymap_size;
+    struct xkb_state    *xkb_state;        /* of the active layout */
+    keyboard_layout_t    layouts[KEYBOARD_LAYOUT_LIMIT];
+    int                  layout_count;
+    int                  active_layout;
+    uint32_t             swallowed_key;    /* the Space of Win+Space: its release does not reach the client either */
 } seat_t;
 
 typedef struct {
@@ -108,6 +120,13 @@ void      window_send_configure(window_t *window, int activated);
 void      window_damage(window_t *window);
 void      window_raise(window_t *window);
 window_t *window_at(compositor_t *compositor, position_t screen, position_t *local);
+
+/* keyboard_layout.c */
+int  keyboard_layout_initialize(compositor_t *compositor);
+/* Win+Space moves to the next layout; returns 1 when the key was used for that. */
+int  keyboard_layout_key(compositor_t *compositor, uint32_t key, int pressed);
+void keyboard_send_keymap(seat_t *seat, struct wl_resource *keyboard);
+void keyboard_send_modifiers(seat_t *seat, struct wl_resource *keyboard, uint32_t serial);
 
 /* seat.c */
 int  seat_initialize(compositor_t *compositor);
