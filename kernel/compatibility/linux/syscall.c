@@ -52,7 +52,10 @@ static const uint16_t lock_free_syscalls[] = {
     46,  /* sendmsg */
     47,  /* recvmsg */
     56,  /* clone */
+    57,  /* fork */
+    58,  /* vfork */
     60,  /* exit */
+    61,  /* wait4 */
     62,  /* kill */
     63,  /* uname */
     73,  /* flock */
@@ -77,16 +80,35 @@ static const uint16_t lock_free_syscalls[] = {
     94,  /* lchown */
     95,  /* umask */
     96,  /* gettimeofday */
+    97,  /* getrlimit */
+    98,  /* getrusage */
     99,  /* sysinfo */
+    100, /* times */
     102, /* getuid */
     103, /* syslog */
     104, /* getgid */
+    105, /* setuid */
+    106, /* setgid */
     107, /* geteuid */
     108, /* getegid */
+    109, /* setpgid */
+    110, /* getppid */
     111, /* getpgrp */
+    112, /* setsid */
+    113, /* setreuid */
+    114, /* setregid */
     115, /* getgroups */
+    116, /* setgroups */
+    117, /* setresuid */
     118, /* getresuid */
+    119, /* setresgid */
     120, /* getresgid */
+    121, /* getpgid */
+    122, /* setfsuid */
+    123, /* setfsgid */
+    124, /* getsid */
+    125, /* capget */
+    126, /* capset */
     127, /* rt_sigpending */
     128, /* rt_sigtimedwait */
     129, /* rt_sigqueueinfo */
@@ -96,8 +118,10 @@ static const uint16_t lock_free_syscalls[] = {
     138, /* fstatfs */
     140, /* getpriority */
     141, /* setpriority */
+    157, /* prctl */
     158, /* arch_prctl */
     159, /* adjtimex */
+    160, /* setrlimit */
     162, /* sync */
     164, /* settimeofday */
     169, /* reboot */
@@ -118,10 +142,12 @@ static const uint16_t lock_free_syscalls[] = {
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
+    231, /* exit_group */
     232, /* epoll_wait */
     233, /* epoll_ctl */
     234, /* tgkill */
     246, /* kexec_load */
+    247, /* waitid */
     253, /* inotify_init */
     254, /* inotify_add_watch */
     255, /* inotify_rm_watch */
@@ -158,6 +184,7 @@ static const uint16_t lock_free_syscalls[] = {
     296, /* pwritev */
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
+    302, /* prlimit64 */
     305, /* clock_adjtime */
     306, /* syncfs */
     307, /* sendmmsg */

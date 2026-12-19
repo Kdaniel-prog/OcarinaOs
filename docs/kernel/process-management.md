@@ -40,6 +40,11 @@ Linux personality, `kernel/compatibility/linux`. Tickets: PROC-2, PROC-3, PROC-5
 - A child that exits while its parent ignores `SIGCHLD` or set `SA_NOCLDWAIT` is reaped by its own exiting thread:
   it is marked `reap_pending` under the process lock, so `wait4` skips it and fails with `ECHILD` once no other child
   is left, and it is released after the lock is dropped.
+- `wait4` and `waitid` run without the kernel lock. The search, the report (PID, status, UID, stop signal, resource
+  usage) and its consumption share one hold of the process lock: a collected zombie is claimed with `reap_pending`,
+  so two threads waiting for any child never reap the same one, and it is released after the lock. A zombie is
+  collectable only once its exit has notified the parent (`exit_notified`), so a wait never reaps a process whose
+  last thread is still tearing it down; until then it counts as a live child.
 - A sleeping call that a stop interrupts (`-EINTR` with a stop) is restarted after `SIGCONT` (`RESTART_AFTER_STOP`).
   `nanosleep` restarts with the full timeout instead of the remainder.
 - An orphaned process group (no member's parent is in another group of the same session) that contains a stopped
@@ -66,6 +71,13 @@ Linux personality, `kernel/compatibility/linux`. Tickets: PROC-2, PROC-3, PROC-5
   group `tty` (5). `/dev/tty` (5:0) is the caller's controlling terminal. `/dev/pts` is a plain ramfs directory, not
   a separate devpts mount; slave nodes are removed when the master closes. At most 4096 pairs; indexes come from an
   `id_table`.
+- Locking: each terminal has a sleeping lock (`terminal_t.lock`) for its rings, termios, window size, open counts,
+  session and foreground group; reference counts are atomic. Reads and writes hold it and drop it only while they
+  sleep; ioctls copy user memory before and after it; poll reads the ring indexes and open flags without it. A
+  process's `terminal` pointer, session and group change under the process lock, which job-control checks, the hangup
+  scan and the signals take inside the terminal lock. The pty files are `lock_free` and the `/dev/ptmx`, `/dev/pts/N`
+  and `/dev/tty` nodes run under the VFS lock, which also guards the index table
+  ([scheduler.md](scheduler.md#terminal-locks), `OCARINA-SCHED-TERMINAL-RACES`).
 - Not done: `TIOCGPTPEER`, `TIOCPKT`, `IXON`/`IXOFF` flow control, `TCSBRK` drain, `TIOCOUTQ`, devpts mount options,
   and job control on the serial console (it stays a stub).
 
@@ -98,7 +110,9 @@ Linux personality, `kernel/compatibility/linux`. Tickets: PROC-2, PROC-3, PROC-5
 ## Resource limits
 
 `getrlimit`, `setrlimit` and `prlimit64` store per-process limits (Linux checks: soft ≤ hard, raising a hard limit
-needs `CAP_SYS_RESOURCE`). Enforced:
+needs `CAP_SYS_RESOURCE`). They run without the kernel lock: the lookup, the permission check and the exchange share
+one hold of the process lock, and the memory limits are copied into the address space under its exclusive lock
+(for another process also under the kernel lock, because its `execve` replaces the space under it). Enforced:
 
 | Limit | Behaviour |
 |-------|-----------|

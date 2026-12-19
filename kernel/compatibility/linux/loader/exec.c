@@ -284,6 +284,17 @@ static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_poin
     frame->ss     = GDT_USER_SS | 3;
 }
 
+/* Under the process lock: other processes read the pointer and the peak under it (wait4, prlimit). */
+static address_space_t *address_space_swap(linux_process_t *process, const exec_plan_t *plan) {
+    process_lock_acquire();
+    address_space_t *old_space = process->address_space;
+    if (old_space) accounting_space_detached(process, old_space);
+    process->address_space = plan->space;
+    process->process->pagemap = plan->pagemap;
+    process_lock_release();
+    return old_space;
+}
+
 /* Point of no return: the old image is discarded and nothing can fail any more. */
 static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame_t *frame) {
     int is_current = process == linux_current_process();
@@ -296,19 +307,14 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
     plan->space->brk_start = plan->space->brk_end = plan->image.main.image_end + plan->space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
-    address_space_t *old_space = process->address_space;
-    process->address_space = plan->space;
+    address_space_t *old_space = address_space_swap(process, plan);
     linux_process_apply_memory_limits(process);
-    process->process->pagemap = plan->pagemap;
     if (is_current) {
         vmm_switch_pagemap(plan->pagemap);
         release_fpu_and_tls();
         linux_current_thread()->alternate_stack.ss_flags = SS_DISABLE;
     }
-    if (old_space) {
-        accounting_space_detached(process, old_space);
-        address_space_release(old_space);
-    }
+    if (old_space) address_space_release(old_space);
     frame_reset(frame, plan->image.entry, (uint64_t)plan->stack_pointer);
     process->executed = 1;
     string_copy(process->executable_path, plan->request->path, VFS_PATH_MAX);

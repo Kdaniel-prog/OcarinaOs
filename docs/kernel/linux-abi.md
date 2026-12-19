@@ -73,6 +73,11 @@ address-space limit is `USER_SPACE_END = 0x7FFFFFFFF000` and `MAP_FIXED` below 6
 [kernel-hardening.md](kernel-hardening.md).
 
 ## Threads and processes
+Process creation, exit and wait run without the kernel lock, except for the address-space copy of a new process and
+`execve` ([scheduler.md](scheduler.md#lock-free-system-calls)). A new process inherits its group, session, limits and
+controlling terminal from the calling process; with `CLONE_PARENT` only its parent link goes to the caller's parent,
+read in the same hold of the process lock that publishes it.
+
 `clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`): private
 pages become **copy-on-write** (both PTEs read-only with the `PTE_COPY_ON_WRITE` software bit and one more page
 reference), shared mappings stay shared. The first write fault copies the page, or just makes it writable again when
@@ -513,6 +518,13 @@ of Linux 6.18 `io_uring.h`; the private structures are in `io_uring_private.h`.
   run here. Closing the last reference of the ring file ends the remaining requests without CQEs, drops the files they
   hold and releases every registered resource. `IORING_SETUP_SINGLE_ISSUER` restricts submitting and registering to the
   creating thread (`EEXIST`).
+- **Locking.** io_uring still runs under the kernel lock: `io_uring_enter`, `io_uring_register` and the ring file
+  operations take it, and so does the return path when task work waits. Its operations call files and sockets that are
+  not all `lock_free`, so a lock of its own would rank after the kernel lock that those file calls take inside it.
+  The hooks are marked `needs_kernel_lock`: a waker without it leaves the queue to the services thread. Exit and exec
+  call `io_uring_task_cancel` without the kernel lock, and it takes the lock itself only when the process ever
+  submitted (`OCARINA-SCHED-IOURING-EXIT-RACES`). Locks per ring are left to KLOCK-1
+  ([scheduler.md](scheduler.md#removing-the-kernel-lock-klock-1), stage 10).
 - **What is refused, and the Linux version it follows.** The UAPI structures come from the Linux 6.18 header; behaviour
   follows Linux 6.6, the newest kernel whose features are implemented (`NO_SQARRAY`, `ASYNC_CANCEL_OP`; `uname` reports
   6.1). Everything else fails the way a kernel without it does, and `IORING_REGISTER_PROBE` leaves it out:

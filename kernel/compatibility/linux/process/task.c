@@ -186,15 +186,34 @@ static int process_may_lock_memory(linux_process_t *process) {
     return !credentials || credentials_capable(credentials, CAP_IPC_LOCK);
 }
 
+/* The limits and credentials are read under the process lock; faults read the space's copy under the space lock. */
 void linux_process_apply_memory_limits(linux_process_t *process) {
-    if (!process->address_space) return;
+    process_lock_acquire();
+    address_space_t *space = process->address_space;
     address_space_limits_t limits = {
         .stack = process->resource_limits[RLIMIT_STACK].rlim_cur,
         .data = process->resource_limits[RLIMIT_DATA].rlim_cur,
         .total = process->resource_limits[RLIMIT_AS].rlim_cur,
         .locked = process_may_lock_memory(process) ? RLIM_INFINITY : process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,
     };
-    process->address_space->limits = limits;
+    process_lock_release();
+    if (!space) return;
+    address_space_exclusive_acquire(space);
+    space->limits = limits;
+    address_space_exclusive_release(space);
+}
+
+/* Under the process lock: a sibling thread may call setsid, setpgid, prlimit or PR_SET_NAME meanwhile. */
+static void inherit_process_state(linux_process_t *child, const linux_process_t *parent) {
+    process_lock_acquire();
+    child->process_group    = parent->process_group;
+    child->session          = parent->session;
+    child->execution_domain = parent->execution_domain;
+    child->no_network       = parent->no_network;
+    memory_copy(child->resource_limits, parent->resource_limits, sizeof(child->resource_limits));
+    child->oom_score_adjust = parent->oom_score_adjust;
+    memory_copy(child->command_name, parent->command_name, sizeof(child->command_name));
+    process_lock_release();
 }
 
 linux_process_t *linux_process_create(linux_process_t *parent) {
@@ -207,15 +226,9 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
     linux->reference_count = 1;
     linux->parent = parent;
     if (parent) {
-        linux->process_group  = parent->process_group;
-        linux->session        = parent->session;
+        inherit_process_state(linux, parent);
         terminal_process_forked(linux, parent);
-        linux->umask          = parent->umask;
-        linux->execution_domain = parent->execution_domain;
-        linux->no_network     = parent->no_network;
-        memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
-        linux->oom_score_adjust = parent->oom_score_adjust;
-        memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
+        linux->umask          = __atomic_load_n(&parent->umask, __ATOMIC_RELAXED);
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         linux->working_directory = parent->working_directory;
         if (linux->working_directory) dentry_retain(linux->working_directory);
@@ -233,9 +246,10 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
 }
 
 /* Lock-free senders walk the table and the tree, so a process appears there only once its signal state is set up. */
-void linux_process_publish(linux_process_t *process) {
+void linux_process_publish(linux_process_t *process, int share_parent) {
     process_lock_acquire();
     process->process->pdata.linux = process;
+    if (share_parent && process->parent->parent) process->parent = process->parent->parent;
     if (process->parent) {
         process->next_sibling        = process->parent->first_child;
         process->parent->first_child = process;
@@ -321,12 +335,19 @@ static void table_unlink(linux_process_t *process) {
     process->next_in_table = process->previous_in_table = NULL;
 }
 
-static void release_address_space(linux_process_t *process) {
-    if (!process->address_space) return;
-    accounting_space_detached(process, process->address_space);
-    address_space_release(process->address_space);
+/* Under the process lock, which other processes read the pointer under (wait4's accounting, prlimit). */
+static address_space_t *address_space_detach(linux_process_t *process) {
+    address_space_t *space = process->address_space;
+    if (!space) return NULL;
+    accounting_space_detached(process, space);
     process->address_space = NULL;
     process->process->pagemap = kernel_pagemap;
+    return space;
+}
+
+static void address_space_drop(linux_process_t *process, address_space_t *space) {
+    if (!space) return;
+    address_space_release(space);
     linux_out_of_memory_address_space_released(process);
 }
 
@@ -360,7 +381,7 @@ void linux_process_destroy(linux_process_t *process) {
     process_files_release(process);
     dentry_release(process->working_directory);
     signalfd_process_released(process);
-    release_address_space(process);
+    address_space_drop(process, address_space_detach(process));   /* nobody can find the process any more */
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
     cgroup_process_release(process);
     process_release(process->process);
@@ -388,9 +409,9 @@ void linux_thread_release(thread_t *thread) {
     credentials_put(thread->linux_thread->credentials);
     kfree(thread->linux_thread);
     thread_destroy(thread);
-    int last = !process->process->threads;
+    address_space_t *space = process->process->threads ? NULL : address_space_detach(process);
     process_lock_release();
-    if (last) release_address_space(process);
+    address_space_drop(process, space);
     linux_wait_queue_wake_all(&process->thread_released);
     linux_process_put(process);
 }
@@ -420,6 +441,7 @@ static void reap_queued(linux_process_t *queue) {
 /* Under the process lock: SIGCHLD and a wait4 wake-up for the parent, or the zombie is queued when nobody waits. */
 static void notify_parent(linux_process_t *process, linux_process_t **reap) {
     linux_process_t *parent = process->parent;
+    process->exit_notified = 1;
     if (!parent) { reap_queue(process, reap); return; }
     struct kernel_sigaction *action = &parent->signal_handlers->actions[SIGCHLD - 1];
     if (process->exit_signal == SIGCHLD &&
@@ -458,7 +480,7 @@ static int reparent_children(linux_process_t *process, linux_process_t **reap) {
         child->next_sibling = reaper->first_child;
         reaper->first_child = child;
         child->exit_signal  = SIGCHLD;
-        if (child->zombie && !child->reap_pending) notify_parent(child, reap);
+        if (child->exit_notified && !child->reap_pending) notify_parent(child, reap);   /* an exiting one notifies itself */
         child = following;
     }
     process->first_child = NULL;
@@ -518,12 +540,10 @@ void linux_thread_exit(int32_t wait_status) {
     process_lock_acquire();
     int last = --process->live_threads == 0;
     process_lock_release();
-    if (last) {
-        kernel_lock_acquire();   /* terminal, io_uring and file teardown; the dead thread's switch drops it */
+    if (last)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
-    } else {
+    else
         cgroup_task_uncharge(process);   /* the last thread counts until the zombie is reaped, as in Linux */
-    }
     thread_exit();
     __builtin_unreachable();
 }
@@ -560,7 +580,7 @@ int linux_start_init(const char *path) {
         linux_process_release(process);
         return -ENOMEM;
     }
-    linux_process_publish(process);
+    linux_process_publish(process, 0);
     trap_frame_t frame;
     memory_set(&frame, 0, sizeof(frame));
     int64_t result = linux_exec(process, path, arguments, environment, &frame);

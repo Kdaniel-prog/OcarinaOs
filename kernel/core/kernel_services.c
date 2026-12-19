@@ -63,7 +63,7 @@ static void request_reap(void) {
     kernel_services_request(KERNEL_SERVICE_REAP);
 }
 
-/* Process teardown and the sound card list still need the kernel lock; the other services lock for themselves. */
+/* Process teardown, the sound card list and deferred wakes still need the kernel lock; the others lock for themselves. */
 static void run_under_kernel_lock(void (*service)(void)) {
     kernel_lock_acquire();
     service();
@@ -79,7 +79,7 @@ static void kernel_services_thread(void) {
         if (services & KERNEL_SERVICE_THERMAL) thermal_poll();
         if (services & KERNEL_SERVICE_CGROUP) cgroup_memory_dying_release();
         if (services & KERNEL_SERVICE_SOUND) run_under_kernel_lock(sound_service);
-        if (services & KERNEL_SERVICE_IO_NOTIFY) linux_wait_run_deferred();
+        if (services & KERNEL_SERVICE_IO_NOTIFY) run_under_kernel_lock(linux_wait_run_deferred);
         if (services & KERNEL_SERVICE_LOG_SCREEN) log_screen_flush();
     }
 }

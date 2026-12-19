@@ -258,8 +258,9 @@ otherwise sleeps with no timeout. `KERNEL_SERVICE_IO_NOTIFY` wakes the wait queu
 `sound_service()` (PCM pointers, then each stream's queue),
 `KERNEL_SERVICE_THERMAL` re-reads the thermal zones whose `_TZP` or passive sampling period ran out,
 and `KERNEL_SERVICE_LOG_SCREEN` draws new kernel log records on the recovery screen ([logging.md](../kernel/logging.md#consoles)).
-Nothing in it polls on a timer. The thread runs without the kernel lock; only the reaper (process teardown) and
-`sound_service()` (the card list changes on USB hot-plug) still take it around their own work.
+Nothing in it polls on a timer. The thread runs without the kernel lock; only the reaper (process teardown),
+`sound_service()` (the card list changes on USB hot-plug) and the deferred wakes of `KERNEL_SERVICE_IO_NOTIFY`
+(io_uring hooks need the kernel lock; without it they would be deferred again forever) still take it around their own work.
 
 ## SMP (`kernel/hal/cpu/smp/smp.c`)
 Limine starts the APs, and they wait for a `goto_address`. For each AP, `smp_initialize` allocates a 16 KiB stack,

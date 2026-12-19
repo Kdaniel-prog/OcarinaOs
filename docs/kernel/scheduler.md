@@ -95,7 +95,12 @@ read is an emulated device access that takes QEMU's own global lock.
 | `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
 | `reboot`, `kexec_load` | the shutdown claims itself atomically and each step locks for itself (network lock, VFS lock, block bounce-buffer lock, hot-plug lock); `kexec_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` share Linux's `kexec_trylock` (`kexec_busy`), so the image cannot change once a kexec reboot has started |
 | `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
-| `clone`, `clone3` with `CLONE_THREAD`, `exit` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock for the copy; the last thread's `exit` takes it for the process teardown; the PI lock hands on the priority-inheritance futexes an exiting thread holds |
+| `clone`, `clone3`, `fork`, `vfork` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock only for its copy (`child_process_create_locked`: the address-space copy allocates with reclaim, `chdir` changes the cwd under it) and for a failed child's teardown; `CLONE_CHILD_SETTID` writes into the child's space under it. Inherited groups, limits and the terminal are read under the process lock, and `CLONE_PARENT`'s parent link in the hold that publishes the child |
+| `exit`, `exit_group` | the process lock counts live threads, kills the others, reparents, marks the zombie and notifies the parent; the terminal lock hangs up a session leader's terminal ("Terminal locks"); the cgroup lock moves the zombie. File teardown takes the kernel lock in `fd_table_release`, io_uring cancellation in `io_uring_task_cancel` (only for a process that submitted), and the PI lock hands on the priority-inheritance futexes an exiting thread holds |
+| `wait4`, `waitid` | the process lock for the search, the report and its consumption (a collected zombie is claimed with `reap_pending` and is collectable only once `exit_notified` is set); the reap runs after it (process-management.md) |
+| `getppid`, `getpgid`, `getsid`, `setpgid`, `setsid`, `prctl`, `getrusage`, `times` | the process lock for the parent link, groups and sessions (`setsid` drops the controlling terminal in the same hold), the subreaper flag, the command name, the thread list and the reaped-children totals; every `prctl` option changes only the caller's own state |
+| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`, `capget`, `capset` | the calling thread's own credentials, swapped under the process lock; `capget` of another thread reads them under it; the memory limits are computed under the process lock and stored under the space's exclusive lock |
+| `getrlimit`, `setrlimit`, `prlimit64` | the process lock for the lookup, the permission check and the limits; the target is held by a reference; another process's address space is updated under the kernel lock, which its `execve` holds |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
@@ -138,8 +143,28 @@ Rules for a lock-free call:
   A descriptor table's last reference is still dropped under the
   kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
-  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection).
-  Every other file takes the kernel lock in the lookup, until its stage converts it.
+  sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection),
+  pseudoterminal masters and slaves ("Terminal locks"). Every other file takes the kernel lock in the lookup, until its
+  stage converts it.
+
+### Terminal locks
+Each `terminal_t` (`kernel/compatibility/linux/terminal/`) has a sleeping lock for its rings, termios, window size,
+open counts, session and foreground group, like Linux's per-tty locks; its reference count is atomic.
+- Reads and writes hold it and drop it only to sleep. They see only the bounce buffer, so nothing under it touches user
+  memory; ioctls copy their argument in before the lock and out after it (`request_run`).
+- Poll runs without it: the ring indexes and open flags are read atomically, and the wait-queue locks order them
+  against the writers' wake-ups.
+- Job control takes the process lock inside the terminal lock: SIGTTIN and SIGTTOU checks (`terminal_check_change`),
+  controlling-terminal changes (`terminal_acquire`, `terminal_give_up`, `TIOCSPGRP`), and the hangup's signals and
+  process-table scan. A process's `terminal` pointer changes only under the process lock, so `setsid`, fork,
+  `/proc/<pid>/stat` and `/dev/tty` read and reference it there.
+- The `/dev/ptmx`, `/dev/pts/N` and `/dev/tty` nodes are `lock_free` vnodes: opens run under the VFS lock, which also
+  guards the terminal index table; the master's release takes the VFS lock only after it dropped the terminal lock.
+- The `ioctl` call itself still takes the kernel lock until stage 7 converts the device ioctls; it ranks first anyway.
+
+`OCARINA-SCHED-TERMINAL-RACES` writes into one master from 2 threads while a reader takes every byte from the slave,
+and starts sessions that take the terminal, stop a background writer with SIGTTOU and hang up while the window size
+flips.
 
 ### Process lock
 `kernel/compatibility/linux/process/process_lock.c` is one recursive sleeping mutex for the Linux personality, where
@@ -152,7 +177,10 @@ Linux has `tasklist_lock` and a `siglock` per process. It guards:
 - signal state: pending sets and queues, handler tables, group stop and job-control flags, signalfd lists;
 - each thread's credentials pointer: `linux_thread_credentials_swap` replaces it under the lock, and the caller drops
   the old reference afterwards;
-- each process's namespace pointers and the UTS host and domain names.
+- each process's namespace pointers and the UTS host and domain names;
+- each process's controlling-terminal pointer, resource limits, command name, subreaper flag and `exit_notified`, and
+  its `address_space` pointer as other processes see it: `execve` swaps it and the last freed thread detaches it
+  under the lock (with the peak-RSS accounting), and the space is freed after unlocking.
 
 Rules:
 - Nothing under it copies user memory or takes the address-space, network, VFS or volume locks. `kmalloc` never
@@ -238,8 +266,20 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     remaining small calls (`uname`, `prctl`, …). Done first: the calls that only read the caller's own thread, and
     descriptor-creating calls (table above), then `uname`, `sethostname`, `setdomainname` and `setns`
     (`OCARINA-SCHED-UTS-RACES`), then `clone(CLONE_THREAD)` and the exit of a thread that is not the last under the
-    cgroup lock (`OCARINA-SCHED-CGROUP-RACES`). Left: fork, execve, the last thread's exit, wait4, credentials,
-    rlimits and `prctl`; terminal and io_uring teardown still need the kernel lock.
+    cgroup lock (`OCARINA-SCHED-CGROUP-RACES`). Then a lock per terminal ("Terminal locks",
+    `OCARINA-SCHED-TERMINAL-RACES`); `fork`, `vfork` and `clone` of a process, the last thread's `exit`, `exit_group`,
+    `wait4`, `waitid`, the credential calls, `getrlimit`, `setrlimit`, `prlimit64`, `prctl`, `getppid`, `getpgid`,
+    `setpgid`, `setsid`, `getsid`, `getrusage` and `times` (table above, `OCARINA-SCHED-PROCESS-RACES`); io_uring
+    cancellation at exit takes the kernel lock for itself (`OCARINA-SCHED-IOURING-EXIT-RACES`). Left, still under the
+    kernel lock:
+    - `execve` and `execveat`: the path walk and ELF reads go through filesystems that are not all `lock_free`, the new
+      address space is filled with reclaiming allocations (stage 8), and the image swap (files, signal handlers, the
+      command name) is read under the kernel lock by `/proc` and `prlimit`;
+    - the address-space copy of a new process, for the same reclaim reason;
+    - io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`, the ring files and task work): its operations
+      call files that are not all `lock_free`, so a ring lock would rank after the kernel lock they take; per-ring
+      locks follow once the device files are converted, and then the `needs_kernel_lock` wait entries go away;
+    - `personality`.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
     (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it, as do
     the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). Left: the
@@ -472,7 +512,7 @@ Take locks in this order; never the reverse.
    the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
-   **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). The **file-lock table lock**
+   **terminal locks** (one terminal at a time, "Terminal locks"), the **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). The **file-lock table lock**
    (linux-abi.md, "File locks") and each timerfd's **settime lock** are sleeping leaves: only spinlocks and the timer
    queue are taken under them. Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one. NT and Mach calls add no
@@ -534,3 +574,6 @@ On resume the bootstrap CPU's clock is re-based (`system_timer_resume`) before a
   dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
   card lock) ([drivers/audio.md](../drivers/audio.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
+- An address space's reference count is not atomic yet, so every drop must hold the kernel lock: the last thread's
+  release drops it on the services thread, and `linux_process_destroy` finds a space only for a child that never ran,
+  which `fork`'s failure path frees under the kernel lock. Making it atomic belongs to stage 8 (reclaim retains spaces).
