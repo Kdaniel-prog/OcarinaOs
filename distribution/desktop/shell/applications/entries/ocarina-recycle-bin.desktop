@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Recycle Bin
+Comment=Deleted files and folders, until you restore them or empty the bin
+Exec=ocarina-files trash:
+Icon=ic_fluent_bin_recycle_24_regular
+Keywords=trash;recycle bin;deleted;restore;
+Categories=System;

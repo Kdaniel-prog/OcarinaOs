@@ -7,13 +7,20 @@ XDG_SHELL_PROTOCOL      := $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml
 XDG_SHELL_CODE          := $(WAYLAND_BUILD)/xdg-shell-protocol.c
 XDG_SHELL_SERVER_HEADER := $(WAYLAND_BUILD)/xdg-shell-server-protocol.h
 XDG_SHELL_CLIENT_HEADER := $(WAYLAND_BUILD)/xdg-shell-client-protocol.h
+# The wlroots protocols of the desktop shell: the taskbar and wallpaper as layers, the taskbar's window list (third_party/wlr-protocols).
+WLR_PROTOCOLS           := third_party/wlr-protocols
+SHELL_PROTOCOL_NAMES    := wlr-layer-shell-unstable-v1 wlr-foreign-toplevel-management-unstable-v1
+SHELL_PROTOCOL_CODE     := $(patsubst %,$(WAYLAND_BUILD)/%-protocol.c,$(SHELL_PROTOCOL_NAMES))
+SHELL_SERVER_HEADERS    := $(patsubst %,$(WAYLAND_BUILD)/%-server-protocol.h,$(SHELL_PROTOCOL_NAMES))
+SHELL_CLIENT_HEADERS    := $(patsubst %,$(WAYLAND_BUILD)/%-client-protocol.h,$(SHELL_PROTOCOL_NAMES))
+.SECONDARY: $(SHELL_PROTOCOL_CODE) $(SHELL_SERVER_HEADERS) $(SHELL_CLIENT_HEADERS)
 WAYLAND_CFLAGS          := -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra $(DEPENDENCY_FLAGS) -I$(WAYLAND_BUILD) \
                            -Idistribution/desktop/toolkit -isystem third_party/nanosvg
 
 WAYLAND_COMPOSITOR_PACKAGES := wayland-server pixman-1 xkbcommon
-WAYLAND_COMPOSITOR_SOURCES  := $(wildcard distribution/desktop/wayland_compositor/*.c)
+WAYLAND_COMPOSITOR_SOURCES  := $(shell find distribution/desktop/wayland_compositor -name '*.c')
 WAYLAND_COMPOSITOR_OBJECTS  := $(patsubst distribution/desktop/wayland_compositor/%.c,$(WAYLAND_BUILD)/compositor/%.o,$(WAYLAND_COMPOSITOR_SOURCES)) \
-                               $(WAYLAND_BUILD)/icon.o
+                               $(WAYLAND_BUILD)/icon.o $(patsubst %.c,%.o,$(SHELL_PROTOCOL_CODE))
 ICON_SOURCE                 := distribution/desktop/toolkit/icon.c
 ICON_PACK                   := $(WAYLAND_BUILD)/icons.pack
 WAYLAND_COMPOSITOR_ELF      := $(WAYLAND_BUILD)/ocarina-compositor
@@ -49,10 +56,33 @@ SETUP_ELF               := $(WAYLAND_BUILD)/ocarina-setup
 LOGO_IMAGE              := $(WAYLAND_BUILD)/ocarina-logo.image
 LOGO_IMAGE_SIZE         := 256
 
-WAYLAND_OUTPUTS             := $(WAYLAND_COMPOSITOR_ELF) $(WAYLAND_TEST_ELF) $(KEYMAP_ARCHIVE) $(ICON_PACK) $(TOOLKIT_LIBRARY) $(INTER_FONT) \
-                               $(SETUP_ELF) $(LOGO_IMAGE)
+# The desktop shell and its programs (docs/desktop/shell.md): each links its own folder, the shared shell modules and the toolkit.
+SHELL_DIRECTORY         := distribution/desktop/shell
+SHELL_MODULE_SOURCES    := $(shell find $(SHELL_DIRECTORY) -name '*.c' -not -path '$(SHELL_DIRECTORY)/taskbar/*' -not -path '$(SHELL_DIRECTORY)/desktop_icons/*')
+SHELL_CFLAGS            := $(WAYLAND_CFLAGS) -I$(SHELL_DIRECTORY) -Idistribution/desktop
+SHELL_LIBRARIES         := -L$(WAYLAND_BUILD) -l:$(TOOLKIT_LIBRARY_NAME) $(shell pkg-config --libs wayland-client) -lm
+desktop_objects          = $(patsubst distribution/desktop/%.c,$(WAYLAND_BUILD)/desktop/%.o,$(1))
+SHELL_MODULE_OBJECTS    := $(call desktop_objects,$(SHELL_MODULE_SOURCES))
+TASKBAR_SOURCES         := $(shell find $(SHELL_DIRECTORY)/taskbar -name '*.c')
+TASKBAR_ELF             := $(WAYLAND_BUILD)/ocarina-taskbar
+DESKTOP_SOURCES         := $(shell find $(SHELL_DIRECTORY)/desktop_icons -name '*.c')
+DESKTOP_ELF             := $(WAYLAND_BUILD)/ocarina-desktop
+FILE_EXPLORER_SOURCES   := $(shell find distribution/desktop/file_explorer -name '*.c')
+FILE_EXPLORER_ELF       := $(WAYLAND_BUILD)/ocarina-files
+SETTINGS_SOURCES        := $(shell find distribution/desktop/settings -name '*.c')
+SETTINGS_ELF            := $(WAYLAND_BUILD)/ocarina-settings
+TASK_MANAGER_SOURCES    := $(shell find distribution/desktop/task_manager -name '*.c')
+TASK_MANAGER_ELF        := $(WAYLAND_BUILD)/ocarina-task-manager
+SHELL_PROGRAM_OBJECTS   := $(call desktop_objects,$(TASKBAR_SOURCES) $(DESKTOP_SOURCES) $(FILE_EXPLORER_SOURCES) $(SETTINGS_SOURCES) $(TASK_MANAGER_SOURCES))
+APPLICATION_ENTRIES     := $(wildcard $(SHELL_DIRECTORY)/applications/entries/*.desktop)
+APPLICATIONS_TREE       := $(WAYLAND_BUILD)/applications
+APPLICATIONS_ARCHIVE    := $(WAYLAND_BUILD)/applications.cpio
 
--include $(WAYLAND_COMPOSITOR_OBJECTS:.o=.d) $(TOOLKIT_OBJECTS:.o=.d) $(SETUP_OBJECTS:.o=.d) $(WAYLAND_BUILD)/xdg-shell-protocol.d $(WAYLAND_BUILD)/wayland_test.d
+WAYLAND_OUTPUTS             := $(WAYLAND_COMPOSITOR_ELF) $(WAYLAND_TEST_ELF) $(KEYMAP_ARCHIVE) $(ICON_PACK) $(TOOLKIT_LIBRARY) $(INTER_FONT) \
+                               $(SETUP_ELF) $(LOGO_IMAGE) $(TASKBAR_ELF) $(DESKTOP_ELF) $(FILE_EXPLORER_ELF) $(SETTINGS_ELF) $(TASK_MANAGER_ELF) $(APPLICATIONS_ARCHIVE)
+
+-include $(WAYLAND_COMPOSITOR_OBJECTS:.o=.d) $(TOOLKIT_OBJECTS:.o=.d) $(SETUP_OBJECTS:.o=.d) $(WAYLAND_BUILD)/xdg-shell-protocol.d $(WAYLAND_BUILD)/wayland_test.d \
+         $(SHELL_MODULE_OBJECTS:.o=.d) $(SHELL_PROGRAM_OBJECTS:.o=.d)
 
 $(XDG_SHELL_CODE): $(XDG_SHELL_PROTOCOL)
 	@mkdir -p $(WAYLAND_BUILD)
@@ -69,9 +99,25 @@ $(XDG_SHELL_CLIENT_HEADER): $(XDG_SHELL_PROTOCOL)
 $(WAYLAND_BUILD)/xdg-shell-protocol.o: $(XDG_SHELL_CODE)
 	gcc $(WAYLAND_CFLAGS) $(shell pkg-config --cflags wayland-server) -c $< -o $@
 
-$(WAYLAND_BUILD)/compositor/%.o: distribution/desktop/wayland_compositor/%.c $(XDG_SHELL_SERVER_HEADER)
-	@mkdir -p $(WAYLAND_BUILD)/compositor
-	gcc $(WAYLAND_CFLAGS) $(shell pkg-config --cflags $(WAYLAND_COMPOSITOR_PACKAGES)) -c $< -o $@
+$(WAYLAND_BUILD)/%-protocol.c: $(WLR_PROTOCOLS)/%.xml
+	@mkdir -p $(WAYLAND_BUILD)
+	wayland-scanner private-code $< $@
+
+$(WAYLAND_BUILD)/%-server-protocol.h: $(WLR_PROTOCOLS)/%.xml
+	@mkdir -p $(WAYLAND_BUILD)
+	wayland-scanner server-header $< $@
+
+$(WAYLAND_BUILD)/%-client-protocol.h: $(WLR_PROTOCOLS)/%.xml
+	@mkdir -p $(WAYLAND_BUILD)
+	wayland-scanner client-header $< $@
+
+# The glue is plain data tables: the compositor and the toolkit link the same objects (-fPIC for the toolkit library).
+$(WAYLAND_BUILD)/wlr-%-protocol.o: $(WAYLAND_BUILD)/wlr-%-protocol.c
+	gcc $(WAYLAND_CFLAGS) -fPIC $(shell pkg-config --cflags wayland-server) -c $< -o $@
+
+$(WAYLAND_BUILD)/compositor/%.o: distribution/desktop/wayland_compositor/%.c $(XDG_SHELL_SERVER_HEADER) $(SHELL_SERVER_HEADERS)
+	@mkdir -p $(dir $@)
+	gcc $(WAYLAND_CFLAGS) -Idistribution/desktop/wayland_compositor $(shell pkg-config --cflags $(WAYLAND_COMPOSITOR_PACKAGES)) -c $< -o $@
 	@echo "[CC] $<"
 
 $(WAYLAND_BUILD)/icon.o: $(ICON_SOURCE)
@@ -80,9 +126,10 @@ $(WAYLAND_BUILD)/icon.o: $(ICON_SOURCE)
 	@echo "[CC] $<"
 
 # Only the icons the sources name go into the pack (tools/pack_icons.py).
-$(ICON_PACK): tools/pack_icons.py $(WAYLAND_COMPOSITOR_SOURCES) $(TOOLKIT_SOURCES) $(SETUP_SOURCES)
+ICON_USERS := $(WAYLAND_COMPOSITOR_SOURCES) $(TOOLKIT_SOURCES) $(SETUP_SOURCES) $(SHELL_MODULE_SOURCES) $(TASKBAR_SOURCES) $(DESKTOP_SOURCES) $(FILE_EXPLORER_SOURCES) $(SETTINGS_SOURCES) $(TASK_MANAGER_SOURCES) $(APPLICATION_ENTRIES)
+$(ICON_PACK): tools/pack_icons.py $(ICON_USERS)
 	@mkdir -p $(WAYLAND_BUILD)
-	python3 tools/pack_icons.py --icons docs/design/icons --output $@ $(WAYLAND_COMPOSITOR_SOURCES) $(TOOLKIT_SOURCES) $(SETUP_SOURCES)
+	python3 tools/pack_icons.py --icons docs/design/icons --output $@ $(ICON_USERS)
 
 $(WAYLAND_COMPOSITOR_ELF): $(WAYLAND_COMPOSITOR_OBJECTS) $(WAYLAND_BUILD)/xdg-shell-protocol.o
 	gcc $^ -o $@ $(shell pkg-config --libs $(WAYLAND_COMPOSITOR_PACKAGES)) -lz -lm
@@ -104,7 +151,7 @@ $(HARFBUZZ_OBJECT): $(HARFBUZZ_SOURCE)
 	g++ -O2 -fPIC -DHB_NO_MT -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics -c $< -o $@
 	@echo "[CXX] $<"
 
-$(WAYLAND_BUILD)/toolkit/%.o: distribution/desktop/toolkit/%.c $(XDG_SHELL_CLIENT_HEADER) | $(HARFBUZZ_SOURCE)
+$(WAYLAND_BUILD)/toolkit/%.o: distribution/desktop/toolkit/%.c $(XDG_SHELL_CLIENT_HEADER) $(SHELL_CLIENT_HEADERS) | $(HARFBUZZ_SOURCE)
 	@mkdir -p $(WAYLAND_BUILD)/toolkit
 	gcc $(TOOLKIT_CFLAGS) $(shell pkg-config --cflags $(TOOLKIT_PACKAGES)) -c $< -o $@
 	@echo "[CC] $<"
@@ -113,7 +160,7 @@ $(WAYLAND_BUILD)/toolkit/xdg-shell-protocol.o: $(XDG_SHELL_CODE)
 	@mkdir -p $(WAYLAND_BUILD)/toolkit
 	gcc $(TOOLKIT_CFLAGS) $(shell pkg-config --cflags wayland-client) -c $< -o $@
 
-$(TOOLKIT_LIBRARY): $(TOOLKIT_OBJECTS) $(WAYLAND_BUILD)/icon.o $(WAYLAND_BUILD)/toolkit/xdg-shell-protocol.o $(HARFBUZZ_OBJECT)
+$(TOOLKIT_LIBRARY): $(TOOLKIT_OBJECTS) $(WAYLAND_BUILD)/icon.o $(WAYLAND_BUILD)/toolkit/xdg-shell-protocol.o $(WAYLAND_BUILD)/wlr-layer-shell-unstable-v1-protocol.o $(HARFBUZZ_OBJECT)
 	gcc -shared -Wl,-soname,$(TOOLKIT_LIBRARY_NAME) -Wl,--no-undefined $^ -o $@ $(shell pkg-config --libs $(TOOLKIT_PACKAGES)) -lm
 	@echo "[LD] $@"
 
@@ -126,6 +173,38 @@ $(WAYLAND_BUILD)/setup_wizard/%.o: distribution/desktop/setup_wizard/%.c
 $(SETUP_ELF): $(SETUP_OBJECTS) $(SYSTEM_CLOCK_OBJECT) $(TOOLKIT_LIBRARY)
 	gcc $(SETUP_OBJECTS) $(SYSTEM_CLOCK_OBJECT) -o $@ -L$(WAYLAND_BUILD) -l:$(TOOLKIT_LIBRARY_NAME) -lcrypt -lm
 	@echo "[LD] $@"
+
+$(WAYLAND_BUILD)/desktop/%.o: distribution/desktop/%.c $(SHELL_CLIENT_HEADERS)
+	@mkdir -p $(dir $@)
+	gcc $(SHELL_CFLAGS) $(shell pkg-config --cflags wayland-client xkbcommon) -c $< -o $@
+	@echo "[CC] $<"
+
+# The taskbar also speaks the window list protocol itself (taskbar/running).
+$(TASKBAR_ELF): $(call desktop_objects,$(TASKBAR_SOURCES)) $(SHELL_MODULE_OBJECTS) $(WAYLAND_BUILD)/wlr-foreign-toplevel-management-unstable-v1-protocol.o $(TOOLKIT_LIBRARY)
+	gcc $(filter %.o,$^) -o $@ $(SHELL_LIBRARIES)
+	@echo "[LD] $@"
+
+$(DESKTOP_ELF): $(call desktop_objects,$(DESKTOP_SOURCES)) $(SHELL_MODULE_OBJECTS) $(TOOLKIT_LIBRARY)
+	gcc $(filter %.o,$^) -o $@ $(SHELL_LIBRARIES)
+	@echo "[LD] $@"
+
+$(FILE_EXPLORER_ELF): $(call desktop_objects,$(FILE_EXPLORER_SOURCES)) $(SHELL_MODULE_OBJECTS) $(TOOLKIT_LIBRARY)
+	gcc $(filter %.o,$^) -o $@ $(SHELL_LIBRARIES)
+	@echo "[LD] $@"
+
+$(SETTINGS_ELF): $(call desktop_objects,$(SETTINGS_SOURCES)) $(SHELL_MODULE_OBJECTS) $(TOOLKIT_LIBRARY)
+	gcc $(filter %.o,$^) -o $@ $(SHELL_LIBRARIES)
+	@echo "[LD] $@"
+
+$(TASK_MANAGER_ELF): $(call desktop_objects,$(TASK_MANAGER_SOURCES)) $(SHELL_MODULE_OBJECTS) $(TOOLKIT_LIBRARY)
+	gcc $(filter %.o,$^) -o $@ $(SHELL_LIBRARIES)
+	@echo "[LD] $@"
+
+# The programs' freedesktop desktop entries in one boot module the kernel unpacks into /usr/share/applications (archive:applications).
+$(APPLICATIONS_ARCHIVE): $(APPLICATION_ENTRIES) tools/cpio_archive.py
+	@mkdir -p $(APPLICATIONS_TREE)/usr/share/applications
+	cp $(APPLICATION_ENTRIES) $(APPLICATIONS_TREE)/usr/share/applications/
+	python3 tools/cpio_archive.py $(APPLICATIONS_TREE) $@
 
 $(LOGO_IMAGE): tools/make_logo_image.py docs/design/ocarina-logo-source.png
 	@mkdir -p $(WAYLAND_BUILD)

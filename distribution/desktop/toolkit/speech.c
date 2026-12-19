@@ -59,6 +59,10 @@ void toolkit_window_set_voice(toolkit_window_t *window, const toolkit_voice_t *v
     client->read_focus = voice->read_focus;
 }
 
+void toolkit_speak_focus_name(toolkit_window_t *window, const char *text) {
+    if (window->speech.read_focus) toolkit_speak(window, &(toolkit_speech_t){ text, NULL, NULL });
+}
+
 void toolkit_speech_focus_send(toolkit_window_t *window) {
     char *name = window->interaction.spoken_name;
     if (name[0] && window->speech.read_focus) toolkit_speak(window, &(toolkit_speech_t){ name, NULL, NULL });

@@ -156,11 +156,11 @@ static float names_draw(const page_t *page, const toolkit_rectangle_t *area) {
     float width = (area->width - FORM_GAP) / 2, label = field_label(canvas, "Your name", area->x, area->y);
     field_label(canvas, "User name", area->x + width + FORM_GAP, area->y);
     float y = area->y + label;
-    toolkit_next(canvas, &(toolkit_next_t){ "Your name", 1 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Your name", .first_focus = 1 });
     if (toolkit_text_field(canvas, &(toolkit_text_field_t){ { area->x, y, width, FIELD_HEIGHT }, account->full_name, SETUP_FULL_NAME_CAPACITY, "First and last name",
                                                            NULL, 0 }) && !page_state.user_name_edited)
         setup_user_name_suggest(account->full_name, family_name_first(&page->wizard->answers), account->user_name, sizeof(account->user_name));
-    toolkit_next(canvas, &(toolkit_next_t){ "User name", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "User name" });
     if (toolkit_text_field(canvas, &(toolkit_text_field_t){ { area->x + width + FORM_GAP, y, width, FIELD_HEIGHT }, account->user_name, SETUP_USER_NAME_CAPACITY,
                                                            "Lower-case letters", NULL, 0 }))
         page_state.user_name_edited = account->user_name[0] != 0;
@@ -196,10 +196,10 @@ static float passwords_draw(const page_t *page, const toolkit_rectangle_t *area)
     float width = (area->width - FORM_GAP) / 2, label = field_label(canvas, "Password", area->x, area->y);
     field_label(canvas, "Repeat password", area->x + width + FORM_GAP, area->y);
     float y = area->y + label;
-    toolkit_next(canvas, &(toolkit_next_t){ "Password", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Password" });
     int changed = toolkit_password_field(canvas, &(toolkit_password_field_t){ { { area->x, y, width, FIELD_HEIGHT }, page_state.password, PASSWORD_CAPACITY, NULL,
                                                                                 NULL, 0 }, &page_state.password_hidden });
-    toolkit_next(canvas, &(toolkit_next_t){ "Repeat password", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Repeat password" });
     changed |= toolkit_password_field(canvas, &(toolkit_password_field_t){ { { area->x + width + FORM_GAP, y, width, FIELD_HEIGHT }, page_state.repeat,
                                                                              PASSWORD_CAPACITY, NULL, NULL, 0 }, &page_state.repeat_hidden });
     if (changed) password_update(account);
@@ -223,11 +223,11 @@ static float account_cards_draw(const page_t *page, const toolkit_rectangle_t *a
     setup_card_t hint = { "ic_fluent_key_24_regular", "Password hint", "Shown after a wrong password", SETUP_CARD_SETTING, HINT_FIELD_WIDTH, 0 };
     float first = setup_card_height(canvas, &sign_in, area->width), second = setup_card_height(canvas, &hint, area->width);
     toolkit_rectangle_t control = setup_card_draw(canvas, &sign_in, &(toolkit_rectangle_t){ area->x, area->y, area->width, first }, SETUP_CARD_FIRST);
-    toolkit_next(canvas, &(toolkit_next_t){ "Sign in automatically", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Sign in automatically" });
     toolkit_toggle(canvas, &(toolkit_toggle_t){ control, &account->automatic_sign_in, 0 });
     float y = area->y + first + SETUP_CARD_GROUP_GAP;
     control = setup_card_draw(canvas, &hint, &(toolkit_rectangle_t){ area->x, y, area->width, second }, SETUP_CARD_LAST);
-    toolkit_next(canvas, &(toolkit_next_t){ "Password hint", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Password hint" });
     toolkit_text_field(canvas, &(toolkit_text_field_t){ { control.x, control.y + (control.height - FIELD_HEIGHT) / 2, control.width, FIELD_HEIGHT },
                                                         account->password_hint, SETUP_PASSWORD_HINT_CAPACITY, "Optional", NULL, 0 });
     return y + second - area->y;
@@ -285,7 +285,7 @@ static void grid_draw(const page_t *page, const toolkit_rectangle_t *area) {
     for (int picture = 0; picture < SETUP_PICTURE_FILE; picture++) {
         toolkit_rectangle_t circle = { area->x + (picture % GRID_COLUMNS) * (size + GRID_GAP), area->y + (picture / GRID_COLUMNS) * (size + GRID_GAP), size, size };
         int chosen = (int)account->picture == picture;
-        toolkit_next(canvas, &(toolkit_next_t){ picture_names[picture], 0 });
+        toolkit_next(canvas, &(toolkit_next_t){ .name = picture_names[picture] });
         uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ circle, TOOLKIT_REGION_FOCUSABLE | (chosen ? TOOLKIT_REGION_CHECKED : 0), NULL, 1 });
         if (state & TOOLKIT_ACTIVATED) account->picture = (setup_picture_t)picture;
         picture_draw(page, (setup_picture_t)picture, &circle, GRID_TEXT_SIZE);
@@ -353,7 +353,7 @@ static void chooser_draw(const page_t *page) {
         toolkit_rectangle_t row = { x, y + index * DIALOG_ROW_HEIGHT - page_state.chooser_scroll, width, DIALOG_ROW_HEIGHT };
         if (row.y + row.height < list.y || row.y > list.y + list.height) continue;
         const char *name = page_state.chooser_files[index] + strlen(PICTURE_ROOT) + 1;
-        toolkit_next(canvas, &(toolkit_next_t){ name, index == 0 });
+        toolkit_next(canvas, &(toolkit_next_t){ .name = name, .first_focus = index == 0 });
         if (toolkit_card(canvas, &(toolkit_card_t){ row, TOOLKIT_CARD_ROW, index == page_state.chooser_selected, 2, DIALOG_RADIUS * 3 / 4, 0 }) & TOOLKIT_ACTIVATED)
             page_state.chooser_selected = index;
         toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_image_20_regular", { row.x + HINT_GAP * 2, row.y + (row.height - HINT_ICON_SIZE) / 2, HINT_ICON_SIZE,
@@ -391,9 +391,9 @@ static float picture_column_draw(const page_t *page, const toolkit_rectangle_t *
     grid_draw(page, &(toolkit_rectangle_t){ x, y, width, 0 });
     y += 2 * size + GRID_GAP + CHOOSER_GAP;
     float button_width = (width - ACTION_GAP) / 2;
-    toolkit_next(canvas, &(toolkit_next_t){ "Take a photo: no camera found", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Take a photo: no camera found" });
     toolkit_button(canvas, &(toolkit_button_t){ { x, y, button_width, ACTION_HEIGHT }, "Take a photo", "ic_fluent_camera_24_regular", TOOLKIT_BUTTON_STANDARD, 0, 0, 1, 1 });
-    toolkit_next(canvas, &(toolkit_next_t){ "Choose a file", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Choose a file" });
     if (toolkit_button(canvas, &(toolkit_button_t){ { x + button_width + ACTION_GAP, y, button_width, ACTION_HEIGHT }, "Choose a file", "ic_fluent_image_20_regular",
                                                     TOOLKIT_BUTTON_STANDARD, 0, 0, 0, 1 }))
         chooser_open();

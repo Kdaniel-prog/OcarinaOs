@@ -46,7 +46,10 @@ int toolkit_dropdown(toolkit_canvas_t *canvas, const toolkit_dropdown_t *dropdow
     int chosen = *dropdown->selected;
     const char *name = chosen >= 0 && chosen < dropdown->count ? dropdown->options[chosen].label : NULL;
     toolkit_next_t next = toolkit_next_take(canvas);
-    uint32_t region = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE, NULL, 0 }, next.name ? next.name : name, next.first_focus);
+    const char *value = next.name ? name : NULL;
+    if (!next.name) next.name = name;
+    next.role = TOOLKIT_ROLE_COMBO_BOX;
+    uint32_t region = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE, NULL, 0 }, &next, value);
     if ((region & TOOLKIT_ACTIVATED) && state->owner != index) dropdown_open(window, dropdown, index);
     int open = state->owner == index, changed = state->changed == index;
     if (open) {

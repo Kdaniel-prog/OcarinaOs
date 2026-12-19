@@ -8,11 +8,14 @@
 #define DELETE_CHARACTER 0x7F
 #define DRAG_THRESHOLD   10.0f   /* a press that moves this far up or down scrolls (a finger on a touch screen) */
 #define MOVED_AREA_FRESH 2   /* the moved area is offered in the frame it was recorded and the next one */
+#define DOUBLE_CLICK_MILLISECONDS 500
+#define DOUBLE_CLICK_DISTANCE     4.0f
 
 void toolkit_interaction_reset(toolkit_interaction_t *interaction) {
     memset(interaction, 0, sizeof(*interaction));
     interaction->hovered = interaction->pressed = interaction->focused = TOOLKIT_NO_REGION;
     interaction->activated = interaction->scroll_target = interaction->drag_target = TOOLKIT_NO_REGION;
+    interaction->secondary_pressed = interaction->secondary = interaction->last_click = TOOLKIT_NO_REGION;
 }
 
 static int rectangle_contains(const toolkit_rectangle_t *area, float x, float y) {
@@ -34,10 +37,21 @@ void toolkit_interaction_frame_begin(toolkit_interaction_t *interaction) {
     interaction->spoken_name[0] = 0;
 }
 
+/* A hover change repaints only the region left and the region entered (docs/desktop/compositor.md#damage). */
+static void hover_change(toolkit_window_t *window, int hovered) {
+    toolkit_interaction_t *interaction = &window->interaction;
+    int changed[] = { interaction->hovered, hovered };
+    for (int index = 0; index < 2; index++)
+        if (changed[index] != TOOLKIT_NO_REGION && changed[index] < interaction->region_count)
+            toolkit_window_damage(window, &interaction->regions[changed[index]].area);
+    interaction->hovered = hovered;
+}
+
 void toolkit_interaction_frame_end(toolkit_window_t *window) {
     toolkit_interaction_t *interaction = &window->interaction;
     interaction->region_count = interaction->recording_count;
-    interaction->activated = TOOLKIT_NO_REGION;
+    interaction->activated = interaction->secondary = TOOLKIT_NO_REGION;
+    interaction->double_click = 0;
     interaction->pending_text_length = interaction->pending_backspace = 0;
     interaction->pending_text[0] = 0;
     interaction->pending_scroll = 0;
@@ -45,10 +59,9 @@ void toolkit_interaction_frame_end(toolkit_window_t *window) {
     interaction->focus_requested = 0;
     if (interaction->focused >= interaction->region_count) interaction->focused = TOOLKIT_NO_REGION;
     int hovered = region_at(interaction, window->input.pointer_x, window->input.pointer_y, 0);
-    if (hovered != interaction->hovered || interaction->activation_used || interaction->moved_area_frames == MOVED_AREA_FRESH)
-        window->redraw_requested = 1;
+    if (interaction->activation_used || interaction->moved_area_frames == MOVED_AREA_FRESH) window->redraw_requested = 1;
     if (interaction->moved_area_frames > 0) interaction->moved_area_frames--;
-    interaction->hovered = hovered;
+    if (hovered != interaction->hovered) hover_change(window, hovered);
     toolkit_speech_focus_send(window);
     interaction->focus_moved = interaction->read_after_activation;
     interaction->read_after_activation = 0;
@@ -76,24 +89,42 @@ toolkit_next_t toolkit_next_take(toolkit_canvas_t *canvas) {
     return next;
 }
 
-/* The focus moved here by keyboard: remember where (for scrolling) and what to read aloud. */
-static void focused_region_recorded(toolkit_interaction_t *interaction, const toolkit_region_t *region, const char *name) {
+static const char *const role_words[] = {
+    [TOOLKIT_ROLE_BUTTON] = "button", [TOOLKIT_ROLE_CHECKBOX] = "check box", [TOOLKIT_ROLE_TOGGLE] = "toggle switch",
+    [TOOLKIT_ROLE_RADIO] = "radio button", [TOOLKIT_ROLE_EDIT] = "edit", [TOOLKIT_ROLE_SLIDER] = "slider",
+    [TOOLKIT_ROLE_COMBO_BOX] = "combo box", [TOOLKIT_ROLE_LIST_ITEM] = "list item", [TOOLKIT_ROLE_TAB] = "tab item",
+    [TOOLKIT_ROLE_MENU_ITEM] = "menu item",
+};
+
+static void spoken_append(toolkit_interaction_t *interaction, const char *part) {
+    if (!part || !*part) return;
+    size_t length = strlen(interaction->spoken_name);
+    snprintf(interaction->spoken_name + length, sizeof(interaction->spoken_name) - length, ", %s", part);
+}
+
+/* The focus moved here by keyboard: remember where (for scrolling) and what to read aloud: name, role, state. */
+static void focused_region_recorded(toolkit_interaction_t *interaction, const toolkit_region_t *region, const toolkit_next_t *next, const char *state) {
     interaction->first_focus_open = 0;
     if (!interaction->focus_moved) return;
     interaction->focus_moved = 0;
     interaction->moved_area = region->area;
     interaction->moved_area_frames = MOVED_AREA_FRESH;
-    if (!name) return;
-    const char *suffix = (region->flags & TOOLKIT_REGION_CHECKED) ? ", selected" : "";
-    snprintf(interaction->spoken_name, sizeof(interaction->spoken_name), "%s%s", name, suffix);
+    if (!next->name) return;
+    toolkit_role_t role = next->role == TOOLKIT_ROLE_NONE && (region->flags & TOOLKIT_REGION_MENU_ITEM) ? TOOLKIT_ROLE_MENU_ITEM : next->role;
+    int checked = (region->flags & TOOLKIT_REGION_CHECKED) != 0;
+    if (!state && checked) state = "selected";
+    if (!state && role == TOOLKIT_ROLE_RADIO) state = "not selected";
+    snprintf(interaction->spoken_name, sizeof(interaction->spoken_name), "%s", next->name);
+    spoken_append(interaction, role_words[role]);
+    spoken_append(interaction, state);
 }
 
 uint32_t toolkit_region(toolkit_canvas_t *canvas, const toolkit_region_t *region) {
     toolkit_next_t next = toolkit_next_take(canvas);
-    return toolkit_region_with(canvas, region, next.name, next.first_focus);
+    return toolkit_region_with(canvas, region, &next, NULL);
 }
 
-uint32_t toolkit_region_with(toolkit_canvas_t *canvas, const toolkit_region_t *region, const char *name, int first_focus) {
+uint32_t toolkit_region_with(toolkit_canvas_t *canvas, const toolkit_region_t *region, const toolkit_next_t *next, const char *spoken_state) {
     toolkit_interaction_t *interaction = &canvas->window->interaction;
     int index = interaction->recording_count;
     if (index >= TOOLKIT_REGION_LIMIT) return 0;
@@ -101,18 +132,22 @@ uint32_t toolkit_region_with(toolkit_canvas_t *canvas, const toolkit_region_t *r
     interaction->regions[index] = (toolkit_recorded_region_t){ area, region->flags, region->scroll_offset != NULL, region->group };
     interaction->recording_count++;
     if (region->flags & TOOLKIT_REGION_DISABLED) return 0;
-    if (first_focus && interaction->first_focus_open && interaction->focused == TOOLKIT_NO_REGION) interaction->focused = index;
+    if (next->first_focus && interaction->first_focus_open && interaction->focused == TOOLKIT_NO_REGION) interaction->focused = index;
     if (interaction->focus_requested && (region->flags & TOOLKIT_REGION_FOCUSABLE)) {
         interaction->focused = index;
         interaction->focus_requested = 0;
     }
-    if (index == interaction->focused) focused_region_recorded(interaction, region, name);
+    if (index == interaction->focused) focused_region_recorded(interaction, region, next, spoken_state);
     uint32_t state = 0;
     if (index == interaction->hovered) state |= TOOLKIT_HOVERED;
     if (index == interaction->pressed && index == interaction->hovered) state |= TOOLKIT_PRESSED;
     if (index == interaction->pressed) state |= TOOLKIT_DRAGGED;
     if (index == interaction->focused && interaction->focus_visible) state |= TOOLKIT_FOCUSED;
-    if (index == interaction->activated) { state |= TOOLKIT_ACTIVATED; interaction->activation_used = 1; }
+    if (index == interaction->activated) {
+        state |= TOOLKIT_ACTIVATED | (interaction->double_click ? TOOLKIT_DOUBLE : 0);
+        interaction->activation_used = 1;
+    }
+    if (index == interaction->secondary) { state |= TOOLKIT_SECONDARY; interaction->activation_used = 1; }
     if (region->scroll_offset && index == interaction->scroll_target && interaction->pending_scroll != 0) {
         *region->scroll_offset += interaction->pending_scroll;
         interaction->pending_scroll = 0;
@@ -189,9 +224,22 @@ void toolkit_interaction_pointer_move(toolkit_window_t *window, float x, float y
     if (pointer_drag(window, y)) return;
     int hovered = region_at(interaction, x, y, 0);
     if (interaction->pressed != TOOLKIT_NO_REGION) window->redraw_requested = 1;   /* a slider follows the drag */
-    if (hovered == interaction->hovered) return;
-    interaction->hovered = hovered;
-    window->redraw_requested = 1;
+    if (hovered != interaction->hovered) hover_change(window, hovered);
+}
+
+/* A click activates the region; a second one on it soon after, near the first, is a double click. */
+static void click_recorded(toolkit_window_t *window, int region) {
+    toolkit_interaction_t *interaction = &window->interaction;
+    uint32_t now = window->input.button_time;
+    float x = window->input.pointer_x, y = window->input.pointer_y;
+    float distance_x = x - interaction->last_click_x, distance_y = y - interaction->last_click_y;
+    interaction->activated = region;
+    interaction->double_click = region == interaction->last_click && now - interaction->last_click_time <= DOUBLE_CLICK_MILLISECONDS &&
+                                distance_x * distance_x + distance_y * distance_y <= DOUBLE_CLICK_DISTANCE * DOUBLE_CLICK_DISTANCE;
+    interaction->last_click = interaction->double_click ? TOOLKIT_NO_REGION : region;
+    interaction->last_click_time = now;
+    interaction->last_click_x = x;
+    interaction->last_click_y = y;
 }
 
 void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed) {
@@ -207,9 +255,19 @@ void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed) {
         if (hovered != TOOLKIT_NO_REGION && (interaction->regions[hovered].flags & TOOLKIT_REGION_FOCUSABLE))
             interaction->focused = hovered;
     } else {
-        if (hovered != TOOLKIT_NO_REGION && hovered == interaction->pressed) interaction->activated = hovered;
+        if (hovered != TOOLKIT_NO_REGION && hovered == interaction->pressed) click_recorded(window, hovered);
         interaction->pressed = TOOLKIT_NO_REGION;
     }
+    window->redraw_requested = 1;
+}
+
+void toolkit_interaction_secondary_button(toolkit_window_t *window, int pressed) {
+    toolkit_interaction_t *interaction = &window->interaction;
+    int hovered = interaction->hovered;
+    if (hovered != TOOLKIT_NO_REGION && (interaction->regions[hovered].flags & TOOLKIT_REGION_DISABLED)) hovered = TOOLKIT_NO_REGION;
+    if (pressed) { interaction->secondary_pressed = hovered; return; }
+    if (hovered != TOOLKIT_NO_REGION && hovered == interaction->secondary_pressed) interaction->secondary = hovered;
+    interaction->secondary_pressed = TOOLKIT_NO_REGION;
     window->redraw_requested = 1;
 }
 
@@ -259,7 +317,8 @@ static int group_move(toolkit_interaction_t *interaction, int step) {
     for (int index = focused + step; index >= 0 && index < interaction->region_count; index += step) {
         const toolkit_recorded_region_t *region = &interaction->regions[index];
         if (region->group != interaction->regions[focused].group || (region->flags & TOOLKIT_REGION_DISABLED)) continue;
-        interaction->focused = interaction->activated = index;
+        interaction->focused = index;
+        if (!(region->flags & TOOLKIT_REGION_MENU_ITEM)) interaction->activated = index;
         interaction->focus_moved = 1;
         return 1;
     }
@@ -268,6 +327,10 @@ static int group_move(toolkit_interaction_t *interaction, int step) {
 
 static int focused_takes_text(const toolkit_interaction_t *interaction) {
     return interaction->focused != TOOLKIT_NO_REGION && (interaction->regions[interaction->focused].flags & TOOLKIT_REGION_TEXT_INPUT);
+}
+
+int toolkit_window_typing(const toolkit_window_t *window) {
+    return focused_takes_text(&window->interaction);
 }
 
 static int text_typed(toolkit_interaction_t *interaction, const toolkit_key_t *key, const char *text) {
@@ -298,6 +361,10 @@ static int default_key(toolkit_interaction_t *interaction, const toolkit_key_t *
         if (interaction->focused == TOOLKIT_NO_REGION || focused_takes_text(interaction)) return 0;
         interaction->activated = interaction->focused;
         interaction->read_after_activation = 1;
+        return 1;
+    case XKB_KEY_Menu: case XKB_KEY_F10:
+        if (interaction->focused == TOOLKIT_NO_REGION || (key->keysym == XKB_KEY_F10 && !key->shift)) return 0;
+        interaction->secondary = interaction->focused;
         return 1;
     case XKB_KEY_Up: case XKB_KEY_Left:
         return focused_adjust(interaction, -1) || group_move(interaction, -1);

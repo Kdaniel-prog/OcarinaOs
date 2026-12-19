@@ -161,7 +161,7 @@ static void size_option_draw(const page_t *page, int index, const toolkit_rectan
     int chosen = (int)answers->text_size == index;
     char name[TEXT_CAPACITY];
     snprintf(name, sizeof(name), "%s text, %s", option->title, option->detail);
-    toolkit_next(canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = name });
     uint32_t state = toolkit_card(canvas, &(toolkit_card_t){ *area, TOOLKIT_CARD_CHOICE, chosen, SIZE_GROUP, SIZE_OPTION_RADIUS, 0 });
     if ((state & TOOLKIT_ACTIVATED) && !chosen) {
         answers->text_size = (setup_text_size_t)index;
@@ -282,7 +282,7 @@ static float voice_header_draw(const page_t *page, const toolkit_rectangle_t *ar
     detail.y = title.y + title_height;
     toolkit_draw_text(canvas, &title);
     toolkit_draw_text(canvas, &detail);
-    toolkit_next(canvas, &(toolkit_next_t){ "Read aloud", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Read aloud" });
     if (toolkit_toggle(canvas, &(toolkit_toggle_t){ { area->x + area->width - TOGGLE_WIDTH, middle - TOGGLE_HEIGHT / 2, TOGGLE_WIDTH, TOGGLE_HEIGHT },
                                                     &accessibility->read_aloud, 0 }))
         setup_accessibility_apply(page->wizard);
@@ -296,7 +296,7 @@ static void voice_row_draw(const page_t *page, setup_voice_t voice, const toolki
     int chosen = accessibility->voice == voice;
     char name[TEXT_CAPACITY];
     snprintf(name, sizeof(name), "%s, %s", option->name, option->description);
-    toolkit_next(canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = name });
     uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ *row, TOOLKIT_REGION_FOCUSABLE | (chosen ? TOOLKIT_REGION_CHECKED : 0), NULL, VOICE_GROUP });
     if ((state & TOOLKIT_ACTIVATED) && !chosen) {
         accessibility->voice = voice;
@@ -317,7 +317,7 @@ static void voice_row_draw(const page_t *page, setup_voice_t voice, const toolki
     description.x = play_x - VOICE_ROW_ITEM_GAP - toolkit_text_width(canvas, &description);
     toolkit_draw_text(canvas, &description);
     snprintf(name, sizeof(name), "Play %s", option->name);
-    toolkit_next(canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = name });
     if (toolkit_button(canvas, &(toolkit_button_t){ { play_x, middle - PLAY_SIZE / 2, PLAY_SIZE, PLAY_SIZE }, NULL, "ic_fluent_play_20_filled",
                                                     TOOLKIT_BUTTON_STANDARD, 0, PLAY_SIZE / 2, 0, 0 }))
         voice_sample(page->wizard, voice);
@@ -352,7 +352,7 @@ static void speed_row_draw(const page_t *page, const toolkit_rectangle_t *row) {
     toolkit_draw_text(canvas, &slower);
     toolkit_draw_text(canvas, &faster);
     toolkit_draw_text(canvas, &shown);
-    toolkit_next(canvas, &(toolkit_next_t){ "Speed", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Speed" });
     if (toolkit_slider(canvas, &(toolkit_slider_t){ { slider_x, row->y, slider_width, row->height }, &accessibility->speed, SPEED_MINIMUM, SPEED_MAXIMUM,
                                                     SPEED_STEP }))
         setup_accessibility_apply(page->wizard);
@@ -395,7 +395,7 @@ static float voice_card_draw(const page_t *page, const toolkit_rectangle_t *colu
 static float setting_card_draw(const page_t *page, const setting_t *setting, const toolkit_rectangle_t *area) {
     float height = setup_card_height(page->canvas, &setting->card, area->width);
     toolkit_rectangle_t control = setup_card_draw(page->canvas, &setting->card, &(toolkit_rectangle_t){ area->x, area->y, area->width, height }, setting->position);
-    toolkit_next(page->canvas, &(toolkit_next_t){ setting->card.title, 0 });
+    toolkit_next(page->canvas, &(toolkit_next_t){ .name = setting->card.title });
     if (toolkit_toggle(page->canvas, &(toolkit_toggle_t){ control, setting->on, 0 })) setup_accessibility_apply(page->wizard);
     return height;
 }

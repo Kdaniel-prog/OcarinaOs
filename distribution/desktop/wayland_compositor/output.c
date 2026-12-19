@@ -32,9 +32,7 @@ static void output_compose(compositor_t *compositor) {
     pixman_image_composite32(PIXMAN_OP_SRC, background, NULL, output->screen, 0, 0, 0, 0, 0, 0,
                              (int32_t)output->width, (int32_t)output->height);
     pixman_image_unref(background);
-    window_t *window;
-    wl_list_for_each_reverse(window, &compositor->windows, link)
-        if (window->mapped) surface_composite(window->surface, output->screen, window->x, window->y);
+    scene_compose(compositor, output->screen);
     seat_draw_cursor(compositor);
     pixman_image_set_clip_region32(output->screen, NULL);
 }
@@ -60,10 +58,10 @@ void output_schedule_repaint(compositor_t *compositor) {
     wl_event_loop_add_idle(compositor->loop, output_repaint, compositor);
 }
 
-void output_damage_rectangle(compositor_t *compositor, const pixman_box32_t *box) {
+void output_damage_box(compositor_t *compositor, const box_t *box) {
     output_t *output = &compositor->output;
-    pixman_region32_union_rect(&output->damage, &output->damage, box->x1, box->y1,
-                               (uint32_t)(box->x2 - box->x1), (uint32_t)(box->y2 - box->y1));
+    if (box->width <= 0 || box->height <= 0) return;
+    pixman_region32_union_rect(&output->damage, &output->damage, box->x, box->y, (uint32_t)box->width, (uint32_t)box->height);
     pixman_region32_intersect_rect(&output->damage, &output->damage, 0, 0, output->width, output->height);
     output_schedule_repaint(compositor);
 }
@@ -76,8 +74,8 @@ void output_damage_region(compositor_t *compositor, pixman_region32_t *region) {
 }
 
 void output_damage_whole(compositor_t *compositor) {
-    pixman_box32_t whole = { 0, 0, (int32_t)compositor->output.width, (int32_t)compositor->output.height };
-    output_damage_rectangle(compositor, &whole);
+    box_t whole = { 0, 0, (int32_t)compositor->output.width, (int32_t)compositor->output.height };
+    output_damage_box(compositor, &whole);
 }
 
 static void output_bind(struct wl_client *client, void *data, uint32_t version, uint32_t identifier) {
@@ -112,6 +110,7 @@ static int output_map_framebuffer(output_t *output) {
     output->width = variable.xres;
     output->height = variable.yres;
     output->stride_bytes = fixed.line_length;
+    output->usable = (box_t){ 0, 0, (int32_t)output->width, (int32_t)output->height };
     return 0;
 }
 

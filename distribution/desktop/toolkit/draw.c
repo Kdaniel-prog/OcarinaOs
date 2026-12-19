@@ -19,6 +19,8 @@
 #define CONTRAST_SELECTED   0xFF8EE3F0u
 #define CONTRAST_ON_SELECTED 0xFF263B50u
 #define CONTRAST_STROKE_MINIMUM 2.0f
+#define GRAPH_FILL_ALPHA    0x38u            /* 22% */
+#define GRAPH_LINE_WIDTH    1.2f
 
 typedef struct {
     float                   x, y, radius_x, radius_y;
@@ -327,4 +329,49 @@ void toolkit_draw_wallpaper(toolkit_canvas_t *canvas, const toolkit_rectangle_t 
     }
     pixman_image_t *image = wallpaper_cached(canvas, width, height);
     if (image) pixman_image_composite32(PIXMAN_OP_SRC, image, NULL, canvas->image, 0, 0, 0, 0, box.x0, box.y0, width, height);
+}
+
+/* ── Graphs ────────────────────────────────────────────────────────────── */
+
+static pixman_point_fixed_t fixed_point(double x, double y) {
+    return (pixman_point_fixed_t){ pixman_double_to_fixed(x), pixman_double_to_fixed(y) };
+}
+
+static void triangles_paint(toolkit_canvas_t *canvas, const pixman_triangle_t *triangles, int count, toolkit_color_t color) {
+    if (count == 0 || !(color >> 24)) return;
+    pixman_image_t *source = solid_source(color);
+    if (!source) return;
+    pixman_composite_triangles(PIXMAN_OP_OVER, source, canvas->image, PIXMAN_a8, 0, 0, 0, 0, count, triangles);
+    pixman_image_unref(source);
+}
+
+void toolkit_draw_graph(toolkit_canvas_t *canvas, const toolkit_graph_t *graph) {
+    int count = graph->count < TOOLKIT_GRAPH_LIMIT ? graph->count : TOOLKIT_GRAPH_LIMIT;
+    if (count < 2 || graph->slots < 2) return;
+    float scale = canvas->scale, left = graph->area.x * scale, right = (graph->area.x + graph->area.width) * scale;
+    float top = graph->area.y * scale, bottom = (graph->area.y + graph->area.height) * scale, step = (right - left) / (float)(graph->slots - 1);
+    double x[TOOLKIT_GRAPH_LIMIT], y[TOOLKIT_GRAPH_LIMIT];
+    for (int index = 0; index < count; index++) {
+        float value = graph->values[index] < 0 ? 0 : graph->values[index] > 100 ? 100 : graph->values[index];
+        x[index] = right - (float)(count - 1 - index) * step;
+        y[index] = bottom - (bottom - top) * value / 100;
+    }
+    static pixman_triangle_t fill[2 * TOOLKIT_GRAPH_LIMIT], line[2 * TOOLKIT_GRAPH_LIMIT];
+    int fills = 0, lines = 0;
+    double half = GRAPH_LINE_WIDTH * scale / 2;
+    for (int index = 0; index + 1 < count; index++) {
+        if (x[index + 1] <= left) continue;
+        fill[fills++] = (pixman_triangle_t){ fixed_point(x[index], bottom), fixed_point(x[index], y[index]), fixed_point(x[index + 1], y[index + 1]) };
+        fill[fills++] = (pixman_triangle_t){ fixed_point(x[index], bottom), fixed_point(x[index + 1], y[index + 1]), fixed_point(x[index + 1], bottom) };
+        double run = x[index + 1] - x[index], rise = y[index + 1] - y[index], length = sqrt(run * run + rise * rise);
+        double normal_x = length > 0 ? -rise / length * half : 0, normal_y = length > 0 ? run / length * half : half;
+        pixman_point_fixed_t corners[4] = { fixed_point(x[index] + normal_x, y[index] + normal_y), fixed_point(x[index] - normal_x, y[index] - normal_y),
+                                            fixed_point(x[index + 1] - normal_x, y[index + 1] - normal_y), fixed_point(x[index + 1] + normal_x, y[index + 1] + normal_y) };
+        line[lines++] = (pixman_triangle_t){ corners[0], corners[1], corners[2] };
+        line[lines++] = (pixman_triangle_t){ corners[0], corners[2], corners[3] };
+    }
+    toolkit_clip_t saved = toolkit_clip_narrow(canvas, &graph->area);
+    triangles_paint(canvas, fill, fills, fill_color(canvas, (graph->color & RGB_MASK) | (GRAPH_FILL_ALPHA << 24)));
+    triangles_paint(canvas, line, lines, stroke_color(canvas, graph->color));
+    toolkit_clip_restore(canvas, &saved);
 }

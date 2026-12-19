@@ -12,7 +12,7 @@ and Install pages drive it.
 | Compositor | `distribution/desktop/wayland_compositor/` | upstream **libwayland-server** (protocol, fd passing), **pixman** (composition), **libxkbcommon** (keymaps) |
 | UI toolkit for our clients | `distribution/desktop/toolkit/` (`libocarina-toolkit.so.0`) | **libwayland-client**, pixman, **FreeType** + **HarfBuzz** (Inter text at any size), **nanosvg** (icons), the design tokens of `design/mockups.css` |
 | Setup wizard | `distribution/desktop/setup_wizard/` | toolkit; the 14 pages of `design/setup-*-mockup.png` ([setup-wizard.md](setup-wizard.md)) |
-| Shell | `distribution/desktop/shell/` | toolkit; taskbar, Start, notifications, File Explorer, terminal (after the setup) |
+| Shell | `distribution/desktop/shell/`, `file_explorer/`, `settings/`, `task_manager/` | toolkit; desktop icons, taskbar, Start, File Explorer, Settings, Task Manager ([shell.md](shell.md)) |
 
 All are ordinary glibc programs. The libraries come from the Ubuntu 24.04 packages of the build host, like glibc,
 and are loaded as `lib:` boot modules; each gets a [CREDITS](../../CREDITS.md) row. HarfBuzz is the exception: Ubuntu's
@@ -25,6 +25,11 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   (premultiplied ARGB8888) in one memfd. A frame is drawn only after input or a state change, and only after the
   compositor showed the last one (frame callback) and released a buffer. The loop `poll`s the display socket and the
   key-repeat timerfd: idle means no wake-ups.
+- <a id="damage"></a>**Damage** (`window.c`, `interaction.c`): a frame repaints the whole window only when something asked
+  for it (a key, a click, a scroll, a source, a timer, a resize). When only the hovered region changes, the frame repaints
+  the region left and the region entered (2 logical pixels wider, for outlines): the drawing runs clipped to them, and
+  only those rectangles go to `wl_surface_damage_buffer`. Each of the two buffers remembers what later frames changed
+  while it was away, and repaints that too.
 - **Scale:** widgets work in logical pixels; Standard is 1.0, **Large 1.25 (the default)**, Extra large 1.5
   ([ui-design.md](ui-design.md#accessibility-friendly-for-older-users-owner-2026-12-12)). A fullscreen window lowers
   the scale (never below 1.0) until 1280 logical pixels fit, the width the mockups need. Text, icons and hit targets
@@ -59,6 +64,21 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
 - **Images** (`image.c`): raw premultiplied ARGB files made at build time (`tools/make_logo_image.py` writes the logo
   tile), scaled by pixman with a separable convolution when they shrink.
 - **Widgets** (`widget.c`): buttons (standard and accent, each can be disabled) and text fields.
+- <a id="window-chrome"></a>**Window chrome** (`chrome.c`): `toolkit_title_bar` draws the program's icon and title and
+  the minimize, maximize and close buttons of Windows 11 (close turns red under the pointer); dragging the bar moves the
+  window, a double click maximizes or restores it, and the window's 6 px edges and corners resize it.
+- **Layer surfaces:** `toolkit_window_options_t.layer` makes the window a `zwlr_layer_surface_v1` instead of a toplevel
+  (layer, anchors, size, exclusive zone, keyboard interactivity, namespace); `toolkit_window_set_layer_size` and
+  `toolkit_window_set_keyboard` change it later (the taskbar grows over the screen for Start) and `toolkit_input_area`
+  limits where the pointer reaches it.
+- **Context menus** (`menu.c`): `toolkit_menu` draws an open menu over everything drawn before it (icon, label,
+  shortcut, separators, disabled items, 44 px rows), flips it to stay on the screen, and returns the chosen item. The
+  arrow keys move the focus without choosing (`TOOLKIT_REGION_MENU_ITEM`), Enter chooses, Esc and a click beside it
+  close it. A right click, a long press, the Menu key or Shift+F10 give a region `TOOLKIT_SECONDARY`.
+- **Graphs** (`draw.c`): `toolkit_draw_graph` draws a load over time as a thin line over a 22% filled area, from pixman
+  triangles (Task Manager).
+- **Settings that follow the system:** `toolkit_window_follow_accessibility` applies `/etc/ocarina/accessibility.conf`
+  and watches it ([shell.md](shell.md#accessibility)).
 - <a id="controls"></a>**Controls** (`choice.c`, `dropdown.c`), drawn with the tokens of `design/mockups.css` at the
   window's scale, each with hover, pressed, keyboard focus ring and disabled states:
   - `toolkit_toggle`: the "On"/"Off" text and a 40×20 switch (78 px together); click, Enter or Space flips it.
@@ -86,14 +106,36 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   theme: a black background, see-through tints and overlays left out, solid surfaces dark grey, text white, the accent
   and links light cyan, strokes at least 2 px.
 - <a id="read-aloud"></a>**Read aloud:** every focusable region can carry a name (`toolkit_next(canvas,
-  &(toolkit_next_t){ name, first_focus })` before the widget); with `read_focus` on, the name of the region the keyboard
-  moves to is sent to the voice service, with ", selected" for a checked one. `toolkit_speak` reads any text
+  &(toolkit_next_t){ .name = name, .role = TOOLKIT_ROLE_LIST_ITEM })` before the widget); with `read_focus` on, the region
+  the keyboard moves to is read as name, role and state in Windows Narrator's words ("Wi-Fi, toggle switch, on", "Next,
+  button", "English, radio button, selected"): widgets set their own role and state, a checked region adds "selected".
+  `toolkit_speak` reads any text
   ([voice.md](voice.md)).
 
 ## Compositor
 - Socket `$XDG_RUNTIME_DIR/wayland-0`; globals `wl_compositor`, `wl_subcompositor`, `wl_shm` (ARGB8888, XRGB8888),
-  `wl_output`, `wl_seat` (pointer, keyboard with an xkb keymap in a memfd), `xdg_wm_base`; then `zwlr_layer_shell_v1`
-  for the taskbar and `zwp_linux_dmabuf_v1` for Mesa clients.
+  `wl_output`, `wl_seat` (pointer, keyboard with an xkb keymap in a memfd), `xdg_wm_base`, `zwlr_layer_shell_v1` 4 and
+  `zwlr_foreign_toplevel_manager_v1` 3 (protocol files vendored in `third_party/wlr-protocols/`); `zwp_linux_dmabuf_v1`
+  for Mesa clients comes next.
+- <a id="layer-shell"></a>Layer shell (`layer_shell/`): surfaces on the background, bottom, top and overlay layers,
+  placed by their anchors, size and margins. Exclusive surfaces go first, top layer down, each taking its zone off the
+  usable area; maximized and snapped windows follow that area when it changes. A surface that asks for the keyboard
+  exclusively gets every key while it is mapped; an on-demand one gets the keyboard when clicked. A tap of the Windows
+  key alone goes to the surface with the namespace `taskbar`, which opens Start.
+- <a id="stacking"></a>Stacking (`scene.c`): background and bottom layers, then the windows (the one used last on top),
+  then the top and overlay layers. A fullscreen window on top covers the taskbar too, like a game on Windows, until Start
+  or a taskbar menu (a surface that takes the keyboard exclusively) opens over it.
+- <a id="window-management"></a>Windows (`xdg_shell/`): toplevels with titles, app ids, interactive move and resize.
+  Dragging a window to the left or right screen edge snaps it to that half, to the top edge maximizes it; a tinted box
+  shows where it will land. Dragging a maximized or snapped window by its title bar gives back its old size under the
+  pointer. Win+Left and Win+Right snap (and come back from the other half), Win+Up maximizes, Win+Down restores and then
+  minimizes, Alt+F4 asks the focused window to close. A tap of the Windows key alone and Win+S go to the taskbar (as the
+  key itself and as the Search key): Start and search open there.
+- <a id="taskbar-protocols"></a>Window list (`foreign_toplevel/`): every toplevel's title, app id and state
+  (activated, minimized, maximized) goes to the taskbar, which can activate, minimize and close windows with it.
+- <a id="alt-tab"></a>Alt+Tab (`window_switcher/`): while Alt is held, a panel in the middle of the screen shows a
+  thumbnail of every window (minimized ones too), the one used last first; Tab and Shift+Tab move the choice, letting
+  go of Alt activates it, Esc cancels.
 - Output: `/dev/fb0` through the fbdev ioctls; the frame is composed in a shadow image and only damaged regions are
   copied out. DRM/KMS on `/dev/dri/card0` (two dumb buffers, page flip on vblank) comes next.
 - Input: every keyboard and pointer in `/dev/input/` (`EVIOCGBIT`: relative or absolute axes, or the key `KEY_A`),
@@ -117,7 +159,9 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
 
 ## Build
 `distribution/wayland.mk` builds everything with the host `gcc` into `build/wayland/`: the xdg-shell glue from
-`wayland-scanner`, `ocarina-compositor`, `libocarina-toolkit.so.0`, `ocarina-setup`, `wayland_test`, the keymaps
+`wayland-scanner`, `ocarina-compositor`, `libocarina-toolkit.so.0`, `ocarina-setup`, the shell programs
+(`ocarina-taskbar`, `ocarina-desktop`, `ocarina-files`, `ocarina-settings`, `ocarina-task-manager`, [shell.md](shell.md)),
+their desktop entries as the `archive:applications` module, `wayland_test`, the keymaps
 archive from `tools/compile_keymap.c`, the icon pack and the logo image. HarfBuzz 15.2.0 and Inter 4.1 are release downloads,
 checked by sha256 and unpacked into the ignored `third_party/harfbuzz/` and `third_party/inter/` by
 `tools/fetch_release.sh` (cached in `~/.cache/ocarina-os/releases`). The build host needs `libwayland-dev`,
@@ -129,9 +173,10 @@ the keymaps, the icon pack, the logo, and the licence texts of the icons, the fo
 (`ocarina-wayland-test.iso`), which `make test` step 29 boots ([testing.md](../testing.md)).
 
 ## Status
-Compositor: `distribution/desktop/wayland_compositor/` (`main.c`, `output.c`, `surface.c`, `xdg_shell.c`, `seat.c`;
-`wl_compositor` 5, `wl_shm`, `wl_output` 4, `wl_seat` 7, `xdg_wm_base` 2 with toplevels, fullscreen and interactive
-move; popups are dismissed at once). `distribution/userspace/wayland_test/` is the boot check: an upstream
+Compositor: `distribution/desktop/wayland_compositor/` (`main.c`, `output.c`, `surface.c`, `scene.c`, `seat.c`, and
+`xdg_shell/`, `layer_shell/`, `foreign_toplevel/`, `window_switcher/`, `keyboard_layout/`; `wl_compositor` 5,
+`wl_shm`, `wl_output` 4, `wl_seat` 7, `xdg_wm_base` 2 with toplevels, fullscreen, move, resize, maximize, minimize and
+snapping; popups are dismissed at once). `distribution/userspace/wayland_test/` is the boot check: an upstream
 libwayland-client window that must get a configure, a frame callback, keyboard focus and the keymap.
 
 Setup wizard ([setup-wizard.md](setup-wizard.md)): all 14 pages, every answer saved and applied, the install through
@@ -152,4 +197,5 @@ The kernel has `signalfd` (libwayland's `wl_event_loop_add_signal`) and memfd se
    (what is left: [setup-wizard.md](setup-wizard.md#not-done-yet)).
 4. ✅ 2026-12-17: the old compositor, setup, terminal, `proto.h`, `kernel/wayland/` and the kernel cursor are deleted;
    `make test` steps 2, 3, 23 and 27 check the new compositor.
-5. Shell: wallpaper, taskbar, Start menu, File Explorer, terminal, notifications, like `design/desktop-mockup.png`.
+5. ✅ 2026-12-19: shell like `design/desktop-mockup.png`: desktop icons, taskbar, Start menu, File Explorer, Settings,
+   Task Manager, snapping, Alt+Tab ([shell.md](shell.md)); the terminal and notifications are next.

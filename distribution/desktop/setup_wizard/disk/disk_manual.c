@@ -293,7 +293,7 @@ static columns_t columns_layout(const toolkit_rectangle_t *area) {
 /* The mount point: a dropdown for a partition OcarinaOs can use, "–" for the others. */
 static void mount_cell(toolkit_canvas_t *canvas, disk_page_t *page, int partition_index, const toolkit_rectangle_t *cell) {
     toolkit_rectangle_t dropdown = { cell->x + CELL_PADDING_X / 2, cell->y + (cell->height - MOUNT_HEIGHT) / 2, cell->width - CELL_PADDING_X, MOUNT_HEIGHT };
-    toolkit_next(canvas, &(toolkit_next_t){ "Mount point", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Mount point" });
     toolkit_dropdown(canvas, &(toolkit_dropdown_t){ dropdown, disk_mount_options, DISK_MOUNT_OPTION_COUNT, &page->mounts[partition_index] });
 }
 
@@ -312,7 +312,7 @@ static void row_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, disk_page
     row_describe(partition, row, &texts);
     char name[TEXT_CAPACITY * 3 + 8];
     snprintf(name, sizeof(name), "%s, %s, %s", texts.name, texts.filesystem, texts.size);
-    toolkit_next(canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = name });
     if (toolkit_card(canvas, &(toolkit_card_t){ view->area, TOOLKIT_CARD_ROW, chosen, 0, ROW_RADIUS, 0 }) & TOOLKIT_ACTIVATED) select_row(page, row, view->free_index);
     const columns_t *columns = view->columns;
     float middle = view->area.y + view->area.height / 2, line = toolkit_text_line_height(canvas, CELL_TEXT_SIZE), x = columns->x[0] + CELL_PADDING_X;

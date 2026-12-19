@@ -1,0 +1,4 @@
+command=/usr/bin/ocarina-taskbar
+after=compositor
+restart=on-failure
+description=Starting the taskbar

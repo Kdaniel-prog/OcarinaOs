@@ -100,9 +100,8 @@ static void toggle_knob(toolkit_canvas_t *canvas, const toolkit_rectangle_t *tra
 int toolkit_toggle(toolkit_canvas_t *canvas, const toolkit_toggle_t *toggle) {
     const toolkit_rectangle_t *area = &toggle->area;
     toolkit_next_t next = toolkit_next_take(canvas);
-    char name[TOOLKIT_SPOKEN_NAME];
-    snprintf(name, sizeof(name), "%s, %s", next.name ? next.name : "", *toggle->on ? "On" : "Off");
-    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(toggle->disabled, 0), NULL, 0 }, name, next.first_focus);
+    next.role = TOOLKIT_ROLE_TOGGLE;
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(toggle->disabled, 0), NULL, 0 }, &next, *toggle->on ? "on" : "off");
     int flipped = (state & TOOLKIT_ACTIVATED) != 0;
     if (flipped) *toggle->on = !*toggle->on;
     int on = *toggle->on;
@@ -124,9 +123,10 @@ int toolkit_toggle(toolkit_canvas_t *canvas, const toolkit_toggle_t *toggle) {
 int toolkit_checkbox(toolkit_canvas_t *canvas, const toolkit_checkbox_t *checkbox) {
     const toolkit_rectangle_t *area = &checkbox->area;
     toolkit_next_t next = toolkit_next_take(canvas);
-    char name[TOOLKIT_SPOKEN_NAME];
-    snprintf(name, sizeof(name), "%s, %s", next.name ? next.name : checkbox->label, *checkbox->checked ? "checked" : "not checked");
-    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(checkbox->disabled, 0), NULL, 0 }, name, next.first_focus);
+    if (!next.name) next.name = checkbox->label;
+    next.role = TOOLKIT_ROLE_CHECKBOX;
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(checkbox->disabled, 0), NULL, 0 }, &next,
+                                         *checkbox->checked ? "checked" : "not checked");
     int toggled = (state & TOOLKIT_ACTIVATED) != 0;
     if (toggled) *checkbox->checked = !*checkbox->checked;
     float size = checkbox->text_size > 0 ? checkbox->text_size : CONTROL_TEXT_SIZE, box = CHECKBOX_SIZE;
@@ -168,10 +168,9 @@ static void card_chosen(toolkit_canvas_t *canvas, const toolkit_card_t *card, fl
 uint32_t toolkit_card(toolkit_canvas_t *canvas, const toolkit_card_t *card) {
     int disabled = (card->flags & TOOLKIT_CARD_DISABLED) != 0, grouped = card->style == TOOLKIT_CARD_CHOICE ? card->group : 0;
     toolkit_next_t next = toolkit_next_take(canvas);
-    char name[TOOLKIT_SPOKEN_NAME];
-    snprintf(name, sizeof(name), "%s%s", next.name ? next.name : "", card->chosen && !grouped ? ", selected" : "");
+    if (next.role == TOOLKIT_ROLE_NONE) next.role = grouped ? TOOLKIT_ROLE_RADIO : TOOLKIT_ROLE_BUTTON;
     uint32_t state = (card->flags & TOOLKIT_CARD_STATIC) ? 0 : toolkit_region_with(canvas, &(toolkit_region_t){ card->area, region_flags(disabled, grouped && card->chosen), NULL, grouped },
-                                         next.name ? name : NULL, next.first_focus);
+                                         &next, card->chosen && !grouped ? "selected" : NULL);
     float radius = card->radius > 0 ? card->radius : CARD_RADIUS;
     if (card->chosen && !disabled) card_chosen(canvas, card, radius, state);
     else {
@@ -200,7 +199,7 @@ static void segment_content(toolkit_canvas_t *canvas, const toolkit_segment_t *s
 static int segment_draw(toolkit_canvas_t *canvas, const toolkit_segmented_t *segmented, int index, const toolkit_rectangle_t *area) {
     int selected = *segmented->selected == index;
     uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, region_flags(0, selected), NULL, segmented->group },
-                                         segmented->segments[index].label, 0);
+                                         &(toolkit_next_t){ segmented->segments[index].label, 0, TOOLKIT_ROLE_RADIO }, NULL);
     if (selected) {
         toolkit_draw_box(canvas, &(toolkit_box_t){ *area, CONTROL_RADIUS, SEGMENT_SELECTED_FILL, NULL, 0, 0 });
         toolkit_draw_box(canvas, &(toolkit_box_t){ { area->x + CONTROL_RADIUS, area->y + area->height - SEGMENT_UNDERLINE, area->width - 2 * CONTROL_RADIUS,

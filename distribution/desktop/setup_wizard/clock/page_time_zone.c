@@ -282,11 +282,11 @@ static void zoom_draw(const page_t *page, const toolkit_rectangle_t *area) {
     toolkit_canvas_t *canvas = page->canvas;
     toolkit_rectangle_t panel = { area->x + area->width - ZOOM_INSET - ZOOM_SIZE, area->y + ZOOM_INSET, ZOOM_SIZE, 2 * ZOOM_SIZE };
     toolkit_draw_box(canvas, &(toolkit_box_t){ panel, ZOOM_INSET * 2 / 3, ZOOM_FILL, NULL, ZOOM_STROKE, 1 });
-    toolkit_next(canvas, &(toolkit_next_t){ "Zoom in", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Zoom in" });
     if (toolkit_button(canvas, &(toolkit_button_t){ { panel.x, panel.y, ZOOM_SIZE, ZOOM_SIZE }, NULL, "ic_fluent_add_20_regular", TOOLKIT_BUTTON_STANDARD, 0, 0,
                                                     page_state.zoom >= ZOOM_LIMIT, 0 }))
         page_state.zoom *= 2;
-    toolkit_next(canvas, &(toolkit_next_t){ "Zoom out", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Zoom out" });
     if (toolkit_button(canvas, &(toolkit_button_t){ { panel.x, panel.y + ZOOM_SIZE, ZOOM_SIZE, ZOOM_SIZE }, NULL, "ic_fluent_subtract_16_regular",
                                                     TOOLKIT_BUTTON_STANDARD, 0, 0, page_state.zoom <= 1, 0 }))
         page_state.zoom /= 2;
@@ -327,7 +327,7 @@ static float map_draw(const page_t *page, const toolkit_rectangle_t *column) {
     if (!page_state.map || page->zone < 0) return area.height;
     const setup_time_zone_t *zone = setup_time_zone_at(page->zone);
     toolkit_rectangle_t view = map_view(zone);
-    toolkit_next(canvas, &(toolkit_next_t){ "World map: click your city", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "World map: click your city" });
     if (toolkit_region(canvas, &(toolkit_region_t){ area, 0, NULL, 0 }) & TOOLKIT_ACTIVATED) map_click(page, &area, &view);
     map_image_update(page, &area);
     if (page_state.image) toolkit_draw_image(canvas, page_state.image, &area);
@@ -360,7 +360,7 @@ static float chip_draw(const page_t *page, float right, float y) {
     text.y = middle - line / 2;
     toolkit_draw_text(canvas, &text);
     toolkit_rectangle_t button = { right - CHIP_PADDING_RIGHT - link_width, middle - CHIP_LINK_HEIGHT / 2, link_width, CHIP_LINK_HEIGHT };
-    toolkit_next(canvas, &(toolkit_next_t){ automatic ? "Change the time zone" : "Detect the time zone from the network", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = automatic ? "Change the time zone" : "Detect the time zone from the network" });
     uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ button, TOOLKIT_REGION_FOCUSABLE, NULL, 0 });
     toolkit_draw_box(canvas, &(toolkit_box_t){ button, CHIP_LINK_HEIGHT / 2, state & TOOLKIT_HOVERED ? TOOLKIT_COLOR_CONTROL_HOVER : TOOLKIT_COLOR_CARD_HOVER, NULL, 0, 0 });
     if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, &button, CHIP_LINK_HEIGHT / 2);
@@ -386,7 +386,7 @@ static void results_draw(const page_t *page, const toolkit_rectangle_t *field) {
         char label[TEXT_CAPACITY];
         snprintf(label, sizeof(label), "%s, %s · %s", zone->city, zone->country_name, zone->name);
         toolkit_rectangle_t row = { list.x + RESULTS_PADDING, list.y + RESULTS_PADDING + index * RESULTS_ROW_HEIGHT, list.width - 2 * RESULTS_PADDING, RESULTS_ROW_HEIGHT };
-        toolkit_next(canvas, &(toolkit_next_t){ label, 0 });
+        toolkit_next(canvas, &(toolkit_next_t){ .name = label });
         if (toolkit_card(canvas, &(toolkit_card_t){ row, TOOLKIT_CARD_ROW, 0, 0, RESULTS_RADIUS * 3 / 4, 0 }) & TOOLKIT_ACTIVATED) zone_choose(page->wizard, results[index], 0);
         toolkit_draw_text(canvas, &(toolkit_text_t){ label, row.x + RESULTS_PADDING * 2, row.y + (row.height - toolkit_text_line_height(canvas, TEXT_SIZE)) / 2,
                                                      TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY, 0 });
@@ -398,7 +398,7 @@ static float picker_draw(const page_t *page, const char *label, const toolkit_dr
     float line = toolkit_text_line_height(canvas, PICKER_LABEL_SIZE);
     toolkit_draw_text(canvas, &(toolkit_text_t){ label, dropdown->area.x, dropdown->area.y - PICKER_LABEL_GAP - line, PICKER_LABEL_SIZE, TOOLKIT_WEIGHT_REGULAR,
                                                  TOOLKIT_COLOR_TEXT_SECONDARY, 0 });
-    toolkit_next(canvas, &(toolkit_next_t){ label, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = label });
     toolkit_dropdown(canvas, dropdown);
     return dropdown->area.width + PICKER_GAP;
 }
@@ -464,7 +464,7 @@ static void time_zone_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, con
     float top = setup_scroll_begin(canvas, &page_state.scroll, body);
     float chip_width = chip_draw(&page, body->x + body->width, top);
     toolkit_rectangle_t field = { body->x, top, body->width - chip_width - TOOLBAR_GAP, TOOLBAR_HEIGHT };
-    toolkit_next(canvas, &(toolkit_next_t){ "Search for a city or country", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Search for a city or country" });
     toolkit_text_field(canvas, &(toolkit_text_field_t){ field, page_state.search, SEARCH_CAPACITY, "Search for a city or country", "ic_fluent_search_20_regular", 0 });
     float y = top + TOOLBAR_HEIGHT + TOOLBAR_BOTTOM;
     y += map_draw(&page, &(toolkit_rectangle_t){ body->x, y, body->width, 0 }) + PICKERS_TOP;

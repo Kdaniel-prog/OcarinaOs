@@ -282,6 +282,53 @@ float toolkit_text_width(toolkit_canvas_t *canvas, const toolkit_text_t *text) {
     return (float)layout.widest / (canvas->scale * FIXED_26_6_ONE);
 }
 
+#define ELLIPSIS          "\xE2\x80\xA6"
+#define FITTED_CAPACITY   512
+#define UTF8_CONTINUATION_MASK 0xC0
+#define UTF8_CONTINUATION      0x80
+
+static size_t character_boundary(const char *text, size_t position) {
+    while (position > 0 && ((unsigned char)text[position] & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION) position--;
+    return position;
+}
+
+static int prefix_fits(toolkit_canvas_t *canvas, const toolkit_text_t *piece, const char *text, size_t length) {
+    char *buffer = (char *)piece->text;
+    memcpy(buffer, text, length);
+    memcpy(buffer + length, ELLIPSIS, sizeof(ELLIPSIS));
+    toolkit_text_t line = *piece;
+    line.maximum_width = 0;
+    return toolkit_text_width(canvas, &line) <= piece->maximum_width;
+}
+
+/* The longest prefix, cut at a character boundary, that fits with the ellipsis: a binary search over its length. */
+static size_t fitting_prefix(toolkit_canvas_t *canvas, const toolkit_text_t *piece, const char *text, size_t length) {
+    size_t low = 0, high = length;
+    while (low < high) {
+        size_t middle = low + (high - low + 1) / 2;
+        if (prefix_fits(canvas, piece, text, character_boundary(text, middle))) low = middle;
+        else high = middle - 1;
+    }
+    return character_boundary(text, low);
+}
+
+float toolkit_draw_text_fitted(toolkit_canvas_t *canvas, const toolkit_text_t *text) {
+    if (!text->text) return 0;
+    toolkit_text_t whole = *text;
+    whole.maximum_width = 0;
+    if (text->maximum_width <= 0 || toolkit_text_width(canvas, &whole) <= text->maximum_width) return toolkit_draw_text(canvas, &whole);
+    char buffer[FITTED_CAPACITY];
+    size_t length = strlen(text->text);
+    if (length + sizeof(ELLIPSIS) > sizeof(buffer)) length = sizeof(buffer) - sizeof(ELLIPSIS);
+    toolkit_text_t piece = *text;
+    piece.text = buffer;
+    size_t kept = fitting_prefix(canvas, &piece, text->text, length);
+    memcpy(buffer, text->text, kept);
+    memcpy(buffer + kept, ELLIPSIS, sizeof(ELLIPSIS));
+    piece.maximum_width = 0;
+    return toolkit_draw_text(canvas, &piece);
+}
+
 float toolkit_text_line_height(toolkit_canvas_t *canvas, float size) {
     if (!canvas->window->text) return size;
     toolkit_text_t text = { "", 0, 0, size, TOOLKIT_WEIGHT_REGULAR, 0, 0 };

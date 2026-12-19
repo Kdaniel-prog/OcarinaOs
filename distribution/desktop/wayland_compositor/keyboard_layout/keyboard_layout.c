@@ -1,4 +1,4 @@
-/* distribution/desktop/wayland_compositor/keyboard_layout.c — keyboard layouts from /etc/ocarina/keyboard.conf, switched live and with Win+Space (docs/desktop/compositor.md#keyboard-layouts). */
+/* distribution/desktop/wayland_compositor/keyboard_layout/keyboard_layout.c — keyboard layouts from /etc/ocarina/keyboard.conf, switched live and with Win+Space (docs/desktop/compositor.md#keyboard-layouts). */
 #include "compositor.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -20,6 +21,9 @@
 #define KEYMAP_READ_STEP     (64 * 1024)   /* a compiled keymap is about 64 KiB */
 #define KEYMAP_SIZE_LIMIT    (1024 * 1024)
 #define NOTIFY_BUFFER        4096
+#define ACTIVE_DIRECTORY     "/run/ocarina"
+#define ACTIVE_FILE          ACTIVE_DIRECTORY "/keyboard-layout"
+#define ACTIVE_FILE_NEW      ACTIVE_FILE ".new"
 
 typedef struct {
     char names[KEYBOARD_LAYOUT_LIMIT][KEYBOARD_LAYOUT_NAME];
@@ -126,6 +130,15 @@ void keyboard_send_modifiers(seat_t *seat, struct wl_resource *keyboard, uint32_
                                xkb_state_serialize_layout(seat->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE));
 }
 
+/* The taskbar shows the active layout from this file (docs/desktop/shell.md#tray); written beside and renamed over. */
+static void active_layout_publish(const char *name) {
+    if (mkdir(ACTIVE_DIRECTORY, 0755) < 0 && errno != EEXIST) return;
+    FILE *file = fopen(ACTIVE_FILE_NEW, "we");
+    if (!file) return;
+    int written = fprintf(file, "%s\n", name) > 0;
+    if (fclose(file) == 0 && written) rename(ACTIVE_FILE_NEW, ACTIVE_FILE);
+}
+
 /* A new active keymap: a fresh state, and every client gets the keymap (wl_keyboard.keymap may come at any time). */
 static void layout_activate(compositor_t *compositor, int index) {
     seat_t *seat = &compositor->seat;
@@ -134,6 +147,7 @@ static void layout_activate(compositor_t *compositor, int index) {
     xkb_state_unref(seat->xkb_state);
     seat->xkb_state = state;
     seat->active_layout = index;
+    active_layout_publish(seat->layouts[index].name);
     uint32_t serial = wl_display_next_serial(compositor->display);
     struct wl_resource *keyboard;
     wl_resource_for_each(keyboard, &seat->keyboards) {

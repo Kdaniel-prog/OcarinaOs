@@ -11,7 +11,7 @@ uefi_code=${1:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 uefi_variables_template=${2:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 cpu=${3:-qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt}
 LIVE_TIMEOUT_SECONDS=900        # boot, every page, the whole install under TCG on a loaded host
-INSTALLED_TIMEOUT_SECONDS=480
+INSTALLED_TIMEOUT_SECONDS=720   # boot, then the desktop walk opens Start three times
 DISK_BYTES=64G                  # sparse; the Disk page offers only disks that hold a 40 GB root
 SCREEN_WIDTH=1920
 SCREEN_HEIGHT=1080
@@ -103,6 +103,75 @@ while True:
 PYTHON
 }
 
+# walk_desktop <log> <QMP socket> <screenshot folder>: on the installed system opens Start with the Windows key, hovers a tile
+# and back, starts Task Manager, File Explorer and Settings by typing into its search, closes each with Alt+F4, searches
+# with Win+S, then presses the power button.
+walk_desktop() {
+    run_bounded "$1.walk" "$INSTALLED_TIMEOUT_SECONDS" python3 - "$1" "$2" "$3" <<'PYTHON'
+import json, os, re, socket, sys, time
+log_path, socket_path, screenshots = sys.argv[1], sys.argv[2], sys.argv[3]
+# (line to wait for, screenshot name or None, actions); an action is a key ("alt-f4" holds both), "move:x,y" moves the
+# mouse and "shot:name" takes a screenshot. The typed words avoid y and z (Hungarian layout).
+STEPS = [
+    (b"[wayland] layer surface desktop mapped", "desktop", []),
+    (b"[wayland] layer surface taskbar mapped", None, ["meta_l"]),
+    (b"[shell] start menu opened", "start-menu",
+     ["move:160,0", "shot:start-menu-hover", "move:-160,0", "shot:start-menu-back"] + list("task") + ["ret"]),
+    (b"[task manager] showing", "task-manager", ["alt-f4", "meta_l"]),
+    (b"[shell] start menu opened", None, list("file") + ["ret"]),
+    (b"[files] showing", "file-explorer", ["alt-f4", "meta_l"]),
+    (b"[shell] start menu opened", None, list("sett") + ["ret"]),
+    (b"[settings] showing", "settings", ["alt-f4", "meta_l-s"]),
+    (b"[shell] search opened", None, list("sett") + ["shot:search", "esc", "esc"]),
+]
+SETTLE_SECONDS, KEY_GAP_SECONDS, POLL_SECONDS, HOVER_SECONDS = 4, 0.4, 0.3, 2
+TASKBAR_ROWS = 80   # the clock may turn over between two screenshots
+END = re.compile(rb"\[EXCEPTION\]|PANIC|Kernel panic")
+while not os.path.exists(socket_path): time.sleep(POLL_SECONDS)
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(socket_path)
+stream = connection.makefile("rw")
+stream.readline()
+def command(name, arguments=None):
+    stream.write(json.dumps({"execute": name, "arguments": arguments or {}}) + "\n")
+    stream.flush()
+    while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
+command("qmp_capabilities")
+position = 0
+for line, screenshot, keys in STEPS:
+    while True:
+        log = open(log_path, "rb").read()
+        found = log.find(line, position)
+        if found >= 0 or END.search(log): break
+        time.sleep(POLL_SECONDS)
+    if found < 0: sys.exit("desktop walk: stopped before " + line.decode())
+    position = found + len(line)
+    time.sleep(SETTLE_SECONDS)
+    if screenshot: command("screendump", {"filename": os.path.join(screenshots, "desktop-%s.ppm" % screenshot)})
+    for key in keys:
+        if key.startswith("shot:"):
+            command("screendump", {"filename": os.path.join(screenshots, "desktop-%s.ppm" % key[5:])})
+            continue
+        if key.startswith("move:"):
+            x, y = (int(value) for value in key[5:].split(","))
+            command("input-send-event", {"events": [{"type": "rel", "data": {"axis": "x", "value": x}}, {"type": "rel", "data": {"axis": "y", "value": y}}]})
+            time.sleep(HOVER_SECONDS)
+            continue
+        command("send-key", {"keys": [{"type": "qcode", "data": part} for part in key.split("-")]})
+        time.sleep(KEY_GAP_SECONDS)
+    print("desktop: %s -> %s" % (line.decode(), " ".join(keys) or "no keys"), flush=True)
+def screen_rows(name):
+    data = open(os.path.join(screenshots, "desktop-%s.ppm" % name), "rb").read()
+    header = data.split(b"\n", 3)
+    width, height = (int(value) for value in header[1].split())
+    return header[3][:width * 3 * (height - TASKBAR_ROWS)]
+same = screen_rows("start-menu") == screen_rows("start-menu-back")
+print("desktop walk: hover and back repaint Start %s" % ("exactly" if same else "differently"), flush=True)
+time.sleep(SETTLE_SECONDS)
+command("system_powerdown")
+print("desktop walk: done", flush=True)
+PYTHON
+}
 # disk_checks <stage>: the GPT, both volumes, the answer files and the services the installed system starts.
 disk_checks() {
     local stage="$1" check path content
@@ -140,12 +209,19 @@ disk_checks live
 echo "== Installed system: boots from the disk alone, then the power button"
 partuuid=$(grep -ao 'installed: boot with root=PARTUUID=[0-9a-f-]*' "$work/live.log" | head -1 | sed 's/.*PARTUUID=//')
 printf '%s\n' "[init] compositor is ready" "[ACPI] entering S5 (power off)" >"$work/installed.expected"
-qmp_when_ready "$work/installed.log" "$work/installed.qmp" "[init] compositor is ready" 3 '{"execute": "system_powerdown"}' &
+walk_desktop "$work/installed.log" "$work/installed.qmp" "${OCARINA_SETUP_SCREENSHOTS:-$work}" >"$work/desktop.report" 2>&1 &
 boot_until "$work/installed.log" "$INSTALLED_TIMEOUT_SECONDS" "$work/installed.expected" -- "${common[@]}" -qmp unix:"$work/installed.qmp",server,nowait
 wait
+cat "$work/desktop.report"
 if [ -n "$partuuid" ] && grep -qF "(PARTUUID=$partuuid)" "$work/installed.log"; then report PASS "installed: root=PARTUUID= of the install picked the partition"; else report FAIL "installed: root=PARTUUID= of the install picked the partition"; fi
 expect_line "$work/installed.log" "[init] compositor is ready" "installed: init starts the compositor from the disk"
 if grep -qF "[init] started setup" "$work/installed.log"; then report FAIL "installed: the setup wizard does not start again"; else report PASS "installed: the setup wizard does not start again"; fi
+for line in "[wayland] layer surface desktop mapped" "[wayland] layer surface taskbar mapped" "[shell] start menu opened" \
+            "[shell] started ocarina-task-manager" "[task manager] showing processes" "[shell] started ocarina-files" "[files] showing /home/anna" \
+            "[shell] started ocarina-settings" "[settings] showing display" "[shell] search opened"; do
+    expect_line "$work/installed.log" "$line" "desktop: $line"
+done
+expect_line "$work/desktop.report" "desktop walk: hover and back repaint Start exactly" "desktop: a hover change repaints only what it changed, without traces"
 expect_line "$work/installed.log" "[ACPI] entering S5 (power off)" "installed: orderly power-off on the power button"
 expect_no_crash "$work/installed.log" "installed: no CPU exception"
 disk_checks installed

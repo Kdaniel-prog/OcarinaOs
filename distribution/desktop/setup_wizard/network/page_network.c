@@ -216,7 +216,7 @@ static float side_draw(toolkit_canvas_t *canvas, const network_state_t *state, c
 
 static void skip_button_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
     const toolkit_rectangle_t *footer = &layout->footer;
-    toolkit_next(canvas, &(toolkit_next_t){ "Skip for now", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Skip for now" });
     if (toolkit_button(canvas, &(toolkit_button_t){ { footer->x + FOOTER_PADDING_X, footer->y + (footer->height - SKIP_HEIGHT) / 2, SKIP_WIDTH, SKIP_HEIGHT },
                                                     "Skip for now", NULL, TOOLKIT_BUTTON_STANDARD, 0, 0, 0, 0 })) {
         wizard->answers.network_skipped = 1;
