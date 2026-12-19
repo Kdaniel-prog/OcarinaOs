@@ -4,7 +4,7 @@
 # Usage: setup_install_test.sh [<OVMF code> <OVMF variables template> <qemu cpu>]; prints one PASS/FAIL line per check.
 # OCARINA_SETUP_SCREENSHOTS=<directory> keeps a screendump (PPM) of every page, for comparing it with docs/design.
 set -u
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../../.."
 source tools/test/boot_helpers.sh
 source tools/test/system/disk_helpers.sh
 uefi_code=${1:-/usr/share/OVMF/OVMF_CODE_4M.fd}
@@ -12,19 +12,20 @@ uefi_variables_template=${2:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 cpu=${3:-qemu64,+rdrand,+rdseed,+ssse3,+sse4.1,+sse4.2,+popcnt}
 LIVE_TIMEOUT_SECONDS=900        # boot, every page, the whole install under TCG on a loaded host
 INSTALLED_TIMEOUT_SECONDS=480
-DISK_BYTES=2G
+DISK_BYTES=64G                  # sparse; the Disk page offers only disks that hold a 40 GB root
 SCREEN_WIDTH=1920
 SCREEN_HEIGHT=1080
 BOOT_TIMEOUT_SECONDS=$INSTALLED_TIMEOUT_SECONDS   # qmp_when_ready's bound
 QMP_TIMEOUT_SECONDS=60
 
-# The answers the walk below gives (the defaults, Steam unticked, LibreOffice ticked), as "<path>|<content>"; pages merged later add rows.
+# The answers the walk below gives (the defaults, the account "kovacs anna", Steam unticked, LibreOffice ticked), as "<path>|<content>".
 answer_checks=(
     "/etc/locale.conf|LANG=hu_HU.UTF-8"
-    "/etc/ocarina/keyboard.conf|layout=hu"
+    "/etc/ocarina/keyboard.conf|"$'layout=hu\nvariant='
     "/etc/timezone|Europe/Budapest"
-    "/etc/ocarina/accessibility.conf|text_scale=1.25"
+    "/etc/ocarina/accessibility.conf|"$'text_scale=1.25\nread_aloud=yes\nvoice=f1\nspeech_speed=1.0\nhigh_contrast=no\nreduce_motion=no'
     "/etc/ocarina/edition.conf|edition=personal"
+    "/etc/ocarina/privacy.conf|"$'camera=ask\nmicrophone=ask\nlocation=never\nfiles=ask\nerror_reports=no'
     "/etc/ocarina/apps.conf|"$'chrome=yes\nsteam=no\nvlc=yes\nlibreoffice=yes'
 )
 
@@ -42,8 +43,11 @@ walk_pages() {
     run_bounded "$1.walk" "$LIVE_TIMEOUT_SECONDS" python3 - "$1" "$2" "${OCARINA_SETUP_SCREENSHOTS-}" <<'PYTHON'
 import json, os, re, socket, sys, time
 log_path, socket_path, screenshots = sys.argv[1], sys.argv[2], sys.argv[3]
-# Tab order on a page: the heading's read-aloud button, the page's controls, Back, Next, the step list.
+# Tab order on a page: the heading's read-aloud button, the page's controls, Back, Next, the step list. Keys are QEMU key codes, so
+# the Hungarian layout the walk keeps would turn "y" into "z": the typed text avoids y, z and 0.
+PASSWORD = list("secretpass42")
 ACTIONS = {
+    9: list("kovacs") + ["spc"] + list("anna") + ["tab", "tab"] + PASSWORD + ["tab"] + PASSWORD + ["ret"],   # the name has the focus
     11: ["tab", "tab", "tab", "spc", "tab", "tab", "spc", "tab", "tab", "ret"],   # untick Steam, tick LibreOffice, then Next
     13: [],                                                                       # the installer runs alone, then Done opens
     14: ["ret"],                                                                  # Enter is "Restart now"
@@ -105,6 +109,7 @@ disk_checks() {
         path=${check%%|*} content=${check#*|}
         if root_file_is "$work/root.img" "$path" "$content"; then report PASS "$stage: $path holds the wizard's answer"; else report FAIL "$stage: $path holds the wizard's answer"; fi
     done
+    if debugfs -R "cat /etc/passwd" "$work/root.img" 2>/dev/null | grep -q "^anna:x:1000:1000:kovacs anna:/home/anna:"; then report PASS "$stage: the account page's user is in /etc/passwd"; else report FAIL "$stage: the account page's user is in /etc/passwd"; fi
     if debugfs -R "stat /etc/ocarina/services/compositor" "$work/root.img" 2>/dev/null | grep -q "Type: regular"; then report PASS "$stage: the compositor service is installed"; else report FAIL "$stage: the compositor service is installed"; fi
     if debugfs -R "stat /etc/ocarina/services/setup" "$work/root.img" 2>&1 | grep -q "File not found"; then report PASS "$stage: the setup service stays on the live medium (--configured)"; else report FAIL "$stage: the setup service stays on the live medium (--configured)"; fi
 }
@@ -115,7 +120,8 @@ walk_pages "$work/live.log" "$work/live.qmp" >"$work/walk.report" 2>&1 &
 boot_until "$work/live.log" "$LIVE_TIMEOUT_SECONDS" "$work/live.expected" -- "${common[@]}" -cdrom ocarina.iso -qmp unix:"$work/live.qmp",server,nowait
 wait
 cat "$work/walk.report"
-for line in "[setup] page 1: Language" "[setup] page 7: Personal or work" "[setup] page 11: Apps" "[setup] page 12: Summary" \
+for line in "[setup] page 1: Language" "[setup] page 7: Personal or work" "[setup] page 9: Account" "[setup] account anna saved" \
+            "[setup] page 11: Apps" "[setup] page 12: Summary" \
             "[setup] page 13: Install" "[setup] installing on vda" "[installer] GPT written on /dev/vda" "[setup] install step: system" \
             "[setup] install step: account" "[setup] installed" "[setup] page 14: Done" "[setup] restarting" "reboot: Restarting system"; do
     expect_line "$work/live.log" "$line" "live: $line"

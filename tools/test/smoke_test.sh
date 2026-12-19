@@ -46,7 +46,7 @@ bios_checks=(
     "[wayland] listening on wayland-0|compositor started"
     "[setup] page 1: Language|setup wizard: a toolkit window over the compositor shows its first page"
     "[setup] answers saved|setup wizard: leaving a page writes the answers to /etc (docs/desktop/setup-wizard.md)"
-    "[setup] page 7: Personal or work|setup wizard: Enter on page 1 goes to the next page with a table row"
+    "[setup] page 2: Text size and voice|setup wizard: Enter on page 1 goes to the next page"
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
@@ -900,6 +900,9 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
 bash tools/test/hardware/system_sleep.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sleep.report" 2>&1 &
+if [ "$uefi_variables_available" -eq 1 ]; then
+    OCARINA_TEST_SLOT_HELD=1 bash tools/test/system/setup_install_test.sh "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/setup_install.report" 2>&1 &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1155,6 +1158,14 @@ fi
 echo "== 30. System sleep (q35, 4 CPUs: S3 and s2idle woken by the RTC alarm, QMP, a USB key and the power button)"
 cat "$work_directory/sleep.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/sleep.report")))
+
+echo "== 31. Setup wizard end to end (every page by keyboard, install onto an empty disk, boot it with the answers; docs/desktop/setup-wizard.md#end-to-end-test)"
+if [ "$uefi_variables_available" -ne 1 ]; then
+    echo "  SKIP setup wizard: no $UEFI_CODE or $UEFI_VARIABLES_TEMPLATE"
+else
+    cat "$work_directory/setup_install.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/setup_install.report")))
+fi
 
 echo
 report_stuck_processes "$work_directory"

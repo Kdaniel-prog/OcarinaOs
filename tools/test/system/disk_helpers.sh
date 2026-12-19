@@ -17,7 +17,7 @@ print(first, last)
 PYTHON
     )
     local first=${range% *} last=${range#* }
-    dd if="$1" of="$4" bs="$2" skip="$first" count=$((last - first + 1)) conv=sparse status=none
+    dd if="$1" of="$4" bs=4M iflag=skip_bytes,count_bytes skip=$((first * $2)) count=$(((last - first + 1) * $2)) conv=sparse status=none
 }
 
 root_file_is() {          # root_file_is <image> <path> <text>
