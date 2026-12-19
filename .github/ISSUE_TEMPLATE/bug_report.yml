@@ -1,0 +1,61 @@
+name: Bug report
+description: Something crashes, hangs or works differently than the docs say.
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. Security bugs go to **Security → Report a vulnerability**, never to a public issue.
+        Please search the existing issues first and write in English.
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: One or two sentences, plus what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Boot ocarina.iso with ...
+        2. Open ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OcarinaOs version or commit
+      description: The commit hash (`git rev-parse --short HEAD`) or the release name.
+    validations:
+      required: true
+  - type: dropdown
+    id: machine
+    attributes:
+      label: Where does it run?
+      options:
+        - QEMU (please give the command line below)
+        - Real PC
+        - Other virtual machine
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware or QEMU command line
+      description: CPU, GPU, motherboard, network and Wi-Fi card, or the full QEMU command.
+  - type: textarea
+    id: log
+    attributes:
+      label: Serial log
+      description: The kernel log from the serial port (`-serial stdio` in QEMU). Paste the part around the problem.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true
