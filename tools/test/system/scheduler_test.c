@@ -4,7 +4,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <linux/io_uring.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -17,12 +19,15 @@
 #include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include "common/host_load.h"
@@ -1781,6 +1786,297 @@ static void test_cgroup_races(void) {
     report("CGROUP-RACES", !atomic_load(&cgroup_race_failures) && settled, detail);
 }
 
+/* ── fork, exec, wait, exit and the small process calls run without the kernel lock ── */
+
+#define PROCESS_RACE_ROUNDS      60
+#define PROCESS_RACE_EXEC_EVERY  5
+#define PROCESS_RACE_VFORK_EVERY 3
+#define PROCESS_RACE_POOL        48
+#define PROCESS_RACE_REAPERS     2
+#define EXIT_STATUS_MASK         0x7F
+
+static atomic_int process_race_failures;
+static atomic_int process_race_forkers_done;
+static atomic_int process_race_collected[PROCESS_RACE_POOL];
+
+static int self_path_known(void) {
+    return self_path[0] || readlink("/proc/self/exe", self_path, sizeof(self_path) - 1) > 0;
+}
+
+/* Every few rounds the child execs this program (status EXEC_CHILD_STATUS), else it exits with its own status. */
+static pid_t process_race_child(int status, int use_vfork) {
+    pid_t child = use_vfork ? vfork() : fork();
+    if (child != 0) return child;
+    if (status == EXEC_CHILD_STATUS) {
+        char *arguments[] = { self_path, "exec-child", NULL };
+        execv(self_path, arguments);
+        _exit(1);
+    }
+    _exit(status);
+}
+
+/* Each forker collects exactly its own children by PID while the others fork, exec and wait too. */
+static void *process_race_forker(void *argument) {
+    int index = (int)(intptr_t)argument;
+    for (int round = 0; round < PROCESS_RACE_ROUNDS; round++) {
+        int status = round % PROCESS_RACE_EXEC_EVERY == 0 ? EXEC_CHILD_STATUS : (index * PROCESS_RACE_ROUNDS + round + 1) & EXIT_STATUS_MASK;
+        pid_t child = process_race_child(status, round % PROCESS_RACE_VFORK_EVERY == 1);
+        int collected = 0;
+        if (child < 0 || waitpid(child, &collected, 0) != child || !WIFEXITED(collected) || WEXITSTATUS(collected) != status)
+            atomic_fetch_add(&process_race_failures, 1);
+    }
+    atomic_fetch_add(&process_race_forkers_done, 1);
+    return NULL;
+}
+
+/* Process groups, sessions, limits, names and credentials read and set by the caller while its siblings fork. */
+static void *process_race_caller(void *argument) {
+    pid_t parent = getppid(), group = getpgid(0), session = getsid(0);
+    struct rlimit limit;
+    char name[16] = "";
+    prctl(PR_GET_NAME, name);
+    for (int round = 0; atomic_load(&process_race_forkers_done) < WORKER_COUNT - 1; round++) {
+        if (getppid() != parent || getpgid(0) != group || getsid(0) != session || getrlimit(RLIMIT_NOFILE, &limit) < 0)
+            atomic_fetch_add(&process_race_failures, 1);
+        else if (setrlimit(RLIMIT_NOFILE, &limit) < 0 || prctl(PR_SET_NAME, round % 2 ? "race-odd" : "race-even") < 0)
+            atomic_fetch_add(&process_race_failures, 1);
+        else if (setresgid(-1, -1, -1) < 0 || setresuid(-1, -1, -1) < 0)
+            atomic_fetch_add(&process_race_failures, 1);
+    }
+    prctl(PR_SET_NAME, name);
+    return argument;
+}
+
+static void *process_race_reaper(void *argument) {
+    int status;
+    pid_t child;
+    while ((child = waitpid(-1, &status, 0)) > 0) {
+        int index = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (index < 0 || index >= PROCESS_RACE_POOL) atomic_fetch_add(&process_race_failures, 1);
+        else atomic_fetch_add(&process_race_collected[index], 1);
+    }
+    if (errno != ECHILD) atomic_fetch_add(&process_race_failures, 1);
+    return argument;
+}
+
+/* Two threads wait for any child of one pool: each child must be reaped by exactly one of them. */
+static int process_pool_reaped_once(void) {
+    for (int index = 0; index < PROCESS_RACE_POOL; index++) {
+        pid_t child = fork();
+        if (child == 0) _exit(index);
+        if (child < 0) return 0;
+    }
+    pthread_t reapers[PROCESS_RACE_REAPERS];
+    for (int index = 0; index < PROCESS_RACE_REAPERS; index++) pthread_create(&reapers[index], NULL, process_race_reaper, NULL);
+    for (int index = 0; index < PROCESS_RACE_REAPERS; index++) pthread_join(reapers[index], NULL);
+    int once = 1;
+    for (int index = 0; index < PROCESS_RACE_POOL; index++) once &= atomic_load(&process_race_collected[index]) == 1;
+    return once;
+}
+
+static void test_process_races(void) {
+    if (!self_path_known()) { report("PROCESS-RACES", 0, "readlink /proc/self/exe"); return; }
+    pthread_t forkers[WORKER_COUNT - 1], caller;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&forkers[index], NULL, process_race_forker, (void *)(intptr_t)index);
+    pthread_create(&caller, NULL, process_race_caller, NULL);
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_join(forkers[index], NULL);
+    pthread_join(caller, NULL);
+    int reaped_once = process_pool_reaped_once();
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads fork, vfork, exec and wait %d children each while one reads and sets groups, "
+             "limits, names and credentials; %d failures; %d children of one pool reaped once by %d waiting threads: %s",
+             WORKER_COUNT - 1, PROCESS_RACE_ROUNDS, atomic_load(&process_race_failures), PROCESS_RACE_POOL,
+             PROCESS_RACE_REAPERS, reaped_once ? "yes" : "no");
+    report("PROCESS-RACES", !atomic_load(&process_race_failures) && reaped_once, detail);
+}
+
+/* ── pseudoterminals: one lock per terminal; job control signals go through the process lock ── */
+
+#define TERMINAL_RACE_WRITERS    2
+#define TERMINAL_RACE_ROUNDS     400
+#define TERMINAL_RACE_CHUNK      64
+#define TERMINAL_RACE_SESSIONS   12
+#define TERMINAL_WINDOW_ROWS     24
+#define TERMINAL_WINDOW_COLUMNS  80
+
+static int terminal_master = -1;
+static char terminal_slave_path[64];
+static atomic_int terminal_race_failures;
+static atomic_int terminal_sessions_done;
+
+static void *terminal_race_writer(void *argument) {
+    char chunk[TERMINAL_RACE_CHUNK];
+    memset(chunk, 'a' + (int)(intptr_t)argument, sizeof(chunk));
+    for (int round = 0; round < TERMINAL_RACE_ROUNDS; round++)
+        for (size_t written = 0; written < sizeof(chunk); ) {
+            ssize_t result = write(terminal_master, chunk + written, sizeof(chunk) - written);
+            if (result <= 0) { atomic_fetch_add(&terminal_race_failures, 1); return NULL; }
+            written += (size_t)result;
+        }
+    return NULL;
+}
+
+/* Raw mode: every byte the writers put into the master arrives once at the slave. */
+static void *terminal_race_reader(void *argument) {
+    int slave = (int)(intptr_t)argument;
+    long expected = (long)TERMINAL_RACE_WRITERS * TERMINAL_RACE_ROUNDS * TERMINAL_RACE_CHUNK, received = 0;
+    char buffer[256];
+    while (received < expected) {
+        ssize_t result = read(slave, buffer, sizeof(buffer));
+        if (result <= 0) { atomic_fetch_add(&terminal_race_failures, 1); break; }
+        received += result;
+    }
+    return NULL;
+}
+
+/* The window size flips while sessions come and go: SIGWINCH reaches whatever foreground group the terminal has. */
+static void *terminal_window_flipper(void *argument) {
+    for (int round = 0; atomic_load(&terminal_sessions_done) < TERMINAL_RACE_SESSIONS; round++) {
+        struct winsize size = { .ws_row = (unsigned short)(TERMINAL_WINDOW_ROWS + round % 2), .ws_col = TERMINAL_WINDOW_COLUMNS };
+        if (ioctl(terminal_master, TIOCSWINSZ, &size) < 0) atomic_fetch_add(&terminal_race_failures, 1);
+    }
+    return argument;
+}
+
+/* In the session leader: a background group's write with TOSTOP gets SIGTTOU and stops; the leader then kills it. */
+static int background_write_stopped(void) {
+    pid_t background = fork();
+    if (background == 0) {
+        sigset_t stop;
+        sigemptyset(&stop);
+        sigaddset(&stop, SIGTTOU);
+        sigprocmask(SIG_UNBLOCK, &stop, NULL);
+        signal(SIGTTOU, SIG_DFL);
+        setpgid(0, 0);
+        int slave = open(terminal_slave_path, O_RDWR | O_NOCTTY);
+        _exit(write(slave, "x", 1) == 1 ? 1 : 2);
+    }
+    setpgid(background, background);
+    int status = 0;
+    int stopped = waitpid(background, &status, WUNTRACED) == background && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU;
+    kill(background, SIGKILL);
+    waitpid(background, &status, 0);
+    return stopped;
+}
+
+/* A new session takes the slave as its controlling terminal, checks job control and hangs it up by exiting. */
+static int terminal_session_run(void) {
+    if (setsid() < 0) return 1;
+    int slave = open(terminal_slave_path, O_RDWR);
+    pid_t session = 0, foreground = 0;
+    if (slave < 0 || ioctl(slave, TIOCGSID, &session) < 0 || ioctl(slave, TIOCGPGRP, &foreground) < 0) return 2;
+    if (session != getpid() || foreground != getpid()) return 3;
+    return background_write_stopped() ? 0 : 4;
+}
+
+static void *terminal_session_starter(void *argument) {
+    for (int round = 0; round < TERMINAL_RACE_SESSIONS; round++) {
+        pid_t child = fork();
+        if (child == 0) _exit(terminal_session_run());
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            atomic_fetch_add(&terminal_race_failures, 1);
+        atomic_fetch_add(&terminal_sessions_done, 1);
+    }
+    return argument;
+}
+
+static int terminal_open_raw(int *slave) {
+    terminal_master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (terminal_master < 0 || grantpt(terminal_master) < 0 || unlockpt(terminal_master) < 0) return 0;
+    if (ptsname_r(terminal_master, terminal_slave_path, sizeof(terminal_slave_path)) != 0) return 0;
+    *slave = open(terminal_slave_path, O_RDWR | O_NOCTTY);
+    struct termios attributes;
+    if (*slave < 0 || tcgetattr(*slave, &attributes) < 0) return 0;
+    cfmakeraw(&attributes);
+    attributes.c_lflag |= TOSTOP;
+    return tcsetattr(*slave, TCSANOW, &attributes) == 0;
+}
+
+static void test_terminal_races(void) {
+    int slave = -1;
+    if (!terminal_open_raw(&slave)) { report("TERMINAL-RACES", 0, "pseudoterminal setup failed"); return; }
+    pthread_t writers[TERMINAL_RACE_WRITERS], reader, flipper, starter;
+    pthread_create(&reader, NULL, terminal_race_reader, (void *)(intptr_t)slave);
+    for (int index = 0; index < TERMINAL_RACE_WRITERS; index++) pthread_create(&writers[index], NULL, terminal_race_writer, (void *)(intptr_t)index);
+    pthread_create(&starter, NULL, terminal_session_starter, NULL);
+    pthread_create(&flipper, NULL, terminal_window_flipper, NULL);
+    for (int index = 0; index < TERMINAL_RACE_WRITERS; index++) pthread_join(writers[index], NULL);
+    pthread_join(reader, NULL);
+    pthread_join(starter, NULL);
+    pthread_join(flipper, NULL);
+    close(slave);
+    close(terminal_master);
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads write %d bytes each into one master while a reader takes them from the slave, "
+             "%d sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips; "
+             "%d failures", TERMINAL_RACE_WRITERS, TERMINAL_RACE_ROUNDS * TERMINAL_RACE_CHUNK, TERMINAL_RACE_SESSIONS,
+             atomic_load(&terminal_race_failures));
+    report("TERMINAL-RACES", !atomic_load(&terminal_race_failures), detail);
+}
+
+/* ── io_uring requests pending while every thread of the process exits at once ── */
+
+#define IO_URING_RACE_CHILDREN   16
+#define IO_URING_RACE_ENTRIES    8
+#define IO_URING_RACE_POLLS      4
+
+/* One ring per thread, with polls on a pipe nobody writes: exit_group must cancel them all. */
+static int io_uring_polls_pending(int pipe_read_end) {
+    struct io_uring_params parameters = { 0 };
+    int ring = (int)syscall(__NR_io_uring_setup, IO_URING_RACE_ENTRIES, &parameters);
+    if (ring < 0) return 0;
+    size_t submission_size = parameters.sq_off.array + parameters.sq_entries * sizeof(uint32_t);
+    uint8_t *shared = mmap(NULL, submission_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQ_RING);
+    struct io_uring_sqe *entries = mmap(NULL, parameters.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQES);
+    if (shared == MAP_FAILED || entries == MAP_FAILED) return 0;
+    uint32_t *tail = (uint32_t *)(shared + parameters.sq_off.tail), *array = (uint32_t *)(shared + parameters.sq_off.array);
+    uint32_t mask = *(uint32_t *)(shared + parameters.sq_off.ring_mask);
+    for (int index = 0; index < IO_URING_RACE_POLLS; index++) {
+        uint32_t slot = (*tail + (uint32_t)index) & mask;
+        entries[slot] = (struct io_uring_sqe){ .opcode = IORING_OP_POLL_ADD, .fd = pipe_read_end, .poll32_events = POLLIN,
+                                               .user_data = (uint64_t)index };
+        array[slot] = slot;
+    }
+    __atomic_store_n(tail, *tail + IO_URING_RACE_POLLS, __ATOMIC_RELEASE);
+    return syscall(__NR_io_uring_enter, ring, IO_URING_RACE_POLLS, 0, 0, NULL, 0) == IO_URING_RACE_POLLS;
+}
+
+static int io_uring_race_pipe[2];
+static atomic_int io_uring_race_armed, io_uring_race_tried;
+
+static void *io_uring_race_thread(void *argument) {
+    if (io_uring_polls_pending(io_uring_race_pipe[0])) atomic_fetch_add(&io_uring_race_armed, 1);
+    atomic_fetch_add(&io_uring_race_tried, 1);
+    for (;;) pause();
+    return argument;
+}
+
+/* The child's main thread calls exit_group once every thread has its polls queued. */
+static int io_uring_exit_child(void) {
+    if (pipe(io_uring_race_pipe) < 0) return 1;
+    pthread_t threads[WORKER_COUNT - 1];
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&threads[index], NULL, io_uring_race_thread, NULL);
+    int armed = io_uring_polls_pending(io_uring_race_pipe[0]);
+    while (atomic_load(&io_uring_race_tried) < WORKER_COUNT - 1) sched_yield();
+    return armed && atomic_load(&io_uring_race_armed) == WORKER_COUNT - 1 ? 0 : 2;
+}
+
+static void test_io_uring_exit_races(void) {
+    int clean = 0;
+    for (int child_index = 0; child_index < IO_URING_RACE_CHILDREN; child_index++) {
+        pid_t child = fork();
+        if (child == 0) _exit(io_uring_exit_child());
+        int status = 0;
+        clean += child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d children with %d threads each queue %d polls per thread on their own ring and exit; "
+             "%d exited cleanly", IO_URING_RACE_CHILDREN, WORKER_COUNT, IO_URING_RACE_POLLS, clean);
+    report("IOURING-EXIT-RACES", clean == IO_URING_RACE_CHILDREN, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1796,6 +2092,9 @@ int main(int argc, char **argv) {
     test_signal_races();
     test_uts_races();
     test_cgroup_races();
+    test_process_races();
+    test_terminal_races();
+    test_io_uring_exit_races();
     test_affinity();
     test_nice();
     test_sleep();

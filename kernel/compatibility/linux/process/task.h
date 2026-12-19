@@ -60,7 +60,8 @@ typedef struct linux_process {
     int32_t                 process_group;
     int32_t                 session;
     int                     zombie;
-    int                     reap_pending;      /* nobody waits for the zombie: its exiting thread reaps it, so wait4 skips it */
+    int                     exit_notified;     /* the zombie's parent was notified: wait4 may collect it (its teardown is over) */
+    int                     reap_pending;      /* claimed by a wait4, or nobody waits and its exiting thread reaps it: wait4 skips it */
     struct linux_process   *reap_next;         /* on the exiting thread's list of zombies to reap */
     int32_t                 wait_status;       /* encoded like the status word of wait4 */
     int                     exit_signal;       /* sent to the parent on exit, 0 = none */
@@ -186,9 +187,10 @@ credentials_t   *linux_thread_credentials_swap(linux_thread_t *thread, credentia
 int              linux_may_signal(linux_process_t *target);
 
 /* Process creation and teardown (task.c) */
+/* A new process that inherits from parent (the creator); NULL parent makes the first process. */
 linux_process_t *linux_process_create(linux_process_t *parent);
-/* Makes a set-up process visible: PID lookup, the process table and its parent's children (all under the process lock). */
-void             linux_process_publish(linux_process_t *process);
+/* Makes a set-up process visible under the process lock; share_parent (CLONE_PARENT) links it to its creator's parent. */
+void             linux_process_publish(linux_process_t *process, int share_parent);
 /* Frees a process nobody can find any more; process_lock_release calls it outside the lock. */
 void             linux_process_destroy(linux_process_t *process);
 /* Takes a credentials reference and the creator's signal mask; NULL also when the creator's process exits or execs. */
@@ -232,7 +234,7 @@ void             signal_send_all_processes(int signal);
 void             signal_send_group(int32_t group, int signal);
 /* POSIX orphaned process group: no member has a parent in another group of the same session. */
 int              signal_group_orphaned(int32_t group, int32_t session);
-/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session). */
+/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session); process lock. */
 int              linux_process_group_in_session(int32_t group, int32_t session);
 /* CLOSE_RANGE_UNSHARE and unshare(CLONE_FILES): a descriptor table shared with another process becomes a private copy. */
 int              linux_files_unshare(void);

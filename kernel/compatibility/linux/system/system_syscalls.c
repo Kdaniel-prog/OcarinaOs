@@ -1,4 +1,6 @@
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
+#include "sched/kernel_lock.h"
 #include "mm/physical/pmm.h"
 #include "vfs/pseudo_filesystems/devfs/devfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
@@ -86,22 +88,47 @@ static int prlimit_permitted(linux_process_t *target) {
     return same_ids || credentials_capable(caller, CAP_SYS_RESOURCE);
 }
 
-/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), permission (EPERM), check it (EINVAL), store the old one. */
-static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
-    struct rlimit requested;
-    if (new_limit && copy_from_user(&requested, new_limit, sizeof(requested)) < 0) return -EFAULT;
-    linux_process_t *process = pid ? linux_process_find((int32_t)pid) : linux_current_process();
+typedef struct limit_change {
+    uint64_t       resource;
+    struct rlimit  requested, previous;
+    int            store;        /* a new limit was given */
+} limit_change_t;
+
+/* Under the process lock, which guards the limits and keeps the found process valid; the errors come in Linux order. */
+static int64_t limit_exchange(linux_process_t *process, limit_change_t *change) {
     if (!process) return -ESRCH;
     if (!prlimit_permitted(process)) return -EPERM;
-    if (resource >= RLIM_NLIMITS) return -EINVAL;
-    struct rlimit previous = process->resource_limits[resource];
-    if (new_limit) {
-        int64_t result = resource_limit_check(process, resource, &requested);
-        if (result < 0) return result;
-        process->resource_limits[resource] = requested;
-        linux_process_apply_memory_limits(process);
+    if (change->resource >= RLIM_NLIMITS) return -EINVAL;
+    change->previous = process->resource_limits[change->resource];
+    if (!change->store) return 0;
+    int64_t result = resource_limit_check(process, change->resource, &change->requested);
+    if (result == 0) process->resource_limits[change->resource] = change->requested;
+    return result;
+}
+
+/* Another process's address space may be replaced by its execve, which runs under the kernel lock. */
+static void memory_limits_apply(linux_process_t *process) {
+    int other = process != linux_current_process();
+    if (other) kernel_lock_acquire();
+    linux_process_apply_memory_limits(process);
+    if (other) kernel_lock_release();
+}
+
+/* Linux order: copy the new limit (EFAULT), find the process (ESRCH), permission (EPERM), check it (EINVAL), store the old one. */
+static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
+    limit_change_t change = { .resource = resource, .store = new_limit != 0 };
+    if (new_limit && copy_from_user(&change.requested, new_limit, sizeof(change.requested)) < 0) return -EFAULT;
+    process_lock_acquire();
+    linux_process_t *process = pid ? linux_process_find((int32_t)pid) : linux_current_process();
+    int64_t result = limit_exchange(process, &change);
+    if (result == 0 && change.store) linux_process_hold(process);
+    process_lock_release();
+    if (result < 0) return result;
+    if (change.store) {
+        memory_limits_apply(process);
+        linux_process_put(process);
     }
-    return old_limit ? copy_to_user(old_limit, &previous, sizeof(previous)) : 0;
+    return old_limit ? copy_to_user(old_limit, &change.previous, sizeof(change.previous)) : 0;
 }
 
 static int64_t sys_getrlimit(uint64_t resource, uint64_t limit) { return sys_prlimit64(0, resource, 0, limit); }

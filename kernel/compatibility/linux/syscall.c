@@ -50,7 +50,10 @@ static const uint16_t lock_free_syscalls[] = {
     46,  /* sendmsg */
     47,  /* recvmsg */
     56,  /* clone */
+    57,  /* fork */
+    58,  /* vfork */
     60,  /* exit */
+    61,  /* wait4 */
     62,  /* kill */
     63,  /* uname */
     79,  /* getcwd */
@@ -58,20 +61,41 @@ static const uint16_t lock_free_syscalls[] = {
     89,  /* readlink */
     95,  /* umask */
     96,  /* gettimeofday */
+    97,  /* getrlimit */
+    98,  /* getrusage */
+    100, /* times */
     102, /* getuid */
     104, /* getgid */
+    105, /* setuid */
+    106, /* setgid */
     107, /* geteuid */
     108, /* getegid */
+    109, /* setpgid */
+    110, /* getppid */
     111, /* getpgrp */
+    112, /* setsid */
+    113, /* setreuid */
+    114, /* setregid */
     115, /* getgroups */
+    116, /* setgroups */
+    117, /* setresuid */
     118, /* getresuid */
+    119, /* setresgid */
     120, /* getresgid */
+    121, /* getpgid */
+    122, /* setfsuid */
+    123, /* setfsgid */
+    124, /* getsid */
+    125, /* capget */
+    126, /* capset */
     127, /* rt_sigpending */
     128, /* rt_sigtimedwait */
     129, /* rt_sigqueueinfo */
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
+    157, /* prctl */
     158, /* arch_prctl */
+    160, /* setrlimit */
     170, /* sethostname */
     171, /* setdomainname */
     186, /* gettid */
@@ -83,8 +107,10 @@ static const uint16_t lock_free_syscalls[] = {
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
+    231, /* exit_group */
     232, /* epoll_wait */
     234, /* tgkill */
+    247, /* waitid */
     257, /* openat */
     262, /* newfstatat */
     267, /* readlinkat */
@@ -101,6 +127,7 @@ static const uint16_t lock_free_syscalls[] = {
     293, /* pipe2 */
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
+    302, /* prlimit64 */
     307, /* sendmmsg */
     308, /* setns */
     309, /* getcpu */
