@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential g++ nasm xorriso mtools \
+            libwayland-dev wayland-protocols libpixman-1-dev libxkbcommon-dev libfreetype-dev \
+            qemu-system-x86 curl unzip xz-utils python3
+      - name: Build with zero warnings
+        run: |
+          make -j"$(nproc)" 2>&1 | tee build.log
+          if grep -E 'warning:' build.log; then echo "::error::the build has warnings"; exit 1; fi
+      - name: Build the ISO
+        run: make iso
+      - name: BIOS boot reaches userspace
+        run: |
+          timeout 120 qemu-system-x86_64 -cdrom ocarina.iso -m 512M -serial file:serial.log \
+            -display none -no-reboot || true
+          grep -a 'Hello from Linux/Windows/macOS userspace!' serial.log
+      - name: Upload the serial log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-log
+          path: serial.log
+          if-no-files-found: ignore
+
+  sign-off:
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != github.repository_owner
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Every commit has a Signed-off-by line
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for commit in $(git rev-list "$BASE..$HEAD"); do
+            if ! git log -1 --format=%B "$commit" | grep -q '^Signed-off-by: '; then
+              echo "::error::commit $commit has no Signed-off-by line (use git commit -s)"
+              missing=1
+            fi
+          done
+          exit $missing

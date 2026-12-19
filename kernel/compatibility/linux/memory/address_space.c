@@ -17,6 +17,7 @@
 #define PTE_MEMORY_TYPE_BITS (VMM_WRITE_THROUGH | VMM_CACHE_DISABLE | VMM_PAT_SMALL)   /* a device page's PAT entry, kept by mprotect */
 #define PAGE_TABLE_SPAN     (VMM_ENTRIES_PER_TABLE * USER_PAGE_SIZE)
 #define HIGH_WATER_SAMPLE_BYTES (1ULL << 20)   /* releases of this size or more record the peak resident set first */
+#define BRK_LIMIT               (1ULL << 30)   /* the heap grows at most this far past its start */
 #define GATHER_PAGE_BATCH   32             /* pages freed per TLB shootdown; 256 bytes of stack */
 
 static slab_cache_t region_cache = SLAB_CACHE(memory_region_t);
@@ -227,15 +228,20 @@ static int limits_allow(const address_space_t *space, const memory_region_t *sha
 }
 
 /* A shared file region that may write counts in vnode->writable_mappings, which F_SEAL_WRITE needs at 0 (Linux i_mmap_writable). */
+static int region_counts_writable(const memory_region_t *region) {
+    return region->kind == REGION_FILE_SHARED && !region->write_denied;
+}
+
+/* A copy of a counted region, or a new one while address_space_map holds a claim: the count is positive already. */
 static void region_vnode_take(memory_region_t *region) {
     if (!region->vnode) return;
     vnode_retain(region->vnode);
-    if (region->kind == REGION_FILE_SHARED && !region->write_denied) region->vnode->writable_mappings++;
+    if (region_counts_writable(region)) __atomic_add_fetch(&region->vnode->writable_mappings, 1, __ATOMIC_RELAXED);
 }
 
 static void region_vnode_drop(memory_region_t *region) {
     if (!region->vnode) return;
-    if (region->kind == REGION_FILE_SHARED && !region->write_denied) region->vnode->writable_mappings--;
+    if (region_counts_writable(region)) vnode_writable_mapping_release(region->vnode);
     vnode_release(region->vnode);
 }
 
@@ -688,6 +694,21 @@ void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
     swapped_pages_write(&context);   /* may sleep on the disk; the swap cache holds the pages meanwhile */
 }
 
+/* The file of the next written-back region from *cursor, referenced; the tree may change while a sync sleeps. */
+static vnode_t *written_back_vnode_next(address_space_t *space, uint64_t *cursor, uint64_t end) {
+    shared_acquire(space, 0);
+    memory_region_t *region = region_first_ending_above(space, *cursor);
+    while (region && region->range.start < end && !region_writes_back(region)) region = region_next(region);
+    vnode_t *vnode = NULL;
+    if (region && region->range.start < end) {
+        vnode = region->vnode;
+        vnode_retain(vnode);
+        *cursor = region->range.end;
+    }
+    read_write_lock_read_release(&space->lock);
+    return vnode;
+}
+
 /* msync: the dirty bits of shared file pages go to the page cache; synchronous also writes those files back. */
 int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous) {
     exclusive_begin(space);
@@ -706,13 +727,9 @@ int address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int
     gather_flush(&gather);
     exclusive_end(space);
     if (covered < end) result = -ENOMEM;
-    for (uint64_t cursor = start; synchronous && cursor < end; ) {   /* the region tree may change while a sync sleeps */
-        region = region_first_ending_above(space, cursor);
-        while (region && region->range.start < end && !region_writes_back(region)) region = region_next(region);
-        if (!region || region->range.start >= end) break;
-        vnode_t *vnode = region->vnode;
-        cursor = region->range.end;
-        vnode_retain(vnode);
+    for (uint64_t cursor = start; synchronous && cursor < end; ) {
+        vnode_t *vnode = written_back_vnode_next(space, &cursor, end);
+        if (!vnode) break;
         int sync_result = vfs_sync(vnode);
         vnode_release(vnode);
         if (sync_result < 0 && result == 0) result = sync_result;
@@ -1015,7 +1032,9 @@ static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out
         return 0;
     }
     if (region->kind == REGION_FILE_SHARED && operations && operations->page) {
+        int kernel = vfs_operation_begin(region->vnode);
         uint64_t physical = operations->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
+        vfs_operation_end(kernel);
         if (!physical) return -ENOMEM;
         *physical_out = physical & VMM_ADDRESS_MASK;
         *software_bits |= physical & PTE_MEMORY_TYPE_BITS;
@@ -1024,7 +1043,9 @@ static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out
     uint64_t file_position = region->file_offset + offset;
     if (region->kind == REGION_FILE_PRIVATE && !fault->write && operations && operations->read_page &&
         offset + USER_PAGE_SIZE <= region->file_bytes && !(file_position & (USER_PAGE_SIZE - 1))) {
+        int kernel = vfs_operation_begin(region->vnode);
         uint64_t physical = operations->read_page(region->vnode, file_position / USER_PAGE_SIZE);
+        vfs_operation_end(kernel);
         if (physical) {
             *physical_out = physical;
             *software_bits = PTE_COPY_ON_WRITE | (pmm_page_references(physical) ? VMM_OWNED_PAGE : 0);
@@ -1374,9 +1395,37 @@ int address_space_lock_all(address_space_t *space, lock_mode_t mode, int current
     return result;
 }
 
+/* The claim keeps F_SEAL_WRITE out until the new region holds its own count (Linux mmap_region). */
 int64_t address_space_map(address_space_t *space, const region_request_t *request) {
+    int writable = request->vnode && request->kind == REGION_FILE_SHARED && !request->write_denied;
+    if (writable && !vnode_writable_mapping_claim(request->vnode)) return -EPERM;
     exclusive_begin(space);
     int64_t result = map_held(space, request);
+    exclusive_end(space);
+    if (writable) vnode_writable_mapping_release(request->vnode);
+    return result;
+}
+
+static uint64_t break_set_held(address_space_t *space, uint64_t requested) {
+    if (requested < space->brk_start || requested > space->brk_start + BRK_LIMIT) return space->brk_end;
+    uint64_t old_top = page_up(space->brk_end);
+    uint64_t new_top = page_up(requested);
+    if (new_top > old_top) {
+        region_request_t request = {
+            .address = old_top, .length = new_top - old_top, .protection = PROT_READ | PROT_WRITE,
+            .kind = REGION_ANONYMOUS, .fixed = 1, .no_replace = 1,
+        };
+        if (map_held(space, &request) < 0) return space->brk_end;
+    } else if (new_top < old_top) {
+        unmap_held(space, new_top, old_top - new_top);
+    }
+    space->brk_end = requested;
+    return requested;
+}
+
+uint64_t address_space_set_break(address_space_t *space, uint64_t requested) {
+    exclusive_begin(space);
+    uint64_t result = break_set_held(space, requested);
     exclusive_end(space);
     return result;
 }

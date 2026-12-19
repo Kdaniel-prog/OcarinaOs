@@ -2,6 +2,7 @@
 #include "socket.h"
 #include "net/core/network_interface.h"
 #include "net/core/network_lock.h"
+#include "mm/heap/heap.h"
 #include <stddef.h>
 
 /* linux/sockios.h */
@@ -48,31 +49,38 @@ static uint8_t classful_prefix(ip4_t address) {
     return (host >> 31) == 0 ? 8 : (host >> 30) == 2 ? 16 : 24;
 }
 
-static int64_t interface_configuration_fill(const struct interface_configuration *configuration, int32_t *used) {
+/* Under the network lock: fills at most capacity records and returns how many interfaces have an address. */
+static uint32_t address_records_collect(struct interface_request *records, uint32_t capacity) {
+    uint32_t found = 0;
     for (int position = 0; position < network_interface_count(); position++) {
-        network_interface_t *interface = network_interface_at(position);
+        const network_interface_t *interface = network_interface_at(position);
         if (!interface->has_address) continue;
-        if (configuration->buffer) {
-            if (*used + (int32_t)sizeof(struct interface_request) > configuration->length) break;
-            struct interface_request request;
-            memory_set(&request, 0, sizeof(request));
-            memory_copy(request.name, interface->name, NETWORK_INTERFACE_NAME_LENGTH);
-            write_address(&request, interface->ipv4.address);
-            if (copy_to_user(configuration->buffer + (uint64_t)*used, &request, sizeof(request)) < 0) return -EFAULT;
+        if (found < capacity) {
+            memory_set(&records[found], 0, sizeof(records[found]));
+            memory_copy(records[found].name, interface->name, NETWORK_INTERFACE_NAME_LENGTH);
+            write_address(&records[found], interface->ipv4.address);
         }
-        *used += (int32_t)sizeof(struct interface_request);
+        found++;
     }
-    return 0;
+    return found;
 }
 
+/* The records reach user memory after the network lock: a fault takes the address-space lock, which ranks before it. */
 static int64_t interface_configuration(uint64_t argument) {
     struct interface_configuration configuration;
     if (copy_from_user(&configuration, argument, sizeof(configuration)) < 0) return -EFAULT;
-    int32_t used = 0;
+    uint32_t capacity = configuration.buffer && configuration.length > 0 ? (uint32_t)configuration.length / sizeof(struct interface_request) : 0;
     network_lock_acquire();
-    int64_t result = interface_configuration_fill(&configuration, &used);
+    if (capacity > (uint32_t)network_interface_count()) capacity = (uint32_t)network_interface_count();
+    struct interface_request *records = capacity ? kmalloc(capacity * sizeof(struct interface_request)) : NULL;
+    uint32_t found = capacity && !records ? 0 : address_records_collect(records, capacity);
     network_lock_release();
+    if (capacity && !records) return -ENOMEM;
+    uint32_t copied = found < capacity ? found : capacity;
+    int64_t result = copied && copy_to_user(configuration.buffer, records, copied * sizeof(struct interface_request)) < 0 ? -EFAULT : 0;
+    kfree(records);
     if (result < 0) return result;
+    int32_t used = (int32_t)((configuration.buffer ? copied : found) * sizeof(struct interface_request));
     return put_user(used, argument + offsetof(struct interface_configuration, length));
 }
 

@@ -1,5 +1,6 @@
 /* kernel/compatibility/linux/cgroup/controllers/cgroup_cpuset.c — the cgroup v2 cpuset controller: cpuset.cpus, cpuset.mems, their effective values and partitions; see docs/kernel/scheduler.md ("cpuset"). */
 #include "compatibility/linux/cgroup/cgroup_internal.h"
+#include "compatibility/linux/process/process_lock.h"
 
 #define ALL_CPUS         UINT64_MAX
 #define CPU_COUNT_LIMIT  64
@@ -94,8 +95,10 @@ static void subtree_recompute(cgroup_t *parent) {
 }
 
 void cgroup_cpuset_apply_process(const linux_process_t *process) {
+    process_lock_acquire();
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
         if (thread->state != THREAD_DEAD) sched_set_cpuset(thread, process->cgroup->cpuset.effective_cpus);
+    process_lock_release();
 }
 
 void cgroup_cpuset_initialize(cgroup_t *root) { root->cpuset.available_cpus = root->cpuset.effective_cpus = ALL_CPUS; }

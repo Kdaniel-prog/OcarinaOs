@@ -1,6 +1,8 @@
 #include "task.h"
+#include "process_lock.h"
 #include "hal/cpu/msr.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "mm/physical/pmm.h"
 #include "mm/heap/heap.h"
 #include "compatibility/linux/loader/elf_loader.h"
@@ -56,7 +58,10 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     child->process->pagemap = child->address_space->pagemap;
     if (flags & CLONE_FILES) { child->files = parent->files; fd_table_retain(child->files); }
     else child->files = fd_table_copy(parent->files);
-    if (flags & CLONE_SIGHAND) { child->signal_handlers = parent->signal_handlers; child->signal_handlers->reference_count++; }
+    if (flags & CLONE_SIGHAND) {
+        child->signal_handlers = parent->signal_handlers;
+        __atomic_add_fetch(&child->signal_handlers->reference_count, 1, __ATOMIC_RELAXED);
+    }
     else child->signal_handlers = signal_handlers_copy(parent->signal_handlers);
     if (!child->files || !child->signal_handlers) return -ENOMEM;
     if (flags & CLONE_CLEAR_SIGHAND) signal_reset_on_exec(child);
@@ -75,17 +80,45 @@ typedef struct clone_request {
 /* The new process starts in the caller's cgroup, or in the one CLONE_INTO_CGROUP names; CLONE_NEWCGROUP makes that cgroup its namespace root. */
 static linux_process_t *child_process_create(linux_process_t *parent, const clone_request_t *request, int64_t *error) {
     uint64_t flags = request->flags;
-    linux_process_t *target = linux_process_create((flags & CLONE_PARENT) && parent->parent ? parent->parent : parent);
+    linux_process_t *target = linux_process_create(parent);
     if (!target) { *error = -ENOMEM; return NULL; }
     cgroup_process_create(target, parent);
     *error = (flags & CLONE_INTO_CGROUP) ? cgroup_process_clone_into(target, request->cgroup, 0) : 0;
     if (*error == 0 && (flags & CLONE_NEWCGROUP)) *error = cgroup_namespace_unshare(target);
     if (*error == 0 && setup_child_process(parent, target, flags) < 0) *error = -ENOMEM;
     if (*error == 0 && (flags & NAMESPACE_CLONE_FLAGS)) *error = namespace_unshare(target, flags);
-    if (*error == 0) return target;
+    if (*error == 0) {
+        linux_process_publish(target, (flags & CLONE_PARENT) != 0);
+        return target;
+    }
     linux_process_release(target);
     return NULL;
 }
+
+/* The copy still runs under the kernel lock: the address-space copy allocates with reclaim, chdir changes the cwd under it. */
+static linux_process_t *child_process_create_locked(linux_process_t *parent, const clone_request_t *request, int64_t *error) {
+    kernel_lock_acquire();
+    linux_process_t *child = child_process_create(parent, request, error);
+    kernel_lock_release();
+    return child;
+}
+
+/* A child that never ran: its copied address space goes down under the kernel lock, like the copy. */
+static void child_process_discard(linux_process_t *child) {
+    kernel_lock_acquire();
+    linux_process_release(child);
+    kernel_lock_release();
+}
+
+/* CLONE_CHILD_SETTID writes into the child's space, which may fault pages in with reclaim (the kernel lock). */
+static void child_tid_store(address_space_t *space, uint64_t address, int32_t tid) {
+    if (!user_range_valid(address, sizeof(int32_t))) return;
+    kernel_lock_acquire();
+    address_space_write(space, address, &tid, sizeof(tid));
+    kernel_lock_release();
+}
+
+static int vfork_released(void *process) { return ((const linux_process_t *)process)->vfork_done; }
 
 static int64_t do_clone(const clone_request_t *request) {
     uint64_t flags = request->flags, stack = request->stack, tls = request->tls;
@@ -107,40 +140,38 @@ static int64_t do_clone(const clone_request_t *request) {
     int64_t error = 0;
     if ((flags & (CLONE_THREAD | CLONE_INTO_CGROUP)) == (CLONE_THREAD | CLONE_INTO_CGROUP))
         error = cgroup_process_clone_into(parent, request->cgroup, 1);
-    else if (!(flags & CLONE_THREAD) && !(target = child_process_create(parent, request, &error)))
+    else if (!(flags & CLONE_THREAD) && !(target = child_process_create_locked(parent, request, &error)))
         return error;
     if (error < 0) return error;
     if ((error = cgroup_task_charge(target)) < 0) {
-        if (target != parent) linux_process_release(target);
+        if (target != parent) child_process_discard(target);
         return error;
     }
 
     trap_frame_t frame = *linux_current_frame();
     frame.rax = 0;
     if (stack) frame.rsp = stack;
-    linux_thread_t *child = linux_thread_create(target, &frame, self->credentials);
+    linux_thread_t *child = linux_thread_create(target, &frame, self->credentials, self);
     if (!child) {
         cgroup_task_uncharge(target);
-        if (target != parent) linux_process_release(target);
-        return -ENOMEM;
+        if (target != parent) child_process_discard(target);
+        return self->killed || parent->group_exiting ? -EINTR : -ENOMEM;
     }
     thread_t *thread = child->thread;
     __asm__ volatile ("fxsave (%0)" :: "r"(thread->fpu_state) : "memory");
     thread->fs_base = (flags & CLONE_SETTLS) ? tls : sched_current()->fs_base;
     thread->gs_base = sched_current()->gs_base;
-    child->blocked_signals = self->blocked_signals;
     child->no_new_privileges = self->no_new_privileges;
     child->alternate_stack = (flags & CLONE_VM) && !(flags & CLONE_VFORK) ? (stack_t){ .ss_flags = SS_DISABLE }
                                                                          : self->alternate_stack;
     int32_t tid = (int32_t)thread->tid;
     if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = request->child_tid;
     if (flags & CLONE_PARENT_SETTID) put_user(tid, request->parent_tid);   /* Linux ignores a fault here too */
-    if ((flags & CLONE_CHILD_SETTID) && user_range_valid(request->child_tid, sizeof(int32_t)))
-        address_space_write(target->address_space, request->child_tid, &tid, sizeof(tid));
+    if (flags & CLONE_CHILD_SETTID) child_tid_store(target->address_space, request->child_tid, tid);
 
     sched_add_thread(thread);
     while ((flags & CLONE_VFORK) && !target->vfork_done)
-        if (linux_wait_queue_sleep_killable(&target->vfork_waiters) == WAIT_INTERRUPTED) break;
+        if (linux_wait_queue_sleep_killable(&target->vfork_waiters, vfork_released, target) == WAIT_INTERRUPTED) break;
     return tid;
 }
 
@@ -276,6 +307,7 @@ static int64_t sys_exit_group(uint64_t code) { linux_group_exit(WAIT_STATUS_EXIT
 /* ── wait4 / waitid ──────────────────────────────────────────────────── */
 
 static int child_matches(const linux_process_t *self, const linux_process_t *child, int64_t pid) {
+    if (child->reap_pending) return 0;
     if (pid > 0)   return linux_pid(child) == pid;
     if (pid == 0)  return child->process_group == self->process_group;
     if (pid < -1)  return child->process_group == -pid;
@@ -284,35 +316,29 @@ static int child_matches(const linux_process_t *self, const linux_process_t *chi
 
 typedef enum { WAIT_EVENT_NONE, WAIT_EVENT_EXITED, WAIT_EVENT_STOPPED, WAIT_EVENT_CONTINUED } wait_event_t;
 
+/* What a wait collected, copied under the process lock: once it is dropped a child that is not claimed may be reaped by another parent. */
 typedef struct child_report {
-    linux_process_t *child;
+    linux_process_t *claimed;      /* a zombie this wait reaps, held back from every other waiter */
     wait_event_t     event;
+    int32_t          pid;
+    int32_t          status;       /* the wait4 status word */
+    uint32_t         uid;
+    int              stop_signal;
+    struct rusage    usage;
 } child_report_t;
 
 /* What a wait with options can collect from child: its exit, an unreported stop (WUNTRACED) or continue (WCONTINUED). */
 static wait_event_t child_event(const linux_process_t *child, uint64_t options) {
-    if (child->zombie) return options & WEXITED ? WAIT_EVENT_EXITED : WAIT_EVENT_NONE;
+    if (child->zombie) return (options & WEXITED) && child->exit_notified ? WAIT_EVENT_EXITED : WAIT_EVENT_NONE;
     if (child->stop_unreported && (options & WUNTRACED)) return WAIT_EVENT_STOPPED;
     if (child->continue_unreported && (options & WCONTINUED)) return WAIT_EVENT_CONTINUED;
     return WAIT_EVENT_NONE;
 }
 
-/* The first matching child with something to collect; -ECHILD when none matches, 1 when some match but none is ready. */
-static int find_child_event(linux_process_t *self, int64_t pid, uint64_t options, child_report_t *report) {
-    int matched = 0;
-    for (linux_process_t *child = self->first_child; child; child = child->next_sibling) {
-        if (!child_matches(self, child, pid)) continue;
-        matched = 1;
-        wait_event_t event = child_event(child, options);
-        if (event != WAIT_EVENT_NONE) { *report = (child_report_t){ child, event }; return 0; }
-    }
-    return matched ? 1 : -ECHILD;
-}
-
 /* The wait(2) status word of a stop is signal << 8 | 0x7f, of a continue 0xffff. */
-static int32_t report_status(const child_report_t *report) {
-    if (report->event == WAIT_EVENT_STOPPED) return (report->child->stop_signal << 8) | WAIT_STATUS_STOPPED_MARK;
-    return report->event == WAIT_EVENT_CONTINUED ? WAIT_STATUS_CONTINUED : report->child->wait_status;
+static int32_t event_status(const linux_process_t *child, wait_event_t event) {
+    if (event == WAIT_EVENT_STOPPED) return (child->stop_signal << 8) | WAIT_STATUS_STOPPED_MARK;
+    return event == WAIT_EVENT_CONTINUED ? WAIT_STATUS_CONTINUED : child->wait_status;
 }
 
 /* ── Resource usage ──────────────────────────────────────────────────── */
@@ -333,7 +359,7 @@ static void rusage_fill(struct rusage *usage, const accounting_totals_t *totals,
     usage->ru_nivcsw = (int64_t)totals->involuntary_switches;
 }
 
-/* What wait4 reports for a reaped child: its own totals and those of its reaped children. */
+/* Under the process lock (the thread list and the address space): the child's own totals and those of its reaped children. */
 static void child_rusage(linux_process_t *child, struct rusage *usage) {
     accounting_totals_t totals;
     accounting_process(child, &totals);
@@ -342,52 +368,96 @@ static void child_rusage(linux_process_t *child, struct rusage *usage) {
     rusage_fill(usage, &totals, peak > child->children_peak_resident_pages ? peak : child->children_peak_resident_pages);
 }
 
-static int64_t wait_for_child(int64_t pid, uint64_t options, child_report_t *report) {
-    linux_process_t *self = linux_current_process();
-    for (;;) {
-        int found = find_child_event(self, pid, options, report);
-        if (found <= 0) return found;
-        if (options & WNOHANG) { *report = (child_report_t){ NULL, WAIT_EVENT_NONE }; return 0; }
-        if (linux_wait_queue_sleep(&self->child_events, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+typedef struct child_search {
+    linux_process_t *self;
+    int64_t          pid;
+    uint64_t         options;      /* WNOWAIT leaves the event for the next wait */
+    int              wants_usage;  /* wait4 reports the child's resource usage */
+    child_report_t  *report;
+    int              found;
+} child_search_t;
+
+static void report_fill(const child_search_t *search, linux_process_t *child, wait_event_t event) {
+    child_report_t *report = search->report;
+    *report = (child_report_t){ .event = event, .pid = linux_pid(child), .status = event_status(child, event),
+                                .stop_signal = child->stop_signal };
+    const credentials_t *credentials = event == WAIT_EVENT_EXITED ? NULL : linux_process_credentials(child);
+    report->uid = credentials ? credentials->uid : child->exit_uid;
+    if (search->wants_usage) child_rusage(child, &report->usage);
+}
+
+/* The event is consumed under the same hold: a stop or continue is not reported again, a zombie is claimed for this wait. */
+static void event_consume(const child_search_t *search, linux_process_t *child, wait_event_t event) {
+    if (search->options & WNOWAIT) return;
+    if (event == WAIT_EVENT_STOPPED) child->stop_unreported = 0;
+    else if (event == WAIT_EVENT_CONTINUED) child->continue_unreported = 0;
+    else {
+        child->reap_pending = 1;
+        accounting_child_reaped(search->self, child);
+        search->report->claimed = child;
     }
 }
 
-/* The event is consumed: a zombie is reaped, a stop or continue is not reported again. */
-static void report_consume(const child_report_t *report) {
-    if (report->event == WAIT_EVENT_STOPPED) {
-        report->child->stop_unreported = 0;
-    } else if (report->event == WAIT_EVENT_CONTINUED) {
-        report->child->continue_unreported = 0;
-    } else {
-        accounting_child_reaped(linux_current_process(), report->child);
-        linux_process_release(report->child);
+/* The first matching child with something to collect; -ECHILD when none matches, 1 when some match but none is ready. */
+static int find_child_event(const child_search_t *search) {
+    int matched = 0, found = 0;
+    process_lock_acquire();
+    for (linux_process_t *child = search->self->first_child; child && !found; child = child->next_sibling) {
+        if (!child_matches(search->self, child, search->pid)) continue;
+        matched = 1;
+        wait_event_t event = child_event(child, search->options);
+        if (event == WAIT_EVENT_NONE) continue;
+        report_fill(search, child, event);
+        event_consume(search, child, event);
+        found = 1;
     }
+    process_lock_release();
+    return found ? 0 : matched ? 1 : -ECHILD;
+}
+
+/* Checked again once the waiter is queued, so a stop or continue that a lock-free kill reports meanwhile is not lost. */
+static int child_search_ready(void *context) {
+    child_search_t *search = context;
+    search->found = find_child_event(search);
+    return search->found <= 0;
+}
+
+static int64_t wait_for_child(child_search_t *search) {
+    for (;;) {
+        if (child_search_ready(search)) return search->found;
+        if (search->options & WNOHANG) { search->report->event = WAIT_EVENT_NONE; return 0; }
+        int result = linux_wait_queue_sleep_unless(&search->self->child_events, 0, child_search_ready, search);
+        if (search->found <= 0) return search->found;
+        if (result == WAIT_INTERRUPTED) return -ERESTARTSYS;
+    }
+}
+
+/* The claimed zombie is reaped after the search, outside the process lock. */
+static void report_finish(const child_report_t *report) {
+    if (report->claimed) linux_process_release(report->claimed);
 }
 
 static int64_t sys_wait4(int32_t pid, uint64_t status_address, uint64_t options, uint64_t usage_address) {
     if (options & ~(uint64_t)(WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE)) return -EINVAL;
     child_report_t report;
-    int64_t result = wait_for_child(pid, options | WEXITED, &report);
-    if (result < 0 || !report.child) return result;
-    int32_t child_pid = linux_pid(report.child), status = report_status(&report);
-    struct rusage usage;
-    child_rusage(report.child, &usage);
-    report_consume(&report);
+    child_search_t search = { linux_current_process(), pid, options | WEXITED, 1, &report, 0 };
+    int64_t result = wait_for_child(&search);
+    if (result < 0 || report.event == WAIT_EVENT_NONE) return result;
+    report_finish(&report);
     /* As in Linux, the child is reaped even when the status or usage cannot be stored. */
-    if (status_address && put_user(status, status_address) < 0) return -EFAULT;
-    if (usage_address && copy_to_user(usage_address, &usage, sizeof(usage)) < 0) return -EFAULT;
-    return child_pid;
+    if (status_address && put_user(report.status, status_address) < 0) return -EFAULT;
+    if (usage_address && copy_to_user(usage_address, &report.usage, sizeof(report.usage)) < 0) return -EFAULT;
+    return report.pid;
 }
 
 static void waitid_information(siginfo_t *information, const child_report_t *report) {
-    int32_t status = report_status(report);
+    int32_t status = report->status;
     information->si_signo = SIGCHLD;
-    information->fields.child.si_pid = linux_pid(report->child);
-    const credentials_t *credentials = report->event == WAIT_EVENT_EXITED ? NULL : linux_process_credentials(report->child);
-    information->fields.child.si_uid = credentials ? credentials->uid : report->child->exit_uid;
+    information->fields.child.si_pid = report->pid;
+    information->fields.child.si_uid = report->uid;
     if (report->event == WAIT_EVENT_STOPPED) {
         information->si_code = CLD_STOPPED;
-        information->fields.child.si_status = report->child->stop_signal;
+        information->fields.child.si_status = report->stop_signal;
     } else if (report->event == WAIT_EVENT_CONTINUED) {
         information->si_code = CLD_CONTINUED;
         information->fields.child.si_status = SIGCONT;
@@ -403,13 +473,14 @@ static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_add
     int64_t pid = id_type == P_ALL ? -1 : id_type == P_PID ? id : id_type == P_PGID ? -id : 0;
     if (id_type > P_PGID) return -EINVAL;
     child_report_t report;
-    int64_t result = wait_for_child(pid, options, &report);
+    child_search_t search = { linux_current_process(), pid, options, 0, &report, 0 };
+    int64_t result = wait_for_child(&search);
     if (result < 0) return result;
     siginfo_t information;
     memory_set(&information, 0, sizeof(information));
-    if (report.child) {
+    if (report.event != WAIT_EVENT_NONE) {
         waitid_information(&information, &report);
-        if (!(options & WNOWAIT)) report_consume(&report);
+        report_finish(&report);
     }
     return information_address ? copy_to_user(information_address, &information, sizeof(information)) : 0;
 }
@@ -418,9 +489,13 @@ static int64_t sys_waitid(uint32_t id_type, int32_t id, uint64_t information_add
 
 static int64_t sys_getpid(void)  { return linux_pid(linux_current_process()); }
 static int64_t sys_gettid(void)  { return (int64_t)sched_current()->tid; }
+/* Under the process lock: a reparenting changes the pointer, and the old parent may be reaped. */
 static int64_t sys_getppid(void) {
+    process_lock_acquire();
     linux_process_t *parent = linux_current_process()->parent;
-    return parent ? linux_pid(parent) : 0;
+    int32_t pid = parent ? linux_pid(parent) : 0;
+    process_lock_release();
+    return pid;
 }
 static int64_t sys_set_tid_address(uint64_t address) {
     linux_current_thread()->clear_child_tid = address;
@@ -462,13 +537,8 @@ int linux_process_group_in_session(int32_t group, int32_t session) {
     return 0;
 }
 
-/* Linux setpgid: the caller or a child that has not called execve, in the caller's session, never a session leader. */
-static int64_t sys_setpgid(int32_t pid, int32_t group) {
-    linux_process_t *self = linux_current_process();
-    if (!pid) pid = linux_pid(self);
-    if (!group) group = pid;
-    if (group < 0) return -EINVAL;
-    linux_process_t *target = linux_process_find(pid);
+/* Under the process lock: 0 when self may move target to group, else the errno. */
+static int process_group_change_check(const linux_process_t *self, const linux_process_t *target, int32_t group) {
     if (!target) return -ESRCH;
     if (target->parent == self) {
         if (target->session != self->session) return -EPERM;
@@ -477,41 +547,70 @@ static int64_t sys_setpgid(int32_t pid, int32_t group) {
         return -ESRCH;
     }
     if (target->session == linux_pid(target)) return -EPERM;
-    if (group != pid && !linux_process_group_in_session(group, self->session)) return -EPERM;
-    target->process_group = group;
+    if (group != linux_pid(target) && !linux_process_group_in_session(group, self->session)) return -EPERM;
     return 0;
 }
 
-static int64_t sys_getpgid(int32_t pid) {
-    linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
-    return target ? target->process_group : -ESRCH;
+/* Linux setpgid: the caller or a child that has not called execve, in the caller's session, never a session leader. */
+static int64_t sys_setpgid(int32_t pid, int32_t group) {
+    linux_process_t *self = linux_current_process();
+    if (!pid) pid = linux_pid(self);
+    if (!group) group = pid;
+    if (group < 0) return -EINVAL;
+    process_lock_acquire();
+    linux_process_t *target = linux_process_find(pid);
+    int result = process_group_change_check(self, target, group);
+    if (result == 0) target->process_group = group;
+    process_lock_release();
+    return result;
 }
 
-static int64_t sys_getpgrp(void) { return linux_current_process()->process_group; }
+/* The process group or session of pid (0 = the caller); the lookup and the read share one hold of the process lock. */
+static int64_t process_identifier_of(int32_t pid, int session) {
+    process_lock_acquire();
+    linux_process_t *target = pid ? linux_process_find(pid) : linux_current_process();
+    int64_t result = !target ? -ESRCH : session ? target->session : target->process_group;
+    process_lock_release();
+    return result;
+}
 
+static int64_t sys_getpgid(int32_t pid) { return process_identifier_of(pid, 0); }
+
+static int64_t sys_getpgrp(void) { return __atomic_load_n(&linux_current_process()->process_group, __ATOMIC_RELAXED); }
+
+/* The new session drops the controlling terminal in the same hold of the process lock. */
 static int64_t sys_setsid(void) {
     linux_process_t *self = linux_current_process();
-    if (self->process_group == linux_pid(self)) return -EPERM;
-    self->session = self->process_group = linux_pid(self);
-    terminal_process_session_started(self);
-    return self->session;
+    int32_t pid = linux_pid(self);
+    process_lock_acquire();
+    int64_t result = self->process_group == pid ? -EPERM : pid;
+    if (result > 0) {
+        self->session = self->process_group = pid;
+        terminal_process_session_started(self);
+    }
+    process_lock_release();
+    return result;
 }
 
-static int64_t sys_getsid(int32_t pid) {
-    linux_process_t *target = pid ? linux_process_find((int32_t)pid) : linux_current_process();
-    return target ? target->session : -ESRCH;
-}
+static int64_t sys_getsid(int32_t pid) { return process_identifier_of(pid, 1); }
 
 /* ── Misc process state ──────────────────────────────────────────────── */
 
+/* Atomic: threads of one process may call it at once without the kernel lock. */
 static int64_t sys_umask(uint64_t mask) {
-    linux_process_t *self = linux_current_process();
-    uint32_t previous = self->umask;
-    self->umask = (uint32_t)mask & 0777;
-    return previous;
+    return __atomic_exchange_n(&linux_current_process()->umask, (uint32_t)mask & 0777, __ATOMIC_RELAXED);
 }
 
-/* Five arguments: read from the trap frame and passed on as one struct. */
+/* A snapshot under the process lock, copied out after it. */
+static int64_t command_name_copy_out(linux_process_t *process, uint64_t address) {
+    char name[COMMAND_NAME_LENGTH];
+    process_lock_acquire();
+    memory_copy(name, process->command_name, COMMAND_NAME_LENGTH);
+    process_lock_release();
+    return copy_to_user(address, name, COMMAND_NAME_LENGTH);
+}
+
+/* Five arguments: read from the trap frame and passed on as one struct. Every option changes only the caller's own state. */
 static int64_t sys_prctl(void) {
     const trap_frame_t *frame = linux_current_frame();
     prctl_arguments_t arguments = { frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8 };
@@ -520,11 +619,18 @@ static int64_t sys_prctl(void) {
     if (option == PR_SET_NAME) {
         char name[COMMAND_NAME_LENGTH] = { 0 };   /* zero padding, like Linux set_task_comm */
         if (copy_string_from_user(name, argument, COMMAND_NAME_LENGTH - 1) < 0) return -EFAULT;
+        process_lock_acquire();
         memory_copy(self->command_name, name, COMMAND_NAME_LENGTH);
+        process_lock_release();
         return 0;
     }
-    if (option == PR_GET_NAME) return copy_to_user(argument, self->command_name, COMMAND_NAME_LENGTH);
-    if (option == PR_SET_CHILD_SUBREAPER) { self->child_subreaper = argument != 0; return 0; }
+    if (option == PR_GET_NAME) return command_name_copy_out(self, argument);
+    if (option == PR_SET_CHILD_SUBREAPER) {   /* new_reaper reads it under the process lock */
+        process_lock_acquire();
+        self->child_subreaper = argument != 0;
+        process_lock_release();
+        return 0;
+    }
     if (option == PR_GET_CHILD_SUBREAPER) return put_user((int32_t)self->child_subreaper, argument);
     if (option == PR_OCARINA_SET_NO_NETWORK) {   // like PR_SET_NO_NEW_PRIVS: the only value is 1, and it cannot be undone
         if (argument != 1) return -EINVAL;
@@ -541,6 +647,7 @@ static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
     linux_process_t *process = thread->process;
     accounting_totals_t totals;
     uint64_t peak_resident_pages;
+    process_lock_acquire();   /* the thread list and the reaped-children totals */
     if (who == RUSAGE_THREAD) {
         accounting_thread(thread, &totals);
         peak_resident_pages = accounting_peak_resident_pages(process);
@@ -551,6 +658,7 @@ static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
         accounting_process(process, &totals);
         peak_resident_pages = accounting_peak_resident_pages(process);
     }
+    process_lock_release();
     struct rusage usage;
     rusage_fill(&usage, &totals, peak_resident_pages);
     return copy_to_user(usage_address, &usage, sizeof(usage));
@@ -559,6 +667,7 @@ static int64_t sys_getrusage(int64_t who, uint64_t usage_address) {
 static int64_t sys_times(uint64_t times_address) {
     linux_process_t *process = linux_current_process();
     accounting_totals_t own;
+    process_lock_acquire();
     accounting_process(process, &own);
     struct tms times = {
         .tms_utime  = (int64_t)accounting_clock_ticks(own.user_nanoseconds),
@@ -566,6 +675,7 @@ static int64_t sys_times(uint64_t times_address) {
         .tms_cutime = (int64_t)accounting_clock_ticks(process->children.user_nanoseconds),
         .tms_cstime = (int64_t)accounting_clock_ticks(process->children.system_nanoseconds),
     };
+    process_lock_release();
     if (times_address && copy_to_user(times_address, &times, sizeof(times)) < 0) return -EFAULT;
     return (int64_t)accounting_clock_ticks(linux_monotonic_nanoseconds());
 }

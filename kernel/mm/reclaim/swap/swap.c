@@ -10,6 +10,7 @@
 #include "hal/platform/serial.h"
 #include "hal/platform/time/system_timer.h"
 #include "lib/memory.h"
+#include "lib/locks/sleep_lock.h"
 #include "compatibility/linux/linux_uapi.h"
 
 #define CLUSTER_SLOTS         256          /* Linux SWAPFILE_CLUSTER */
@@ -51,6 +52,7 @@ struct swap_area {
     uint32_t                index;
     int                     active;
     uint32_t                writes_in_flight;
+    uint32_t                reads_in_flight;
     uint64_t                writes_completed;  /* a readahead that overlapped a write keeps none of its extra pages */
     uint64_t                used_slots;
     uint64_t                usable_slots;
@@ -79,7 +81,17 @@ static cache_entry_t *cache_buckets[CACHE_BUCKETS];
 static cache_entry_t *cache_newest, *cache_oldest;
 static uint32_t       cache_count;
 static slab_cache_t   cache_entry_slab = SLAB_CACHE(cache_entry_t);
-static wait_queue_t   writes_done = WAIT_QUEUE_INITIALIZER;
+static wait_queue_t   input_output_done = WAIT_QUEUE_INITIALIZER;
+static sleep_lock_t   swap_lock = SLEEP_LOCK_INITIALIZER;   /* all of the above (docs/kernel/memory.md, "Swap") */
+
+/* A disk backend sleeps, so its I/O runs without the swap lock; zram never sleeps and works under it. */
+static void backend_unlock(const swap_area_t *area) {
+    if (area->description.backend->sleeps) sleep_lock_release(&swap_lock);
+}
+
+static void backend_relock(const swap_area_t *area) {
+    if (area->description.backend->sleeps) sleep_lock_acquire(&swap_lock);
+}
 
 static void page_copy(uint64_t destination, uint64_t source) {
     uint64_t *to = phys_to_virt(destination);
@@ -331,8 +343,7 @@ static void area_clusters_link(swap_area_t *area) {
     for (uint32_t cpu = 0; cpu < SMP_MAXIMUM_CPUS; cpu++) area->cpu_clusters[cpu].cluster = CLUSTER_NONE;
 }
 
-int swap_area_add(const swap_area_description_t *description) {
-    if (description->slot_count < 2) return -EINVAL;
+static int area_add(const swap_area_description_t *description) {
     if (area_named(description->name)) return -EBUSY;
     uint32_t index = 0;
     while (index < SWAP_AREA_MAXIMUM && areas[index]) index++;
@@ -361,36 +372,61 @@ int swap_area_add(const swap_area_description_t *description) {
     return (int)index;
 }
 
+int swap_area_add(const swap_area_description_t *description) {
+    if (description->slot_count < 2) return -EINVAL;
+    sleep_lock_acquire(&swap_lock);
+    int result = area_add(description);
+    sleep_lock_release(&swap_lock);
+    return result;
+}
+
 swap_area_t *swap_area_deactivate(const char *name) {
+    sleep_lock_acquire(&swap_lock);
     swap_area_t *area = area_named(name);
-    if (!area || !area->active) return NULL;
-    uint32_t position = 0;
-    while (by_priority[position] != area) position++;
-    for (active_count--; position < active_count; position++) by_priority[position] = by_priority[position + 1];
-    area->active = 0;
+    if (area && area->active) {
+        uint32_t position = 0;
+        while (by_priority[position] != area) position++;
+        for (active_count--; position < active_count; position++) by_priority[position] = by_priority[position + 1];
+        area->active = 0;
+    } else {
+        area = NULL;
+    }
+    sleep_lock_release(&swap_lock);
     return area;
 }
 
-void swap_area_reactivate(swap_area_t *area) { priority_list_insert(area); }
+void swap_area_reactivate(swap_area_t *area) {
+    sleep_lock_acquire(&swap_lock);
+    priority_list_insert(area);
+    sleep_lock_release(&swap_lock);
+}
 
 uint32_t swap_area_index(const swap_area_t *area) { return area->index; }
 
-uint64_t swap_area_used_slots(const swap_area_t *area) { return area->used_slots; }
+uint64_t swap_area_used_slots(const swap_area_t *area) { return __atomic_load_n(&area->used_slots, __ATOMIC_RELAXED); }
 
 static int area_idle(void *context) {
     const swap_area_t *area = context;
-    return !area->writes_in_flight && !swap_area_used_slots(area);
+    return !area->writes_in_flight && !area->reads_in_flight && !swap_area_used_slots(area);
 }
 
-/* Clean readahead pages of the area go first; pages still referenced keep the area. */
-int swap_area_remove(swap_area_t *area) {
+static void area_clean_pages_drop(const swap_area_t *area) {
     for (uint32_t bucket = 0; bucket < CACHE_BUCKETS; bucket++)
         for (cache_entry_t **link = &cache_buckets[bucket]; *link; ) {
             if (SWAP_ENTRY_AREA((*link)->entry) == area->index && (*link)->state == CACHE_CLEAN) cache_drop(link);
             else link = &(*link)->hash_next;
         }
-    if (!wait_queue_wait_timeout(&writes_done, area_idle, area, tick_count + REMOVE_WAIT_TICKS)) return -EBUSY;
+}
+
+/* Clean readahead pages of the area go first; pages still referenced keep the area. */
+int swap_area_remove(swap_area_t *area) {
+    sleep_lock_acquire(&swap_lock);
+    area_clean_pages_drop(area);
+    sleep_lock_release(&swap_lock);
+    if (!wait_queue_wait_timeout(&input_output_done, area_idle, area, tick_count + REMOVE_WAIT_TICKS)) return -EBUSY;
+    sleep_lock_acquire(&swap_lock);
     areas[area->index] = NULL;
+    sleep_lock_release(&swap_lock);
     if (area->description.backend->destroy) area->description.backend->destroy(area);
     area_free(area);
     return 0;
@@ -398,7 +434,7 @@ int swap_area_remove(swap_area_t *area) {
 
 /* ── Slots ── */
 
-swap_entry_t swap_allocate(void) {
+static swap_entry_t entry_allocate(void) {
     for (uint32_t group = 0; group < active_count; ) {
         uint32_t group_end = group + 1;
         while (group_end < active_count && by_priority[group_end]->description.priority == by_priority[group]->description.priority)
@@ -414,10 +450,20 @@ swap_entry_t swap_allocate(void) {
     return 0;
 }
 
+swap_entry_t swap_allocate(void) {
+    sleep_lock_acquire(&swap_lock);
+    swap_entry_t entry = entry_allocate();
+    sleep_lock_release(&swap_lock);
+    return entry;
+}
+
 int swap_space_available(void) {
-    for (uint32_t index = 0; index < active_count; index++)
-        if (by_priority[index]->used_slots < by_priority[index]->usable_slots) return 1;
-    return 0;
+    sleep_lock_acquire(&swap_lock);
+    int available = 0;
+    for (uint32_t index = 0; index < active_count && !available; index++)
+        available = by_priority[index]->used_slots < by_priority[index]->usable_slots;
+    sleep_lock_release(&swap_lock);
+    return available;
 }
 
 void swap_set_owner_hooks(const swap_owner_hooks_t *hooks) { owner_hooks = *hooks; }
@@ -429,20 +475,28 @@ void swap_owner_release(uint32_t owner) {
 }
 
 void swap_slot_owner_set(swap_entry_t entry, uint32_t owner) {
+    sleep_lock_acquire(&swap_lock);
     swap_area_t *area = entry_area(entry);
     uint64_t slot = SWAP_ENTRY_SLOT(entry);
     if (area && slot < area->description.slot_count && area->clusters[slot / CLUSTER_SLOTS].owners)
         area->clusters[slot / CLUSTER_SLOTS].owners[slot % CLUSTER_SLOTS] = owner;
+    sleep_lock_release(&swap_lock);
 }
 
-void swap_duplicate(swap_entry_t entry) {
+static void entry_duplicate(swap_entry_t entry) {
     swap_area_t *area = entry_area(entry);
     uint32_t *count = area ? slot_count(area, SWAP_ENTRY_SLOT(entry)) : NULL;
     if (count && *count && *count < COUNT_MAXIMUM) (*count)++;
 }
 
+void swap_duplicate(swap_entry_t entry) {
+    sleep_lock_acquire(&swap_lock);
+    entry_duplicate(entry);
+    sleep_lock_release(&swap_lock);
+}
+
 /* The slot of a page under a disk write is released by the writer, so it cannot be reused before the write ends. */
-void swap_free(swap_entry_t entry) {
+static void entry_free(swap_entry_t entry) {
     swap_area_t *area = entry_area(entry);
     uint64_t slot = SWAP_ENTRY_SLOT(entry);
     uint32_t *count = area ? slot_count(area, slot) : NULL;
@@ -456,35 +510,55 @@ void swap_free(swap_entry_t entry) {
     slot_release(area, slot);
 }
 
+void swap_free(swap_entry_t entry) {
+    sleep_lock_acquire(&swap_lock);
+    entry_free(entry);
+    sleep_lock_release(&swap_lock);
+}
+
 /* ── Swap-out and swap-in ── */
 
-int swap_cache_add(swap_entry_t entry, uint64_t physical) { return cache_insert(entry, physical, CACHE_DIRTY); }
+int swap_cache_add(swap_entry_t entry, uint64_t physical) {
+    sleep_lock_acquire(&swap_lock);
+    int added = cache_insert(entry, physical, CACHE_DIRTY);
+    sleep_lock_release(&swap_lock);
+    return added;
+}
 
-void swap_write_out(swap_entry_t entry) {
-    swap_area_t *area = entry_area(entry);
-    cache_entry_t *cached = *cache_slot(entry);
-    if (!area || !cached || cached->state != CACHE_DIRTY) return;   /* a fault took the page back meanwhile */
+/* A page under write stays in the cache: swap_free only marks it, and neither trimming nor a claim takes it. */
+static void cache_write(swap_area_t *area, swap_entry_t entry, cache_entry_t *cached) {
     cached->state = CACHE_WRITING;
     area->writes_in_flight++;
+    backend_unlock(area);
     int result = area->description.backend->write(area, SWAP_ENTRY_SLOT(entry), phys_to_virt(cached->physical));
+    backend_relock(area);
     area->writes_in_flight--;
     area->writes_completed++;
     cached->state = result == 0 ? CACHE_CLEAN : CACHE_DIRTY;
     int release = cached->free_after_write;
     if (result == 0 || release) cache_drop(cache_slot(entry));
     if (release) slot_release(area, SWAP_ENTRY_SLOT(entry));
-    wait_queue_wake_all(&writes_done);
+    wait_queue_wake_all(&input_output_done);
 }
 
-static int slot_readable(swap_area_t *area, uint64_t slot) {
+void swap_write_out(swap_entry_t entry) {
+    sleep_lock_acquire(&swap_lock);
+    swap_area_t *area = entry_area(entry);
+    cache_entry_t *cached = *cache_slot(entry);
+    if (area && cached && cached->state == CACHE_DIRTY) cache_write(area, entry, cached);   /* else a fault took it back */
+    sleep_lock_release(&swap_lock);
+}
+
+/* Used by more than minimum_count references and not cached; a pin may not reach SLOT_BAD. */
+static int slot_readable(swap_area_t *area, uint64_t slot, uint32_t minimum_count) {
     uint32_t *count = slot_count(area, slot);
-    return count && *count && *count != SLOT_BAD && !*cache_slot(SWAP_ENTRY(area->index, slot));
+    return count && *count > minimum_count && *count < COUNT_MAXIMUM && !*cache_slot(SWAP_ENTRY(area->index, slot));
 }
 
 /* The used, uncached slots after slot in the same cluster come along in one request while memory is not low. */
 static uint32_t read_ahead_plan(swap_area_t *area, uint64_t slot, void **pages) {
     uint32_t count = 1;
-    while (count < SWAP_READAHEAD_PAGES && (slot + count) % CLUSTER_SLOTS && slot_readable(area, slot + count) && !reclaim_memory_low()) {
+    while (count < SWAP_READAHEAD_PAGES && (slot + count) % CLUSTER_SLOTS && slot_readable(area, slot + count, 0) && !reclaim_memory_low()) {
         uint64_t physical = (uint64_t)(uintptr_t)pmm_allocate_page(MEMORY_TAG);
         if (!physical) break;
         pages[count++] = phys_to_virt(physical);
@@ -492,20 +566,41 @@ static uint32_t read_ahead_plan(swap_area_t *area, uint64_t slot, void **pages) 
     return count;
 }
 
-/* Fills physical (the caller's new page) from the backend; the readahead pages go to the cache. */
+/* Each slot read keeps a reference meanwhile, so its cluster and backend state stay while the I/O sleeps. */
+static void slots_pin(swap_area_t *area, uint64_t slot, uint32_t count) {
+    for (uint32_t index = 0; index < count; index++) entry_duplicate(SWAP_ENTRY(area->index, slot + index));
+}
+
+static void slots_unpin(swap_area_t *area, uint64_t slot, uint32_t count) {
+    for (uint32_t index = 0; index < count; index++) entry_free(SWAP_ENTRY(area->index, slot + index));
+}
+
+static int backend_read(swap_area_t *area, uint64_t slot, void *const *pages, uint32_t count) {
+    area->reads_in_flight++;
+    backend_unlock(area);
+    pressure_stall_begin();
+    int result = area->description.backend->read(area, slot, pages, count);
+    pressure_stall_end();
+    backend_relock(area);
+    area->reads_in_flight--;
+    wait_queue_wake_all(&input_output_done);
+    return result;
+}
+
+/* Fills physical (the caller's new page) from the backend; the readahead pages that someone still uses go to the cache. */
 static uint64_t swap_read(swap_area_t *area, uint64_t slot, uint64_t physical) {
     void *pages[SWAP_READAHEAD_PAGES];
     pages[0] = phys_to_virt(physical);
     uint32_t count = area->description.backend->sleeps ? read_ahead_plan(area, slot, pages) : 1;
     uint64_t writes_before = area->writes_completed;
-    pressure_stall_begin();
-    int result = area->description.backend->read(area, slot, pages, count);
-    pressure_stall_end();
+    slots_pin(area, slot, count);
+    int result = backend_read(area, slot, pages, count);
     for (uint32_t index = 1; index < count; index++) {
         uint64_t neighbour = virt_to_phys(pages[index]);
-        if (result == 0 && area->writes_completed == writes_before && slot_readable(area, slot + index)) cache_insert(SWAP_ENTRY(area->index, slot + index), neighbour, CACHE_CLEAN);
+        if (result == 0 && area->writes_completed == writes_before && slot_readable(area, slot + index, 1)) cache_insert(SWAP_ENTRY(area->index, slot + index), neighbour, CACHE_CLEAN);
         pmm_free((void *)neighbour);
     }
+    slots_unpin(area, slot, count);
     if (result == 0) return physical;
     pmm_free((void *)physical);
     serial_puts("[SWAP] read error\n");
@@ -525,21 +620,39 @@ static uint64_t cache_claim(swap_area_t *area, swap_entry_t entry) {
     return cache_take(link);
 }
 
-uint64_t swap_in(swap_entry_t entry) {
+/* The cached page when the caller may take it; else 0, and *needed says whether the slot still needs reading. */
+static uint64_t cached_claim(swap_entry_t entry, int *needed) {
     swap_area_t *area = entry_area(entry);
-    if (!area || !entry_in_use(area, entry)) return 0;
-    uint64_t physical = cache_claim(area, entry);
-    if (physical) return physical;
-    physical = (uint64_t)(uintptr_t)page_allocate_reclaiming(MEMORY_TAG);   /* may reclaim, so look again after it */
-    if (!physical) return 0;
-    uint64_t claimed = entry_in_use(area, entry) ? cache_claim(area, entry) : 0;
-    if (claimed || !entry_in_use(area, entry)) {
-        pmm_free((void *)physical);
+    uint64_t physical = area && entry_in_use(area, entry) ? cache_claim(area, entry) : 0;
+    *needed = !physical && area && entry_in_use(area, entry);
+    return physical;
+}
+
+/* page is the caller's new page: filled from the cache or the backend, or freed when it is not needed any more. */
+static uint64_t page_fill(swap_entry_t entry, uint64_t page) {
+    int needed;
+    uint64_t claimed = cached_claim(entry, &needed);
+    if (!needed) {
+        pmm_free((void *)page);
         return claimed;
     }
     cache_entry_t *cached = *cache_slot(entry);
-    if (!cached) return swap_read(area, SWAP_ENTRY_SLOT(entry), physical);
-    page_copy(physical, cached->physical);   /* a write is in flight or other PTEs share the slot */
+    if (!cached) return swap_read(entry_area(entry), SWAP_ENTRY_SLOT(entry), page);
+    page_copy(page, cached->physical);   /* a write is in flight or other PTEs share the slot */
+    return page;
+}
+
+uint64_t swap_in(swap_entry_t entry) {
+    int needed;
+    sleep_lock_acquire(&swap_lock);
+    uint64_t physical = cached_claim(entry, &needed);
+    sleep_lock_release(&swap_lock);
+    if (!needed) return physical;
+    uint64_t page = (uint64_t)(uintptr_t)page_allocate_reclaiming(MEMORY_TAG);   /* may reclaim, so look again after it */
+    if (!page) return 0;
+    sleep_lock_acquire(&swap_lock);
+    physical = page_fill(entry, page);
+    sleep_lock_release(&swap_lock);
     return physical;
 }
 
@@ -547,13 +660,17 @@ uint64_t swap_in(swap_entry_t entry) {
 
 uint64_t swap_total_pages(void) {
     uint64_t total = 0;
+    sleep_lock_acquire(&swap_lock);
     for (uint32_t index = 0; index < active_count; index++) total += by_priority[index]->usable_slots;
+    sleep_lock_release(&swap_lock);
     return total;
 }
 
 uint64_t swap_free_pages(void) {
     uint64_t free = 0;
-    for (uint32_t index = 0; index < active_count; index++) free += by_priority[index]->usable_slots - swap_area_used_slots(by_priority[index]);
+    sleep_lock_acquire(&swap_lock);
+    for (uint32_t index = 0; index < active_count; index++) free += by_priority[index]->usable_slots - by_priority[index]->used_slots;
+    sleep_lock_release(&swap_lock);
     return free;
 }
 
@@ -563,7 +680,7 @@ static void swaps_column(text_t *text, int64_t value) {
     text_append_character(text, '\t');
 }
 
-uint64_t swap_format_areas(text_t *text) {
+static void areas_format(text_t *text) {
     text_append_left_aligned(text, "Filename", SWAPS_NAME_WIDTH);
     text_append(text, "Type\t\tSize\t\tUsed\t\tPriority\n");
     for (uint32_t index = 0; index < active_count; index++) {
@@ -575,5 +692,11 @@ uint64_t swap_format_areas(text_t *text) {
         text_append_signed_decimal(text, area->description.priority);
         text_append_character(text, '\n');
     }
+}
+
+uint64_t swap_format_areas(text_t *text) {
+    sleep_lock_acquire(&swap_lock);
+    areas_format(text);
+    sleep_lock_release(&swap_lock);
     return text->length;
 }

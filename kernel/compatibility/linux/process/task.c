@@ -1,4 +1,5 @@
 #include "task.h"
+#include "process_lock.h"
 #include "compatibility/linux/io_uring/io_uring.h"
 #include "compatibility/linux/memory/reclaim/out_of_memory.h"
 #include "compatibility/linux/cgroup/cgroup.h"
@@ -7,6 +8,8 @@
 #include "compatibility/linux/process/credentials/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
+#include "vfs/vfs_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "mm/heap/heap.h"
 #include "vfs/cache/dentry.h"
@@ -106,11 +109,17 @@ int linux_exec_limit_check(void) {
     return 0;
 }
 
+credentials_t *linux_thread_credentials_swap(linux_thread_t *thread, credentials_t *credentials) {
+    process_lock_acquire();
+    credentials_t *previous = thread->credentials;
+    thread->credentials = credentials;
+    process_lock_release();
+    return previous;
+}
+
 void linux_credentials_commit(credentials_t *credentials) {
     linux_thread_t *thread = linux_current_thread();
-    credentials_t *old = thread->credentials;
-    thread->credentials = credentials;
-    credentials_put(old);
+    credentials_put(linux_thread_credentials_swap(thread, credentials));
     thread_charge_move(thread);
     linux_process_apply_memory_limits(thread->process);   /* root is not bound by RLIMIT_MEMLOCK */
 }
@@ -153,15 +162,19 @@ int linux_resolve_path(int dirfd, uint64_t user_path, char *out) {
     int copied = linux_copy_path_from_user(path, user_path);
     if (copied < 0) return copied;
     linux_process_t *process = linux_current_process();
-    if (path[0] == '/' || dirfd == AT_FDCWD) return vfs_path_append(process->current_directory, path, out);
-    open_file_t *directory = fd_get(process->files, dirfd);
+    if (path[0] == '/' || dirfd == AT_FDCWD) {
+        vfs_lock_acquire();
+        int appended = vfs_path_append(process->current_directory, path, out);
+        vfs_lock_release();
+        return appended;
+    }
+    open_file_t *directory = fd_get_current_reference(dirfd);
     if (!directory) return -EBADF;
-    if (!directory->dentry || directory->type != VFS_TYPE_DIR) return -ENOTDIR;
     char *base = kmalloc(VFS_PATH_MAX);
-    if (!base) return -ENOMEM;
-    int result = open_file_path(directory, base, VFS_PATH_MAX);
+    int result = !directory->dentry || directory->type != VFS_TYPE_DIR ? -ENOTDIR : !base ? -ENOMEM : open_file_path(directory, base, VFS_PATH_MAX);
     if (result == 0) result = vfs_path_append(base, path, out);
     kfree(base);
+    open_file_release(directory);
     return result;
 }
 
@@ -173,15 +186,34 @@ static int process_may_lock_memory(linux_process_t *process) {
     return !credentials || credentials_capable(credentials, CAP_IPC_LOCK);
 }
 
+/* The limits and credentials are read under the process lock; faults read the space's copy under the space lock. */
 void linux_process_apply_memory_limits(linux_process_t *process) {
-    if (!process->address_space) return;
+    process_lock_acquire();
+    address_space_t *space = process->address_space;
     address_space_limits_t limits = {
         .stack = process->resource_limits[RLIMIT_STACK].rlim_cur,
         .data = process->resource_limits[RLIMIT_DATA].rlim_cur,
         .total = process->resource_limits[RLIMIT_AS].rlim_cur,
         .locked = process_may_lock_memory(process) ? RLIM_INFINITY : process->resource_limits[RLIMIT_MEMLOCK].rlim_cur,
     };
-    process->address_space->limits = limits;
+    process_lock_release();
+    if (!space) return;
+    address_space_exclusive_acquire(space);
+    space->limits = limits;
+    address_space_exclusive_release(space);
+}
+
+/* Under the process lock: a sibling thread may call setsid, setpgid, prlimit or PR_SET_NAME meanwhile. */
+static void inherit_process_state(linux_process_t *child, const linux_process_t *parent) {
+    process_lock_acquire();
+    child->process_group    = parent->process_group;
+    child->session          = parent->session;
+    child->execution_domain = parent->execution_domain;
+    child->no_network       = parent->no_network;
+    memory_copy(child->resource_limits, parent->resource_limits, sizeof(child->resource_limits));
+    child->oom_score_adjust = parent->oom_score_adjust;
+    memory_copy(child->command_name, parent->command_name, sizeof(child->command_name));
+    process_lock_release();
 }
 
 linux_process_t *linux_process_create(linux_process_t *parent) {
@@ -192,20 +224,11 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
     memory_set(linux, 0, sizeof(linux_process_t));
     linux->process = process;
     linux->reference_count = 1;
-    process->pdata.linux = linux;
     linux->parent = parent;
     if (parent) {
-        linux->next_sibling   = parent->first_child;
-        parent->first_child   = linux;
-        linux->process_group  = parent->process_group;
-        linux->session        = parent->session;
+        inherit_process_state(linux, parent);
         terminal_process_forked(linux, parent);
-        linux->umask          = parent->umask;
-        linux->execution_domain = parent->execution_domain;
-        linux->no_network     = parent->no_network;
-        memory_copy(linux->resource_limits, parent->resource_limits, sizeof(linux->resource_limits));
-        linux->oom_score_adjust = parent->oom_score_adjust;
-        memory_copy(linux->command_name, parent->command_name, sizeof(linux->command_name));
+        linux->umask          = __atomic_load_n(&parent->umask, __ATOMIC_RELAXED);
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         linux->working_directory = parent->working_directory;
         if (linux->working_directory) dentry_retain(linux->working_directory);
@@ -219,12 +242,24 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         string_copy(linux->current_directory, "/", VFS_PATH_MAX);
     }
     linux->start_nanoseconds = system_timer_nanoseconds();
-    processes_created++;
-    linux->next_in_table = process_table;
-    if (process_table) process_table->previous_in_table = linux;
-    else process_table_oldest = linux;
-    process_table = linux;
     return linux;
+}
+
+/* Lock-free senders walk the table and the tree, so a process appears there only once its signal state is set up. */
+void linux_process_publish(linux_process_t *process, int share_parent) {
+    process_lock_acquire();
+    process->process->pdata.linux = process;
+    if (share_parent && process->parent->parent) process->parent = process->parent->parent;
+    if (process->parent) {
+        process->next_sibling        = process->parent->first_child;
+        process->parent->first_child = process;
+    }
+    processes_created++;
+    process->next_in_table = process_table;
+    if (process_table) process_table->previous_in_table = process;
+    else process_table_oldest = process;
+    process_table = process;
+    process_lock_release();
 }
 
 /* First code a new Linux thread runs: deliver pending signals, then enter user mode. */
@@ -235,26 +270,50 @@ static void linux_thread_start(void) {
     __builtin_unreachable();
 }
 
-linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials) {
+/* Under the process lock: a thread that exit_group or execve has killed must not add threads they would miss (Linux copy_process). */
+static int thread_creation_refused(const linux_process_t *process, const linux_thread_t *creator) {
+    return creator && creator->process == process && (process->group_exiting || creator->killed);
+}
+
+/* A thread that was never attached: thread_destroy finds it in no list. */
+static void thread_discard(linux_thread_t *linux) {
+    futex_release_pi_states(linux, 1);   /* a guessed TID in a PI word may have found it already */
+    credentials_put(linux->credentials);
+    user_threads_uncharge(linux->charged_uid);
+    thread_destroy(linux->thread);
+    kfree(linux);
+}
+
+linux_thread_t *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials,
+                                    const linux_thread_t *creator) {
     if (user_threads_charge(credentials->uid) < 0) return NULL;
     linux_thread_t *linux = kmalloc(sizeof(linux_thread_t));
-    thread_t *thread = linux ? thread_create(process->process, linux_thread_start) : NULL;
+    thread_t *thread = linux ? thread_allocate(process->process, linux_thread_start) : NULL;
     if (!thread) { kfree(linux); user_threads_uncharge(credentials->uid); return NULL; }
     memory_set(linux, 0, sizeof(linux_thread_t));
     linux->charged_uid = credentials->uid;
+    thread->starts_without_kernel_lock = 1;
     linux->thread  = thread;
     linux->process = process;
     linux->alternate_stack.ss_flags = SS_DISABLE;
     linux->credentials = credentials_get(credentials);
+    if (creator) linux->blocked_signals = creator->blocked_signals;   /* senders see the mask from the first moment */
     thread->linux_thread = linux;
-    cgroup_thread_attach(process, thread);
 
     /* Kernel stack: the user trap frame at the top, the scheduler's start frame right below it. */
     trap_frame_t *saved = (trap_frame_t *)(thread->kernel_stack - sizeof(trap_frame_t));
     *saved = *frame;
     sched_prepare_thread_context(thread, (uint8_t *)saved, linux_thread_start);
-    process->live_threads++;
-    process->reference_count++;
+    process_lock_acquire();
+    int refused = thread_creation_refused(process, creator);
+    if (!refused) {
+        thread_attach(thread);
+        process->live_threads++;
+        process->reference_count++;
+    }
+    process_lock_release();
+    if (refused) { thread_discard(linux); return NULL; }
+    cgroup_thread_attach(process, thread);
     return linux;
 }
 
@@ -276,12 +335,19 @@ static void table_unlink(linux_process_t *process) {
     process->next_in_table = process->previous_in_table = NULL;
 }
 
-static void release_address_space(linux_process_t *process) {
-    if (!process->address_space) return;
-    accounting_space_detached(process, process->address_space);
-    address_space_release(process->address_space);
+/* Under the process lock, which other processes read the pointer under (wait4's accounting, prlimit). */
+static address_space_t *address_space_detach(linux_process_t *process) {
+    address_space_t *space = process->address_space;
+    if (!space) return NULL;
+    accounting_space_detached(process, space);
     process->address_space = NULL;
     process->process->pagemap = kernel_pagemap;
+    return space;
+}
+
+static void address_space_drop(linux_process_t *process, address_space_t *space) {
+    if (!space) return;
+    address_space_release(space);
     linux_out_of_memory_address_space_released(process);
 }
 
@@ -294,13 +360,28 @@ static void process_files_release(linux_process_t *process) {
     if (files) fd_table_release(files);
 }
 
-static void process_put(linux_process_t *process) {
-    if (--process->reference_count > 0) return;
+void linux_process_hold(linux_process_t *process) {
+    process_lock_acquire();
+    process->reference_count++;
+    process_lock_release();
+}
+
+/* The last reference unpublishes the process; process_lock_release destroys it after unlocking. */
+void linux_process_put(linux_process_t *process) {
+    process_lock_acquire();
+    if (--process->reference_count == 0) {
+        process_unpublish(process->process);
+        process_lock_defer_destroy(process);
+    }
+    process_lock_release();
+}
+
+void linux_process_destroy(linux_process_t *process) {
     signal_pending_clear(&process->shared_pending);
     process_files_release(process);
     dentry_release(process->working_directory);
     signalfd_process_released(process);
-    release_address_space(process);
+    address_space_drop(process, address_space_detach(process));   /* nobody can find the process any more */
     if (process->signal_handlers) signal_handlers_release(process->signal_handlers);
     cgroup_process_release(process);
     process_release(process->process);
@@ -311,22 +392,28 @@ void linux_process_release(linux_process_t *process) {
     terminal_process_released(process);
     namespace_process_exited(process);
     cgroup_process_reap(process);
+    process_lock_acquire();
     unlink_child(process);
     table_unlink(process);
-    process_put(process);
+    process_unpublish(process->process);   /* the PID goes at the reap even while threads are still released (Linux __unhash_process) */
+    process_lock_release();
+    linux_process_put(process);
 }
 
 /* No CPU runs the thread or has its page map loaded any more; the last thread takes the address space with it. */
 void linux_thread_release(thread_t *thread) {
     linux_process_t *process = thread->linux_thread->process;
+    process_lock_acquire();
     signal_pending_clear(&thread->linux_thread->pending);
     accounting_thread_released(process, thread->linux_thread);
     credentials_put(thread->linux_thread->credentials);
     kfree(thread->linux_thread);
     thread_destroy(thread);
-    if (!process->process->threads) release_address_space(process);
+    address_space_t *space = process->process->threads ? NULL : address_space_detach(process);
+    process_lock_release();
+    address_space_drop(process, space);
     linux_wait_queue_wake_all(&process->thread_released);
-    process_put(process);
+    linux_process_put(process);
 }
 
 void linux_release_vfork_parent(linux_process_t *process) {
@@ -335,13 +422,31 @@ void linux_release_vfork_parent(linux_process_t *process) {
     linux_wait_queue_wake_all(&process->vfork_waiters);
 }
 
-static void notify_parent(linux_process_t *process) {
+/* Under the process lock: wait4 skips the queued zombie from now on, so its parent may be woken before the reap. */
+static void reap_queue(linux_process_t *process, linux_process_t **queue) {
+    process->reap_pending = 1;
+    process->reap_next = *queue;
+    *queue = process;
+}
+
+/* After unlocking, since the reap takes locks ranked before the process lock (Linux release_task with autoreap). */
+static void reap_queued(linux_process_t *queue) {
+    while (queue) {
+        linux_process_t *process = queue;
+        queue = process->reap_next;
+        linux_process_release(process);
+    }
+}
+
+/* Under the process lock: SIGCHLD and a wait4 wake-up for the parent, or the zombie is queued when nobody waits. */
+static void notify_parent(linux_process_t *process, linux_process_t **reap) {
     linux_process_t *parent = process->parent;
-    if (!parent) { linux_process_release(process); return; }
+    process->exit_notified = 1;
+    if (!parent) { reap_queue(process, reap); return; }
     struct kernel_sigaction *action = &parent->signal_handlers->actions[SIGCHLD - 1];
     if (process->exit_signal == SIGCHLD &&
         (action->sa_handler == SIG_IGN || (action->sa_flags & SA_NOCLDWAIT))) {
-        linux_process_release(process);
+        reap_queue(process, reap);
         linux_wait_queue_wake_all(&parent->child_events);
         return;
     }
@@ -366,7 +471,7 @@ static linux_process_t *new_reaper(linux_process_t *process) {
 }
 
 /* Linux reparent_leader: the new parent waits for the child, and an orphan that already exited is reported to it. */
-static int reparent_children(linux_process_t *process) {
+static int reparent_children(linux_process_t *process, linux_process_t **reap) {
     linux_process_t *reaper = new_reaper(process);
     int count = 0;
     for (linux_process_t *child = process->first_child; child; count++) {
@@ -375,7 +480,7 @@ static int reparent_children(linux_process_t *process) {
         child->next_sibling = reaper->first_child;
         reaper->first_child = child;
         child->exit_signal  = SIGCHLD;
-        if (child->zombie) notify_parent(child);
+        if (child->exit_notified && !child->reap_pending) notify_parent(child, reap);   /* an exiting one notifies itself */
         child = following;
     }
     process->first_child = NULL;
@@ -397,25 +502,31 @@ static void process_finish(linux_process_t *process, int32_t wait_status) {
     process_files_release(process);
     dentry_release(process->working_directory);
     process->working_directory = NULL;
-    int orphan_count = reparent_children(process);
+    linux_process_t *reap = NULL;
+    process_lock_acquire();
+    int orphan_count = reparent_children(process, &reap);
     linux_process_t *first_orphan = orphan_count ? new_reaper(process)->first_child : NULL;
     process->wait_status = wait_status;
     process->zombie      = 1;
     signal_process_exited(process, first_orphan, orphan_count);
+    process_lock_release();
     terminal_process_exited(process);
     namespace_process_exited(process);
     cgroup_process_exit(process);
     linux_release_vfork_parent(process);
-    notify_parent(process);
+    process_lock_acquire();
+    notify_parent(process, &reap);
+    process_lock_release();
+    reap_queued(reap);
 }
 
 /* Linux mm_release at exit and exec: robust locks get OWNER_DIED, clear_child_tid is zeroed if anyone shares the memory. */
-void linux_thread_release_user_memory(linux_thread_t *thread) {
+void linux_thread_release_user_memory(linux_thread_t *thread, int thread_exits) {
     linux_process_t *process = thread->process;
     uint64_t clear_child_tid = thread->clear_child_tid;
     thread->clear_child_tid = 0;
     if (process->address_space) futex_release_robust_list(thread, (int32_t)thread->thread->tid);
-    futex_release_pi_states(thread);
+    futex_release_pi_states(thread, thread_exits);
     if (!process->address_space) return;
     if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
@@ -424,9 +535,12 @@ void linux_thread_release_user_memory(linux_thread_t *thread) {
 void linux_thread_exit(int32_t wait_status) {
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
-    linux_thread_release_user_memory(self);
+    linux_thread_release_user_memory(self, 1);
     user_threads_uncharge(self->charged_uid);
-    if (--process->live_threads == 0)
+    process_lock_acquire();
+    int last = --process->live_threads == 0;
+    process_lock_release();
+    if (last)
         process_finish(process, process->group_exiting ? process->group_exit_status : wait_status);
     else
         cgroup_task_uncharge(process);   /* the last thread counts until the zombie is reaped, as in Linux */
@@ -437,6 +551,7 @@ void linux_thread_exit(int32_t wait_status) {
 void linux_group_exit(int32_t wait_status) {
     linux_thread_t *self = linux_current_thread();
     linux_process_t *process = self->process;
+    process_lock_acquire();
     if (!process->group_exiting) {
         process->group_exiting     = 1;
         process->group_exit_status = wait_status;
@@ -447,6 +562,7 @@ void linux_group_exit(int32_t wait_status) {
         other->killed = 1;
         linux_thread_kick(thread);
     }
+    process_lock_release();
     linux_thread_exit(process->group_exit_status);
 }
 
@@ -464,12 +580,13 @@ int linux_start_init(const char *path) {
         linux_process_release(process);
         return -ENOMEM;
     }
+    linux_process_publish(process, 0);
     trap_frame_t frame;
     memory_set(&frame, 0, sizeof(frame));
     int64_t result = linux_exec(process, path, arguments, environment, &frame);
     credentials_t *root = credentials_create_root();
     if (result >= 0 && cgroup_task_charge(process) < 0) { credentials_put(root); linux_process_release(process); return -EAGAIN; }
-    linux_thread_t *thread = result < 0 || !root ? NULL : linux_thread_create(process, &frame, root);
+    linux_thread_t *thread = result < 0 || !root ? NULL : linux_thread_create(process, &frame, root, NULL);
     credentials_put(root);
     if (!thread) {
         if (result >= 0) cgroup_task_uncharge(process);

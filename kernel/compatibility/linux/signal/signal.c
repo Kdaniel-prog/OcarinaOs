@@ -1,4 +1,5 @@
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "compatibility/linux/signal/signalfd/signalfd.h"
 #include "compatibility/linux/cgroup/cgroup.h"
 #include "compatibility/linux/io_uring/io_uring.h"
@@ -45,6 +46,13 @@
 #define PAGE_FAULT_WRITE        (1 << 1)
 #define PAGE_FAULT_INSTRUCTION  (1 << 4)
 
+/* A signal taken for a handler: what build_signal_frame needs, copied out under the process lock. */
+typedef struct signal_delivery {
+    int                     signal;
+    struct kernel_sigaction action;
+    signal_information_t    information;
+} signal_delivery_t;
+
 typedef struct rt_signal_frame {
     uint64_t        return_address;   /* sa_restorer, popped by the handler's RET */
     struct ucontext context;
@@ -80,7 +88,9 @@ static int handler_ignores(linux_process_t *process, int signal) {
 
 /* Linux sig_ignored: a signal the target blocks is never dropped, since the handler may change before it is unblocked. */
 static int signal_ignored(const linux_thread_t *target, int signal) {
-    if ((target->blocked_signals | target->real_blocked_signals) & SIGNAL_BIT(signal)) return 0;
+    uint64_t blocked = __atomic_load_n(&target->blocked_signals, __ATOMIC_RELAXED) |
+                       __atomic_load_n(&target->real_blocked_signals, __ATOMIC_RELAXED);
+    if (blocked & SIGNAL_BIT(signal)) return 0;
     if (target->process->unkillable && action_of(target->process, signal)->sa_handler == SIG_DFL) return 1;
     return handler_ignores(target->process, signal);
 }
@@ -155,28 +165,34 @@ static void pending_take(signal_pending_t *pending, int signal, signal_informati
         if (other->signal == signal) { pending->mask |= SIGNAL_BIT(signal); break; }
 }
 
+/* The source is read under the process lock: a sibling thread may change it with a lock-free sigaction. */
 signal_handlers_t *signal_handlers_copy(const signal_handlers_t *source) {
     signal_handlers_t *handlers = kmalloc(sizeof(signal_handlers_t));
     if (!handlers) return NULL;
+    process_lock_acquire();
     if (source) memory_copy(handlers, source, sizeof(signal_handlers_t));
     else memory_set(handlers, 0, sizeof(signal_handlers_t));
+    process_lock_release();
     handlers->reference_count = 1;
     return handlers;
 }
 
 void signal_handlers_release(signal_handlers_t *handlers) {
-    if (--handlers->reference_count == 0) kfree(handlers);
+    if (__atomic_sub_fetch(&handlers->reference_count, 1, __ATOMIC_ACQ_REL) == 0) kfree(handlers);
 }
 
 void signal_reset_on_exec(linux_process_t *process) {
-    if (process->signal_handlers->reference_count > 1) {
-        signal_handlers_t *own = signal_handlers_copy(process->signal_handlers);
-        if (own) { signal_handlers_release(process->signal_handlers); process->signal_handlers = own; }
-    }
+    signal_handlers_t *own = __atomic_load_n(&process->signal_handlers->reference_count, __ATOMIC_ACQUIRE) > 1
+                             ? signal_handlers_copy(process->signal_handlers) : NULL;
+    process_lock_acquire();
+    signal_handlers_t *shared = own ? process->signal_handlers : NULL;
+    if (own) process->signal_handlers = own;
     for (int signal = 1; signal <= LINUX_SIGNAL_COUNT; signal++) {
         struct kernel_sigaction *action = action_of(process, signal);
         if (action->sa_handler != SIG_IGN) memory_set(action, 0, sizeof(*action));
     }
+    process_lock_release();
+    if (shared) signal_handlers_release(shared);
 }
 
 int signal_deliverable(linux_thread_t *thread) {
@@ -244,7 +260,7 @@ static void prepare_signal(linux_process_t *process, int signal) {
     }
 }
 
-int signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information) {
+static int thread_signal_queue(linux_thread_t *thread, int signal, const signal_information_t *information) {
     prepare_signal(thread->process, signal);
     if (signal_ignored(thread, signal)) return 0;
     int result = pending_add(&thread->pending, thread->process, signal, information);
@@ -252,6 +268,13 @@ int signal_send_thread(linux_thread_t *thread, int signal, const signal_informat
     wake_for_signal(thread);
     signalfd_notify(thread->process, signal);
     return 0;
+}
+
+int signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information) {
+    process_lock_acquire();
+    int result = thread_signal_queue(thread, signal, information);
+    process_lock_release();
+    return result;
 }
 
 /* The thread group leader (tid == pid) while it lives, else any live thread: Linux checks the leader's mask for kill(). */
@@ -266,7 +289,8 @@ static linux_thread_t *leader_of(linux_process_t *process) {
 }
 
 static int signal_wanted(const thread_t *thread, int signal) {
-    return thread->state != THREAD_DEAD && !(thread->linux_thread->blocked_signals & SIGNAL_BIT(signal));
+    uint64_t blocked = __atomic_load_n(&thread->linux_thread->blocked_signals, __ATOMIC_RELAXED);   /* rt_sigprocmask runs unlocked */
+    return thread->state != THREAD_DEAD && !(blocked & SIGNAL_BIT(signal));
 }
 
 /* Linux complete_signal: the calling thread takes it on its way out, else a sleeping thread, else a running one. */
@@ -281,27 +305,37 @@ static thread_t *signal_receiver(linux_process_t *process, int signal) {
     return running;
 }
 
-int signal_send_process(linux_process_t *process, int signal, const signal_information_t *information) {
+static int process_signal_queue(linux_process_t *process, int signal, const signal_information_t *information) {
     prepare_signal(process, signal);
     linux_thread_t *leader = leader_of(process);
     if (!leader || signal_ignored(leader, signal)) return 0;
     int result = pending_add(&process->shared_pending, process, signal, information);
     if (result < 0) return result;
     signalfd_notify(process, signal);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* pairs with shared_pending_retarget: the mask is read after the bit is set */
     thread_t *chosen = signal_receiver(process, signal);
     if (chosen) linux_thread_kick(chosen);
     return 0;
 }
 
+int signal_send_process(linux_process_t *process, int signal, const signal_information_t *information) {
+    process_lock_acquire();
+    int result = process_signal_queue(process, signal, information);
+    process_lock_release();
+    return result;
+}
+
 /* Linux force_sig_info_to_task: a fault signal that is blocked or ignored is unblocked and reset to SIG_DFL, so it kills. */
 void signal_force(linux_thread_t *thread, int signal, const signal_information_t *information) {
+    process_lock_acquire();
     struct kernel_sigaction *action = action_of(thread->process, signal);
     if ((thread->blocked_signals & SIGNAL_BIT(signal)) || action->sa_handler == SIG_IGN) {
         action->sa_handler = SIG_DFL;
-        thread->blocked_signals &= ~SIGNAL_BIT(signal);
+        __atomic_and_fetch(&thread->blocked_signals, ~SIGNAL_BIT(signal), __ATOMIC_SEQ_CST);
     }
     if (action->sa_handler == SIG_DFL) thread->process->unkillable = 0;
-    signal_send_thread(thread, signal, information);
+    thread_signal_queue(thread, signal, information);
+    process_lock_release();
 }
 
 /* Linux next_signal: CPU fault signals first, then the lowest number. */
@@ -311,12 +345,13 @@ static int next_signal(uint64_t candidates) {
 }
 
 int signal_dequeue(linux_thread_t *thread, uint64_t allowed, signal_information_t *information) {
+    process_lock_acquire();
     uint64_t own = thread->pending.mask & allowed;
     signal_pending_t *source = own ? &thread->pending : &thread->process->shared_pending;
     uint64_t candidates = source->mask & allowed;
-    if (!candidates) return 0;
-    int signal = next_signal(candidates);
-    pending_take(source, signal, information);
+    int signal = candidates ? next_signal(candidates) : 0;
+    if (signal) pending_take(source, signal, information);
+    process_lock_release();
     return signal;
 }
 
@@ -346,9 +381,10 @@ static int on_alternate_stack(const linux_thread_t *thread, uint64_t stack_point
 }
 
 /* The frame is built in kernel memory and copied out once, so a bad user stack ends in SIGSEGV, not a kernel fault. */
-static int build_signal_frame(linux_thread_t *thread, trap_frame_t *frame, int signal,
-                              const struct kernel_sigaction *action, const signal_information_t *information,
-                              uint64_t frame_mask) {
+static int build_signal_frame(linux_thread_t *thread, trap_frame_t *frame, const signal_delivery_t *delivery, uint64_t frame_mask) {
+    const struct kernel_sigaction *action = &delivery->action;
+    const signal_information_t *information = &delivery->information;
+    int signal = delivery->signal;
     uint64_t stack_pointer = frame->rsp;
     int was_on_alternate = on_alternate_stack(thread, stack_pointer);
     if ((action->sa_flags & SA_ONSTACK) && !(thread->alternate_stack.ss_flags & SS_DISABLE) && !was_on_alternate)
@@ -440,12 +476,14 @@ static void group_stop(linux_process_t *process, int signal) {
     report_job_control(process, CLD_STOPPED, signal);
 }
 
-/* Returns 1 when the thread had to wait. */
+static int group_stop_over(void *process) { return !__atomic_load_n(&((linux_process_t *)process)->stopped, __ATOMIC_ACQUIRE); }
+
+/* Returns 1 when the thread had to wait; a lock-free SIGCONT may end the stop at any time, so the check runs once queued. */
 static int wait_while_group_stopped(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
     int waited = 0;
-    while (process->stopped && !signal_fatal_pending(thread)) {
-        linux_wait_queue_sleep_killable(&process->stop_waiters);
+    while (!group_stop_over(process) && !signal_fatal_pending(thread)) {
+        linux_wait_queue_sleep_killable(&process->stop_waiters, group_stop_over, process);
         waited = 1;
     }
     return waited;
@@ -458,6 +496,49 @@ static void default_stop(linux_process_t *process, int signal) {
     group_stop(process, signal);
 }
 
+typedef enum { OUTCOME_NONE, OUTCOME_STOPPED, OUTCOME_FATAL, OUTCOME_HANDLER } signal_outcome_t;
+
+/* Linux get_signal: dequeues until a signal stops the group, kills it or has a handler; the process lock is held. */
+static signal_outcome_t signal_get(linux_thread_t *thread, signal_delivery_t *delivery) {
+    linux_process_t *process = thread->process;
+    for (;;) {
+        int signal = signal_dequeue(thread, ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS), &delivery->information);
+        if (!signal) return OUTCOME_NONE;
+        delivery->signal = signal;
+        struct kernel_sigaction *action = action_of(process, signal);
+        if (action->sa_handler == SIG_IGN) continue;
+        if (action->sa_handler != SIG_DFL) {
+            delivery->action = *action;
+            if (action->sa_flags & SA_RESETHAND) action->sa_handler = SIG_DFL;
+            return OUTCOME_HANDLER;
+        }
+        if (stop_signal(signal)) { default_stop(process, signal); return OUTCOME_STOPPED; }
+        if (!default_ignored(signal) && !process->unkillable) return OUTCOME_FATAL;
+    }
+}
+
+/* -EINTR or a restart for the interrupted syscall, as the handler's SA_RESTART says; returns the new restart state. */
+static int syscall_restart_apply(trap_frame_t *frame, int from_syscall, const struct kernel_sigaction *action) {
+    if (from_syscall == RESTART_NONE || from_syscall == RESTART_AFTER_STOP) return RESTART_NONE;
+    if ((action->sa_flags & SA_RESTART) || from_syscall == RESTART_ALWAYS) restart_syscall(frame);
+    else frame->rax = (uint64_t)-EINTR;
+    return RESTART_NONE;
+}
+
+/* Builds the handler's frame and blocks its sa_mask, and the signal itself unless SA_NODEFER. */
+static void handler_enter(linux_thread_t *thread, trap_frame_t *frame, const signal_delivery_t *delivery) {
+    uint64_t frame_mask = thread->restore_saved_mask ? thread->saved_blocked_signals : thread->blocked_signals;
+    thread->restore_saved_mask = 0;
+    if (build_signal_frame(thread, frame, delivery, frame_mask) < 0) {
+        report_fatal_signal(thread->process, SIGSEGV);
+        linux_group_exit(WAIT_STATUS_SIGNALED(SIGSEGV) | WAIT_STATUS_CORE);
+    }
+    uint64_t blocked = thread->blocked_signals | delivery->action.sa_mask;
+    if (!(delivery->action.sa_flags & SA_NODEFER)) blocked |= SIGNAL_BIT(delivery->signal);
+    signal_mask_set(thread, blocked);
+}
+
+/* Group stops wait, exits and the user copy of the frame all run outside the process lock. */
 static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int from_syscall) {
     linux_process_t *process = thread->process;
     int stopped_here = 0;
@@ -465,41 +546,24 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
         if (thread->killed || process->group_exiting) linux_thread_exit(process->group_exit_status);
         stopped_here |= wait_while_group_stopped(thread);
         if (thread->killed || process->group_exiting) linux_thread_exit(process->group_exit_status);
-        signal_information_t information;
-        uint64_t allowed = ~(thread->blocked_signals & ~UNBLOCKABLE_SIGNALS);
-        int signal = signal_dequeue(thread, allowed, &information);
-        if (!signal) break;
-        struct kernel_sigaction *action = action_of(process, signal);
-        if (action->sa_handler == SIG_IGN) continue;
-        if (action->sa_handler == SIG_DFL) {
-            if (stop_signal(signal)) { default_stop(process, signal); continue; }
-            if (default_ignored(signal) || process->unkillable) continue;
-            report_fatal_signal(process, signal);
-            linux_group_exit(WAIT_STATUS_SIGNALED(signal) | (default_dumps_core(signal) ? WAIT_STATUS_CORE : 0));
+        signal_delivery_t delivery;
+        process_lock_acquire();
+        signal_outcome_t outcome = signal_get(thread, &delivery);
+        process_lock_release();
+        if (outcome == OUTCOME_STOPPED) continue;
+        if (outcome == OUTCOME_NONE) break;
+        if (outcome == OUTCOME_FATAL) {
+            report_fatal_signal(process, delivery.signal);
+            linux_group_exit(WAIT_STATUS_SIGNALED(delivery.signal) | (default_dumps_core(delivery.signal) ? WAIT_STATUS_CORE : 0));
         }
-        if (from_syscall == RESTART_AFTER_STOP) from_syscall = RESTART_NONE;
-        if (from_syscall) {
-            if ((action->sa_flags & SA_RESTART) || from_syscall == RESTART_ALWAYS) restart_syscall(frame);
-            else frame->rax = (uint64_t)-EINTR;
-            from_syscall = RESTART_NONE;
-        }
-        uint64_t frame_mask = thread->restore_saved_mask ? thread->saved_blocked_signals : thread->blocked_signals;
-        thread->restore_saved_mask = 0;
-        struct kernel_sigaction delivered = *action;
-        if (action->sa_flags & SA_RESETHAND) action->sa_handler = SIG_DFL;
-        if (build_signal_frame(thread, frame, signal, &delivered, &information, frame_mask) < 0) {
-            report_fatal_signal(process, SIGSEGV);
-            linux_group_exit(WAIT_STATUS_SIGNALED(SIGSEGV) | WAIT_STATUS_CORE);
-        }
-        thread->blocked_signals |= delivered.sa_mask;
-        if (!(delivered.sa_flags & SA_NODEFER)) thread->blocked_signals |= SIGNAL_BIT(signal);
-        thread->blocked_signals &= ~UNBLOCKABLE_SIGNALS;
+        from_syscall = syscall_restart_apply(frame, from_syscall, &delivery.action);
+        handler_enter(thread, frame, &delivery);
         break;
     }
     if (from_syscall == RESTART_AFTER_STOP) from_syscall = stopped_here ? RESTART_ALWAYS : RESTART_NONE;
     if (from_syscall) restart_syscall(frame);
     if (thread->restore_saved_mask) {
-        thread->blocked_signals = thread->saved_blocked_signals;
+        signal_mask_set(thread, thread->saved_blocked_signals);
         thread->restore_saved_mask = 0;
     }
 }
@@ -507,23 +571,24 @@ static void deliver_signals(linux_thread_t *thread, trap_frame_t *frame, int fro
 /* Linux check_process_timers: the hard limit kills, the soft limit raises SIGXCPU and moves itself one second on. */
 static void cpu_limit_enforce(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
-    int state = accounting_cpu_limit_state(process);
-    if (state == CPU_LIMIT_NONE) return;
+    if (__atomic_load_n(&process->resource_limits[RLIMIT_CPU].rlim_cur, __ATOMIC_RELAXED) == RLIM_INFINITY) return;
     signal_information_t information = { .code = SI_KERNEL };
-    if (state == CPU_LIMIT_HARD) {
-        signal_send_process(process, SIGKILL, &information);
-        return;
-    }
-    process->resource_limits[RLIMIT_CPU].rlim_cur++;
-    signal_send_process(process, SIGXCPU, &information);
+    process_lock_acquire();   /* threads returning at once move the soft limit on only once */
+    int state = accounting_cpu_limit_state(process);
+    if (state == CPU_LIMIT_SOFT) process->resource_limits[RLIMIT_CPU].rlim_cur++;
+    if (state != CPU_LIMIT_NONE) signal_send_process(process, state == CPU_LIMIT_HARD ? SIGKILL : SIGXCPU, &information);
+    process_lock_release();
 }
 
-/* Runs on every return to user mode: group exit, signal handlers, syscall restart, register state check. */
+/* Runs on every return to user mode without the kernel lock: group exit, signal handlers, syscall restart, register check. */
 static void return_to_user(trap_frame_t *frame, int from_syscall) {
     linux_thread_t *thread = linux_current_thread();
     if (!thread) return;
     cpu_limit_enforce(thread);
-    io_uring_task_run(thread->process);
+    if (io_uring_task_work_pending(thread->process)) {
+        kernel_lock_acquire();   /* io_uring requests still run under the kernel lock; the return to user mode drops it */
+        io_uring_task_run(thread->process);
+    }
     for (;;) {
         cgroup_freeze_park(thread);
         deliver_signals(thread, frame, from_syscall);
@@ -654,14 +719,14 @@ static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     return 1;
 }
 
-/* A user-mode exception is kernel time of its thread from here to the return. The entry stub takes the kernel lock
-   for every user-mode exception but a page fault: that one tries the shared path first and takes it here if needed. */
+/* A user-mode exception is kernel time of its thread from here to the return; only a page fault the shared path
+   cannot resolve takes the kernel lock (docs/kernel/scheduler.md, "Removing the kernel lock"). */
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     int user_mode = TRAP_FRAME_USER_MODE(frame);
     if (thread && user_mode) accounting_kernel_enter(thread);
+    if (user_mode) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
     if (user_mode && frame->vector == EXCEPTION_PAGE_FAULT) {
-        interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
         if (thread && user_fault_shared(thread, frame, fault_address)) return 1;
         kernel_lock_acquire();
     }
@@ -672,39 +737,68 @@ void linux_signal_initialize(void) { idt_set_exception_hook(linux_exception_hook
 
 /* ── Syscalls ────────────────────────────────────────────────────────── */
 
+/* Linux do_sigaction: a handler that ignores the signal drops what is pending of it everywhere in the process. */
+static void action_install(linux_process_t *process, int signal, const struct kernel_sigaction *requested) {
+    struct kernel_sigaction *action = action_of(process, signal);
+    *action = *requested;
+    action->sa_mask &= ~UNBLOCKABLE_SIGNALS;
+    if (handler_ignores(process, signal)) discard_everywhere(process, SIGNAL_BIT(signal));
+}
+
+/* Without the kernel lock: the user copies run before and after the process lock. */
 static int64_t sys_rt_sigaction(uint64_t signal, uint64_t new_action, uint64_t old_action, uint64_t set_size) {
     if (set_size != sizeof(uint64_t) || !signal_valid(signal)) return -EINVAL;
     if (new_action && (signal == SIGKILL || signal == SIGSTOP)) return -EINVAL;
-    linux_process_t *process = linux_current_process();
-    struct kernel_sigaction *action = action_of(process, (int)signal);
-    struct kernel_sigaction requested, previous = *action;
+    struct kernel_sigaction requested, previous;
     if (new_action && copy_from_user(&requested, new_action, sizeof(requested)) < 0) return -EFAULT;
-    if (new_action) {
-        *action = requested;
-        action->sa_mask &= ~UNBLOCKABLE_SIGNALS;
-        if (handler_ignores(process, (int)signal)) {
-            pending_discard(&process->shared_pending, (int)signal);
-            for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-                pending_discard(&thread->linux_thread->pending, (int)signal);
-        }
-    }
+    linux_process_t *process = linux_current_process();
+    process_lock_acquire();
+    previous = *action_of(process, (int)signal);
+    if (new_action) action_install(process, (int)signal, &requested);
+    process_lock_release();
     if (old_action && copy_to_user(old_action, &previous, sizeof(previous)) < 0) return -EFAULT;
+    return 0;
+}
+
+/* Linux retarget_shared_pending: a process-wide signal this thread blocks from now on goes to a thread that takes it. */
+static void shared_pending_retarget(linux_thread_t *thread, uint64_t newly_blocked) {
+    uint64_t waiting = __atomic_load_n(&thread->process->shared_pending.mask, __ATOMIC_SEQ_CST) & newly_blocked;
+    if (!waiting) return;
+    process_lock_acquire();
+    for (; waiting; waiting &= waiting - 1) {
+        thread_t *chosen = signal_receiver(thread->process, __builtin_ctzll(waiting) + 1);
+        if (chosen) linux_thread_kick(chosen);
+    }
+    process_lock_release();
+}
+
+/* Only the thread itself writes its mask; senders read it atomically, so no lock is needed here. */
+void signal_mask_set(linux_thread_t *thread, uint64_t mask) {
+    uint64_t previous = thread->blocked_signals;
+    mask &= ~UNBLOCKABLE_SIGNALS;
+    __atomic_store_n(&thread->blocked_signals, mask, __ATOMIC_SEQ_CST);
+    shared_pending_retarget(thread, mask & ~previous);
+}
+
+static int mask_change(uint64_t how, uint64_t set, uint64_t previous, uint64_t *changed) {
+    switch (how) {
+    case SIG_BLOCK:   *changed = previous | set; break;
+    case SIG_UNBLOCK: *changed = previous & ~set; break;
+    case SIG_SETMASK: *changed = set; break;
+    default: return -EINVAL;
+    }
+    *changed &= ~UNBLOCKABLE_SIGNALS;
     return 0;
 }
 
 static int64_t sys_rt_sigprocmask(uint64_t how, uint64_t new_set, uint64_t old_set, uint64_t set_size) {
     if (set_size != sizeof(uint64_t)) return -EINVAL;
     linux_thread_t *thread = linux_current_thread();
-    uint64_t set = 0, previous = thread->blocked_signals;
+    uint64_t set = 0, previous = thread->blocked_signals, changed;
     if (new_set) {
         if (get_user(set, new_set) < 0) return -EFAULT;
-        switch (how) {
-        case SIG_BLOCK:   thread->blocked_signals |= set; break;
-        case SIG_UNBLOCK: thread->blocked_signals &= ~set; break;
-        case SIG_SETMASK: thread->blocked_signals = set; break;
-        default: return -EINVAL;
-        }
-        thread->blocked_signals &= ~UNBLOCKABLE_SIGNALS;
+        if (mask_change(how, set, previous, &changed) < 0) return -EINVAL;
+        signal_mask_set(thread, changed);
     }
     return old_set ? put_user(previous, old_set) : 0;
 }
@@ -712,8 +806,9 @@ static int64_t sys_rt_sigprocmask(uint64_t how, uint64_t new_set, uint64_t old_s
 static int64_t sys_rt_sigpending(uint64_t set, uint64_t set_size) {
     if (set_size != sizeof(uint64_t)) return -EINVAL;
     linux_thread_t *thread = linux_current_thread();
-    uint64_t pending = (thread->pending.mask | thread->process->shared_pending.mask) & thread->blocked_signals;
-    return put_user(pending, set);
+    uint64_t pending = __atomic_load_n(&thread->pending.mask, __ATOMIC_RELAXED) |
+                       __atomic_load_n(&thread->process->shared_pending.mask, __ATOMIC_RELAXED);
+    return put_user(pending & thread->blocked_signals, set);
 }
 
 static int64_t sys_rt_sigreturn(void) {
@@ -741,7 +836,7 @@ static int64_t sys_rt_sigreturn(void) {
         *(uint32_t *)(fpu_state + FXSAVE_MXCSR_OFFSET) &= MXCSR_VALID_BITS;
         __asm__ volatile ("fxrstor (%0)" :: "r"(fpu_state) : "memory");
     }
-    thread->blocked_signals = context.uc_sigmask & ~UNBLOCKABLE_SIGNALS;
+    signal_mask_set(thread, context.uc_sigmask);
     return (int64_t)frame->rax;
 }
 
@@ -752,7 +847,7 @@ static int64_t sys_rt_sigsuspend(uint64_t mask, uint64_t set_size) {
     linux_thread_t *thread = linux_current_thread();
     thread->saved_blocked_signals = thread->blocked_signals;
     thread->restore_saved_mask    = 1;
-    thread->blocked_signals       = requested & ~UNBLOCKABLE_SIGNALS;
+    signal_mask_set(thread, requested);
     while (linux_sleep(0) != WAIT_INTERRUPTED) { }
     return -EINTR;
 }
@@ -764,8 +859,8 @@ static int64_t sys_pause(void) {
 
 /* Linux real_blocked: the waited-for signals are unblocked for the wait, and the old mask keeps them from being ignored. */
 static int64_t end_timed_wait(linux_thread_t *thread, int64_t result) {
-    thread->blocked_signals = thread->real_blocked_signals;
-    thread->real_blocked_signals = 0;
+    signal_mask_set(thread, thread->real_blocked_signals);
+    __atomic_store_n(&thread->real_blocked_signals, 0, __ATOMIC_RELEASE);
     return result;
 }
 
@@ -800,8 +895,8 @@ static int64_t sys_rt_sigtimedwait(uint64_t set_address, uint64_t information_ad
         deadline_tick = linux_deadline_from_timespec(&timeout, CLOCK_MONOTONIC, 0);
     }
     linux_thread_t *thread = linux_current_thread();
-    thread->real_blocked_signals = thread->blocked_signals;
-    thread->blocked_signals &= ~set;
+    __atomic_store_n(&thread->real_blocked_signals, thread->blocked_signals, __ATOMIC_RELEASE);
+    signal_mask_set(thread, thread->blocked_signals & ~set);
     return end_timed_wait(thread, wait_for_signal(thread, set, deadline_tick, information_address));
 }
 
@@ -835,7 +930,7 @@ static int kill_permitted(linux_process_t *target, int signal) {
 
 static int64_t send_user_signal(linux_process_t *target, int signal, const signal_information_t *information) {
     if (!kill_permitted(target, signal)) return -EPERM;
-    return signal ? signal_send_process(target, signal, information) : 0;
+    return signal ? process_signal_queue(target, signal, information) : 0;
 }
 
 /* kill(-1): every process but init and the caller; refusals count as sent, like Linux. */
@@ -864,16 +959,24 @@ static int64_t kill_group(int32_t group, int signal, const signal_information_t 
     return delivered ? 0 : result;
 }
 
-static int64_t sys_kill(int32_t pid, int32_t signal) {
-    if (signal && !signal_valid(signal)) return -EINVAL;
-    signal_information_t information = user_signal_information();
+static int64_t kill_target(int32_t pid, int signal, const signal_information_t *information) {
     if (pid > 0) {
         linux_process_t *target = linux_process_find(pid);
-        return target ? send_user_signal(target, signal, &information) : -ESRCH;
+        return target ? send_user_signal(target, signal, information) : -ESRCH;
     }
+    if (pid == -1) return kill_everyone(signal, information);
+    return kill_group(pid == 0 ? linux_current_process()->process_group : -pid, signal, information);
+}
+
+/* Without the kernel lock: the lookup and the send share one hold of the process lock, so the target cannot be freed between. */
+static int64_t sys_kill(int32_t pid, int32_t signal) {
+    if (signal && !signal_valid(signal)) return -EINVAL;
     if (pid == INT32_MIN) return -ESRCH;
-    if (pid == -1) return kill_everyone(signal, &information);
-    return kill_group(pid == 0 ? linux_current_process()->process_group : -pid, signal, &information);
+    signal_information_t information = user_signal_information();
+    process_lock_acquire();
+    int64_t result = kill_target(pid, signal, &information);
+    process_lock_release();
+    return result;
 }
 
 /* The group has stopped members and became orphaned: POSIX sends its members SIGHUP, then SIGCONT. */
@@ -892,6 +995,7 @@ static void orphaned_group_hangup(int32_t group, int32_t session) {
 }
 
 void signal_process_exited(linux_process_t *process, linux_process_t *first_orphan, int orphan_count) {
+    process_lock_acquire();
     if (process->stopped) {
         process->stopped = 0;
         stopped_process_count--;
@@ -899,32 +1003,52 @@ void signal_process_exited(linux_process_t *process, linux_process_t *first_orph
     orphaned_group_hangup(process->process_group, process->session);
     for (linux_process_t *child = first_orphan; orphan_count > 0 && child; child = child->next_sibling, orphan_count--)
         orphaned_group_hangup(child->process_group, child->session);
+    process_lock_release();
 }
 
 void signal_send_group(int32_t group, int signal) {
     signal_information_t information = { .code = SI_KERNEL };
+    process_lock_acquire();
     for (linux_process_t *member = linux_process_table(); member; member = member->next_in_table)
-        if (!member->zombie && member->process_group == group) signal_send_process(member, signal, &information);
+        if (!member->zombie && member->process_group == group) process_signal_queue(member, signal, &information);
+    process_lock_release();
 }
 
-int signal_group_orphaned(int32_t group, int32_t session) { return group_orphaned(group, session); }
+int signal_group_orphaned(int32_t group, int32_t session) {
+    process_lock_acquire();
+    int orphaned = group_orphaned(group, session);
+    process_lock_release();
+    return orphaned;
+}
 
 int signal_blocked_or_ignored(const linux_thread_t *thread, int signal) {
-    return (thread->blocked_signals & SIGNAL_BIT(signal)) || action_of(thread->process, signal)->sa_handler == SIG_IGN;
+    process_lock_acquire();
+    int result = (thread->blocked_signals & SIGNAL_BIT(signal)) || action_of(thread->process, signal)->sa_handler == SIG_IGN;
+    process_lock_release();
+    return result;
 }
 
 void signal_send_all_processes(int signal) {
     signal_information_t information = { .code = SI_KERNEL };
+    process_lock_acquire();
     for (linux_process_t *target = linux_process_table(); target; target = target->next_in_table)
-        if (!target->zombie) signal_send_process(target, signal, &information);
+        if (!target->zombie) process_signal_queue(target, signal, &information);
+    process_lock_release();
+}
+
+static int64_t thread_target_send(int64_t group, int64_t tid, uint64_t signal, const signal_information_t *information) {
+    linux_thread_t *target = linux_thread_find((int32_t)tid);
+    if (!target || (group > 0 && linux_pid(target->process) != group)) return -ESRCH;
+    if (!kill_permitted(target->process, (int)signal)) return -EPERM;
+    return signal ? thread_signal_queue(target, (int)signal, information) : 0;
 }
 
 static int64_t send_to_thread(int64_t group, int64_t tid, uint64_t signal, const signal_information_t *information) {
     if (tid <= 0 || (signal && !signal_valid(signal))) return -EINVAL;
-    linux_thread_t *target = linux_thread_find((int32_t)tid);
-    if (!target || (group > 0 && linux_pid(target->process) != group)) return -ESRCH;
-    if (!kill_permitted(target->process, (int)signal)) return -EPERM;
-    return signal ? signal_send_thread(target, (int)signal, information) : 0;
+    process_lock_acquire();
+    int64_t result = thread_target_send(group, tid, signal, information);
+    process_lock_release();
+    return result;
 }
 
 static signal_information_t thread_kill_information(void) {
@@ -963,10 +1087,11 @@ static int64_t sys_rt_sigqueueinfo(int32_t pid, int32_t signal, uint64_t informa
     int result = copy_queued_information(information_address, &information);
     if (result < 0) return result;
     if (impersonates_kernel(&information) && pid != linux_pid(linux_current_process())) return -EPERM;
+    process_lock_acquire();
     linux_process_t *target = linux_process_find((int32_t)pid);
-    if (!target) return -ESRCH;
-    if (signal && !signal_valid(signal)) return -EINVAL;
-    return send_user_signal(target, signal, &information);
+    int64_t sent = !target ? -ESRCH : signal && !signal_valid(signal) ? -EINVAL : send_user_signal(target, signal, &information);
+    process_lock_release();
+    return sent;
 }
 
 static int64_t sys_rt_tgsigqueueinfo(int32_t group, int32_t tid, int32_t signal, uint64_t information_address) {

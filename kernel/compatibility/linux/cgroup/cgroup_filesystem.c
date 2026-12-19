@@ -2,6 +2,7 @@
 #include "cgroup_internal.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "vfs/cache/dentry.h"
+#include "vfs/vfs_lock.h"
 #include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
 
@@ -199,7 +200,7 @@ static int file_node_create(vnode_t *directory, const cgroup_file_t *file, vnode
     return 0;
 }
 
-static int directory_lookup(vnode_t *directory, const char *name, vnode_t **out) {
+static int lookup_locked(vnode_t *directory, const char *name, vnode_t **out) {
     cgroup_t *cgroup = directory->private;
     if (cgroup->removed) return VFS_ERROR_NOT_FOUND;
     cgroup_t *child = cgroup_child_find(cgroup, name);
@@ -212,6 +213,13 @@ static int directory_lookup(vnode_t *directory, const char *name, vnode_t **out)
     return file ? file_node_create(directory, file, out) : VFS_ERROR_NOT_FOUND;
 }
 
+static int directory_lookup(vnode_t *directory, const char *name, vnode_t **out) {
+    cgroup_lock_acquire();
+    int result = lookup_locked(directory, name, out);
+    cgroup_lock_release();
+    return result;
+}
+
 static void entry_fill(vfs_directory_entry_t *entry, const char *name, uint16_t type, uint64_t inode_number) {
     uint32_t index = 0;
     for (; index < VFS_NAME_MAX && name[index]; index++) entry->name[index] = name[index];
@@ -220,7 +228,7 @@ static void entry_fill(vfs_directory_entry_t *entry, const char *name, uint16_t 
     entry->inode_number = inode_number;
 }
 
-static int directory_readdir(vnode_t *directory, uint64_t *cursor, vfs_directory_entry_t *entry) {
+static int readdir_locked(vnode_t *directory, uint64_t *cursor, vfs_directory_entry_t *entry) {
     cgroup_t *cgroup = directory->private;
     if (*cursor < READDIR_FIRST_FILE) {
         entry->name[0] = '.'; entry->name[1] = *cursor ? '.' : '\0'; entry->name[2] = '\0';
@@ -247,18 +255,28 @@ static int directory_readdir(vnode_t *directory, uint64_t *cursor, vfs_directory
     return 1;
 }
 
+static int directory_readdir(vnode_t *directory, uint64_t *cursor, vfs_directory_entry_t *entry) {
+    cgroup_lock_acquire();
+    int result = readdir_locked(directory, cursor, entry);
+    cgroup_lock_release();
+    return result;
+}
+
 /* mkdir makes a cgroup; kernfs has no regular-file creation (EACCES). */
 static int directory_create(vnode_t *directory, const char *name, uint32_t mode, vnode_t **out) {
     if ((mode & VFS_TYPE_MASK) != VFS_TYPE_DIR) return -EACCES;
     cgroup_t *made;
+    cgroup_lock_acquire();
     int result = cgroup_make(directory->private, name, &made);
-    if (result < 0) return result;
-    vnode_retain(&made->directory);
-    *out = &made->directory;
-    return 0;
+    if (result == 0) {
+        vnode_retain(&made->directory);
+        *out = &made->directory;
+    }
+    cgroup_lock_release();
+    return result;
 }
 
-static int directory_unlink(vnode_t *directory, const char *name, int remove_directory) {
+static int unlink_locked(vnode_t *directory, const char *name, int remove_directory) {
     cgroup_t *cgroup = directory->private;
     int is_cgroup = cgroup_child_find(cgroup, name) != NULL;
     if (!remove_directory) return is_cgroup ? VFS_ERROR_IS_DIRECTORY : -EPERM;
@@ -266,12 +284,26 @@ static int directory_unlink(vnode_t *directory, const char *name, int remove_dir
     return cgroup_remove(cgroup, name);
 }
 
+static int directory_unlink(vnode_t *directory, const char *name, int remove_directory) {
+    cgroup_lock_acquire();
+    int result = unlink_locked(directory, name, remove_directory);
+    cgroup_lock_release();
+    return result;
+}
+
 /* Linux cgroup_rename through kernfs: only a cgroup moves, and not to another parent. */
-static int directory_rename(vnode_t *old_directory, const char *old_name, vnode_t *new_directory, const char *new_name) {
+static int rename_locked(vnode_t *old_directory, const char *old_name, vnode_t *new_directory, const char *new_name) {
     cgroup_t *parent = old_directory->private, *cgroup = cgroup_child_find(parent, old_name);
     if (!cgroup) return file_named(parent, old_name) ? -ENOTDIR : VFS_ERROR_NOT_FOUND;
     if (new_directory != old_directory) return -EIO;
     return cgroup_rename(cgroup, new_name);
+}
+
+static int directory_rename(vnode_t *old_directory, const char *old_name, vnode_t *new_directory, const char *new_name) {
+    cgroup_lock_acquire();
+    int result = rename_locked(old_directory, old_name, new_directory, new_name);
+    cgroup_lock_release();
+    return result;
 }
 
 /* chown and chmod of a cgroup directory move the delegation files with it: their cached names are dropped. */
@@ -286,7 +318,9 @@ static int directory_set_attributes(vnode_t *vnode, const vfs_attributes_t *attr
 }
 
 static void directory_release(vnode_t *vnode) {
+    cgroup_lock_acquire();
     if (vnode_release_finish(vnode)) cgroup_directory_released(vnode->private);
+    cgroup_lock_release();
 }
 
 static vnode_ops_t directory_operations = {
@@ -295,9 +329,12 @@ static vnode_ops_t directory_operations = {
 };
 
 cgroup_t *cgroup_from_descriptor(int descriptor) {
-    open_file_t *file = fd_get(linux_current_process()->files, descriptor);
-    if (!file || !file->vnode || file->vnode->ops != &directory_operations) return NULL;
-    return file->vnode->private;
+    open_file_t *file = fd_get_current_reference(descriptor);
+    if (!file) return NULL;
+    cgroup_t *cgroup = file->vnode && file->vnode->ops == &directory_operations ? file->vnode->private : NULL;
+    if (cgroup) cgroup_get(cgroup);
+    open_file_release(file);
+    return cgroup;
 }
 
 /* ── Interface file I/O ──────────────────────────────────────────────── */
@@ -313,7 +350,7 @@ static int file_open(vnode_t *vnode, open_file_t *file) {
     if (!(node->file->flags & CGROUP_FILE_NOTIFIES)) return 0;
     uint64_t *seen = kmalloc(sizeof(*seen));
     if (!seen) return -ENOMEM;
-    *seen = node->cgroup->notify_generation[cgroup_file_slot(node->file)];
+    *seen = __atomic_load_n(&node->cgroup->notify_generation[cgroup_file_slot(node->file)], __ATOMIC_ACQUIRE);
     file->private_data = seen;
     file->operations = &notifying_operations;
     return 0;
@@ -331,7 +368,9 @@ static int64_t text_copy(const cgroup_text_t *text, void *buffer, uint64_t offse
 static int64_t generated_read(void (*show)(cgroup_t *, cgroup_text_t *), cgroup_t *cgroup, void *buffer,
                               const uint64_t range[2]) {
     cgroup_text_t text = { 0 };
+    cgroup_lock_acquire();
     show(cgroup, &text);
+    cgroup_lock_release();
     int64_t result = text_copy(&text, buffer, range[0], range[1]);
     kfree(text.data);
     return result;
@@ -342,6 +381,17 @@ static int64_t file_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t
     if (!node->file->show) return -EACCES;
     const uint64_t range[2] = { offset, length };
     return generated_read(node->file->show, node->cgroup, buffer, range);
+}
+
+/* The VFS lock ranks before the cgroup lock and is held here because the command may drop cached names. */
+static int command_run(const cgroup_file_node_t *node, char *command) {
+    if (node->file->flags & CGROUP_FILE_LOCKS_ITSELF) return node->file->write(node->cgroup, command);
+    vfs_lock_acquire();
+    cgroup_lock_acquire();
+    int result = node->file->write(node->cgroup, command);
+    cgroup_lock_release();
+    vfs_lock_release();
+    return result;
 }
 
 /* One write is one command, stripped of surrounding whitespace like Linux strstrip. */
@@ -357,7 +407,7 @@ static int64_t file_write(vnode_t *vnode, const void *buffer, uint64_t offset, u
     while (end && is_space(command[end - 1])) end--;
     while (start < end && is_space(command[start])) start++;
     command[end] = '\0';
-    int result = node->file->write(node->cgroup, command + start);
+    int result = command_run(node, command + start);
     kfree(command);
     return result < 0 ? result : (int64_t)length;
 }
@@ -365,12 +415,16 @@ static int64_t file_write(vnode_t *vnode, const void *buffer, uint64_t offset, u
 /* Shells open with O_TRUNC; interface files ignore it, as on Linux. */
 static int file_truncate(vnode_t *vnode, uint64_t size) { (void)vnode; (void)size; return 0; }
 
+/* cgroup_notify takes a reference to notify_vnode under the cgroup lock, so the release decides under it too. */
 static void file_release(vnode_t *vnode) {
-    if (!vnode_release_finish(vnode)) return;
-    cgroup_file_node_t *node = vnode->private;
-    cgroup_notify_slot_t slot = cgroup_file_slot(node->file);
-    if (node->cgroup->notify_vnode[slot] == vnode) node->cgroup->notify_vnode[slot] = NULL;
-    cgroup_put(node->cgroup);
+    cgroup_lock_acquire();
+    cgroup_file_node_t *node = vnode_release_finish(vnode) ? vnode->private : NULL;
+    if (node) {
+        cgroup_notify_slot_t slot = cgroup_file_slot(node->file);
+        if (node->cgroup->notify_vnode[slot] == vnode) node->cgroup->notify_vnode[slot] = NULL;
+        cgroup_put(node->cgroup);
+    }
+    cgroup_lock_release();
     kfree(node);
 }
 
@@ -389,7 +443,7 @@ static vnode_ops_t file_operations = {
 /* kernfs notify: a change since the file last read from offset 0 makes it POLLPRI | POLLERR; the wake-up comes from the cgroup. */
 static int64_t notifying_read(open_file_t *file, void *buffer, uint64_t count) {
     const cgroup_file_node_t *node = file->vnode->private;
-    if (file->position == 0) *(uint64_t *)file->private_data = node->cgroup->notify_generation[cgroup_file_slot(node->file)];
+    if (file->position == 0) *(uint64_t *)file->private_data = __atomic_load_n(&node->cgroup->notify_generation[cgroup_file_slot(node->file)], __ATOMIC_ACQUIRE);
     int64_t result = vfs_read(file->vnode, buffer, file->position, count);
     if (result > 0) file->position += (uint64_t)result;
     return result;
@@ -398,7 +452,7 @@ static int64_t notifying_read(open_file_t *file, void *buffer, uint64_t count) {
 static int notifying_poll(open_file_t *file, poll_table_t *table) {
     const cgroup_file_node_t *node = file->vnode->private;
     poll_wait(table, &node->cgroup->event_waiters);
-    int changed = *(uint64_t *)file->private_data != node->cgroup->notify_generation[cgroup_file_slot(node->file)];
+    int changed = *(uint64_t *)file->private_data != __atomic_load_n(&node->cgroup->notify_generation[cgroup_file_slot(node->file)], __ATOMIC_ACQUIRE);
     return POLLIN | (changed ? POLLPRI | POLLERR : 0);
 }
 
@@ -421,7 +475,13 @@ static void self_cgroup_show(cgroup_t *cgroup, cgroup_text_t *text) {
 /* The unified hierarchy's line only ("0::/path"), as on a cgroup2-only Linux. */
 int64_t cgroup_process_read(struct linux_process *process, void *buffer, uint64_t offset, uint64_t length) {
     const uint64_t range[2] = { offset, length };
-    return generated_read(self_cgroup_show, process->cgroup ? process->cgroup : cgroup_root(), buffer, range);
+    cgroup_lock_acquire();
+    cgroup_t *cgroup = process->cgroup ? process->cgroup : cgroup_root();
+    cgroup_get(cgroup);
+    cgroup_lock_release();
+    int64_t result = generated_read(self_cgroup_show, cgroup, buffer, range);
+    cgroup_put(cgroup);
+    return result;
 }
 
 void cgroup_filesystem_initialize(cgroup_t *root) {

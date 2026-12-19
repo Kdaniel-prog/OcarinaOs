@@ -1,6 +1,7 @@
 #include "compatibility/linux/process/task.h"
 #include "mm/heap/heap.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "vfs/vfs_lock.h"
 #include "sched/timer.h"
 #include <stddef.h>
 
@@ -102,7 +103,7 @@ static void eventfd_release(open_file_t *file) {
 }
 
 static const file_operations_t eventfd_operations = {
-    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = eventfd_release, .lock_free = 1,
+    .read = eventfd_read, .write = eventfd_write, .poll = eventfd_poll, .release = eventfd_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 int open_file_is_eventfd(const open_file_t *file) { return file->operations == &eventfd_operations; }
@@ -125,17 +126,18 @@ static int64_t sys_eventfd2(uint64_t initial, uint64_t flags) {
     event->counter   = (uint32_t)initial;
     event->semaphore = (flags & EFD_SEMAPHORE) != 0;
     file->private_data = event;
-    return fd_install(linux_current_process()->files, file, 0, (flags & EFD_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & EFD_CLOEXEC) != 0);
 }
 
 static int64_t sys_eventfd(uint64_t initial) { return sys_eventfd2(initial, 0); }
 
 /* ── timerfd (10 ms tick resolution) ─────────────────────────────────── */
 
-/* lock (interrupts off: the expiry runs in an interrupt) guards the expiration fields. */
+/* lock (interrupts off: the expiry runs in an interrupt) guards the expiration fields; settime_lock orders cancel and arm. */
 typedef struct timerfd {
     timer_event_t      timer;            /* first member: expire() gets the timerfd */
     spinlock_t         lock;
+    sleep_lock_t       settime_lock;     /* two timerfd_settime calls must not arm the event on two CPUs at once */
     int                clock;
     uint64_t           expiration_tick;  /* 0 = disarmed */
     uint64_t           interval_ticks;
@@ -202,7 +204,7 @@ static int64_t timerfd_read(open_file_t *file, void *buffer, uint64_t count) {
 }
 
 static const file_operations_t timerfd_operations = {
-    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release, .lock_free = 1,
+    .read = timerfd_read, .poll = timerfd_poll, .release = timerfd_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {
@@ -215,14 +217,17 @@ static int64_t sys_timerfd_create(uint64_t clock, uint64_t flags) {
     timer_event_initialize(&timer->timer, timerfd_expire);
     timer->clock = (int)clock;
     file->private_data = timer;
-    return fd_install(linux_current_process()->files, file, 0, (flags & TFD_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & TFD_CLOEXEC) != 0);
 }
 
-static timerfd_t *timerfd_from_fd(int64_t fd, int64_t *error) {
-    open_file_t *file = fd_get(linux_current_process()->files, (int)fd);
+/* The timerfd's file with a reference, so a close in another thread cannot free the timer during the call. */
+static open_file_t *timerfd_file_from_fd(int64_t fd, int64_t *error) {
+    open_file_t *file = fd_get_current_reference((int)fd);
     if (!file) { *error = -EBADF; return NULL; }
-    if (file->operations != &timerfd_operations) { *error = -EINVAL; return NULL; }
-    return file->private_data;
+    if (file->operations == &timerfd_operations) return file;
+    open_file_release(file);
+    *error = -EINVAL;
+    return NULL;
 }
 
 static void ticks_to_timespec(uint64_t ticks, struct timespec *time) {
@@ -244,6 +249,23 @@ static int timespec_valid(const struct timespec *time) {
     return time->tv_sec >= 0 && time->tv_nsec >= 0 && time->tv_nsec < NANOSECONDS_PER_SECOND;
 }
 
+/* Replaces the timer's setting and returns the old one in *old_value. */
+static void timerfd_set(timerfd_t *timer, const struct itimerspec *value, int absolute, struct itimerspec *old_value) {
+    sleep_lock_acquire(&timer->settime_lock);
+    timerfd_current_value(timer, old_value);
+    timer_event_cancel(&timer->timer);
+    uint64_t expiration_tick = 0;
+    if (value->it_value.tv_sec || value->it_value.tv_nsec)
+        expiration_tick = linux_deadline_from_timespec(&value->it_value, timer->clock, absolute);
+    uint64_t lock_flags = spinlock_acquire_save(&timer->lock);
+    timer->expirations     = 0;
+    timer->interval_ticks  = linux_timespec_to_ticks(&value->it_interval);
+    timer->expiration_tick = expiration_tick;
+    spinlock_release_restore(&timer->lock, lock_flags);
+    if (expiration_tick) timer_event_arm(&timer->timer, expiration_tick * NANOSECONDS_PER_TICK);
+    sleep_lock_release(&timer->settime_lock);
+}
+
 /* Linux order: copy the new value, check flags and value, find the timer, then write the old value back. */
 static int64_t sys_timerfd_settime(int64_t fd, uint64_t flags, uint64_t new_address, uint64_t old_address) {
     struct itimerspec value;
@@ -251,29 +273,21 @@ static int64_t sys_timerfd_settime(int64_t fd, uint64_t flags, uint64_t new_addr
     if ((flags & ~(uint64_t)TFD_TIMER_ABSTIME) || !timespec_valid(&value.it_value) || !timespec_valid(&value.it_interval))
         return -EINVAL;
     int64_t error = 0;
-    timerfd_t *timer = timerfd_from_fd(fd, &error);
-    if (!timer) return error;
+    open_file_t *file = timerfd_file_from_fd(fd, &error);
+    if (!file) return error;
     struct itimerspec old_value;
-    timerfd_current_value(timer, &old_value);
-    timer_event_cancel(&timer->timer);
-    uint64_t expiration_tick = 0;
-    if (value.it_value.tv_sec || value.it_value.tv_nsec)
-        expiration_tick = linux_deadline_from_timespec(&value.it_value, timer->clock, (flags & TFD_TIMER_ABSTIME) != 0);
-    uint64_t lock_flags = spinlock_acquire_save(&timer->lock);
-    timer->expirations     = 0;
-    timer->interval_ticks  = linux_timespec_to_ticks(&value.it_interval);
-    timer->expiration_tick = expiration_tick;
-    spinlock_release_restore(&timer->lock, lock_flags);
-    if (expiration_tick) timer_event_arm(&timer->timer, expiration_tick * NANOSECONDS_PER_TICK);
+    timerfd_set(file->private_data, &value, (flags & TFD_TIMER_ABSTIME) != 0, &old_value);
+    open_file_release(file);
     return old_address ? copy_to_user(old_address, &old_value, sizeof(old_value)) : 0;
 }
 
 static int64_t sys_timerfd_gettime(int64_t fd, uint64_t value_address) {
     int64_t error = 0;
-    timerfd_t *timer = timerfd_from_fd(fd, &error);
-    if (!timer) return error;
+    open_file_t *file = timerfd_file_from_fd(fd, &error);
+    if (!file) return error;
     struct itimerspec value;
-    timerfd_current_value(timer, &value);
+    timerfd_current_value(file->private_data, &value);
+    open_file_release(file);
     return copy_to_user(value_address, &value, sizeof(value));
 }
 
@@ -298,20 +312,28 @@ static int64_t sys_memfd_create(uint64_t name_address, uint64_t flags) {
     int result = open_file_from_vnode(vn, path, O_RDWR, &file);
     vnode_release(vn);
     if (result < 0) return result;
-    return fd_install(linux_current_process()->files, file, 0, (flags & MFD_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & MFD_CLOEXEC) != 0);
 }
 
 /* Linux memfd_add_seals: on a file open for writing, before F_SEAL_SEAL; F_SEAL_WRITE needs no writable shared mapping. */
-int64_t memfd_add_seals(open_file_t *file, uint32_t seals) {
+static int64_t seals_add(open_file_t *file, uint32_t seals) {
     vnode_t *vnode = file->vnode;
     if (!vnode || !(vnode->flags & VNODE_FLAG_SEALABLE) || (seals & ~(uint32_t)VNODE_SEALS_ALL)) return -EINVAL;
     if ((file->status_flags & O_ACCMODE) == O_RDONLY) return -EPERM;
     if (vnode->seals & VNODE_SEAL_SEAL) return -EPERM;
     if ((seals & VNODE_SEAL_EXEC) && (vnode->permissions & EXECUTE_BITS))
         seals |= VNODE_SEAL_SHRINK | VNODE_SEAL_GROW | VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE;
-    if ((seals & VNODE_SEAL_WRITE) && !(vnode->seals & VNODE_SEAL_WRITE) && vnode->writable_mappings) return -EBUSY;
+    if ((seals & VNODE_SEAL_WRITE) && !(vnode->seals & VNODE_SEAL_WRITE) && !vnode_writable_mappings_deny(vnode)) return -EBUSY;
     vnode->seals |= (uint8_t)seals;
     return 0;
+}
+
+/* Writes to a memfd check its seals under the VFS lock (ramfs), so seals change under it too. */
+int64_t memfd_add_seals(open_file_t *file, uint32_t seals) {
+    vfs_lock_acquire();
+    int64_t result = seals_add(file, seals);
+    vfs_lock_release();
+    return result;
 }
 
 int64_t memfd_get_seals(open_file_t *file) {

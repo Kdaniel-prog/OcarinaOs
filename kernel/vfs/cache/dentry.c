@@ -1,13 +1,14 @@
 /* kernel/vfs/cache/dentry.c — dentry cache: hashed (parent, name) entries and an LRU of unused ones (see docs/kernel/filesystems.md). */
 #include "dentry.h"
 #include "mm/heap/heap.h"
+#include "vfs/vfs_lock.h"
 #include <stddef.h>
 
 #define HASH_BUCKETS     512     /* power of two */
 #define UNUSED_MAXIMUM   1024    /* unreferenced dentries kept cached; older ones are freed with their vnodes */
 #define DELETED_SUFFIX   " (deleted)"
 
-/* The kernel lock serializes every caller; nothing here sleeps except vnode_release after a dentry is detached. */
+/* The VFS lock serializes every caller (each public function takes it); vnode_release after a detach may sleep. */
 static slab_cache_t dentry_cache = SLAB_CACHE(dentry_t);
 static dentry_t    *buckets[HASH_BUCKETS];
 static dentry_t    *unused_newest, *unused_oldest;
@@ -106,6 +107,7 @@ dentry_t *dentry_allocate(dentry_t *parent, const char *name, vnode_t *vnode) {
     if (!dentry) return NULL;
     *dentry = (dentry_t){ .reference_count = 1 };
     if (name_store(dentry, name) < 0) { kfree(dentry); return NULL; }
+    vfs_lock_acquire();
     dentry->parent = parent;
     if (parent) parent->reference_count++;
     dentry->vnode = vnode;
@@ -113,31 +115,46 @@ dentry_t *dentry_allocate(dentry_t *parent, const char *name, vnode_t *vnode) {
         dentry->alias_next = vnode->aliases;
         vnode->aliases = dentry;
     }
+    vfs_lock_release();
     return dentry;
 }
 
-void dentry_retain(dentry_t *dentry) {
+static void retain(dentry_t *dentry) {
     if (dentry->reference_count++ == 0 && (dentry->flags & DENTRY_UNUSED)) unused_unlink(dentry);
 }
 
-void dentry_release(dentry_t *dentry) {
+void dentry_retain(dentry_t *dentry) {
+    vfs_lock_acquire();
+    retain(dentry);
+    vfs_lock_release();
+}
+
+static void release(dentry_t *dentry) {
     if (!dentry || --dentry->reference_count) return;
     if (!(dentry->flags & DENTRY_HASHED)) { dentry_free(dentry); return; }
     unused_push(dentry);
     unused_trim();
 }
 
-dentry_t *dentry_cache_find(dentry_t *parent, const char *name) {
-    uint64_t length = name_length_of(name);
-    for (dentry_t *dentry = *bucket_of(parent, name, length); dentry; dentry = dentry->hash_next) {
-        if (dentry->parent != parent || !names_equal(dentry, name, length)) continue;
-        dentry_retain(dentry);
-        return dentry;
-    }
-    return NULL;
+void dentry_release(dentry_t *dentry) {
+    if (!dentry) return;
+    vfs_lock_acquire();
+    release(dentry);
+    vfs_lock_release();
 }
 
-void dentry_hash(dentry_t *dentry) {
+dentry_t *dentry_cache_find(dentry_t *parent, const char *name) {
+    uint64_t length = name_length_of(name);
+    dentry_t *found = NULL;
+    vfs_lock_acquire();
+    for (dentry_t *dentry = *bucket_of(parent, name, length); dentry && !found; dentry = dentry->hash_next)
+        if (dentry->parent == parent && names_equal(dentry, name, length)) found = dentry;
+    if (found) retain(found);
+    vfs_lock_release();
+    return found;
+}
+
+static void hash(dentry_t *dentry) {
     if (dentry->flags & (DENTRY_HASHED | DENTRY_MOUNT_ROOT)) return;
     dentry_t **bucket = bucket_of(dentry->parent, dentry->name, dentry->name_length);
     for (dentry_t *other = *bucket; other; other = other->hash_next)
@@ -147,7 +164,13 @@ void dentry_hash(dentry_t *dentry) {
     dentry->flags |= DENTRY_HASHED;
 }
 
-void dentry_drop(dentry_t *dentry) {
+void dentry_hash(dentry_t *dentry) {
+    vfs_lock_acquire();
+    hash(dentry);
+    vfs_lock_release();
+}
+
+static void drop(dentry_t *dentry) {
     if (!(dentry->flags & DENTRY_HASHED)) return;
     hash_unlink(dentry);
     if (dentry->flags & DENTRY_UNUSED) {
@@ -156,22 +179,32 @@ void dentry_drop(dentry_t *dentry) {
     }
 }
 
+void dentry_drop(dentry_t *dentry) {
+    vfs_lock_acquire();
+    drop(dentry);
+    vfs_lock_release();
+}
+
 /* Freeing a dentry may sleep in vnode_release, so both scans start over after every drop. */
 void dentry_drop_aliases_in(dentry_t *parent, vnode_t *vnode) {
+    vfs_lock_acquire();
     for (dentry_t *alias = vnode->aliases; alias; ) {
         if (alias->parent != parent || !(alias->flags & DENTRY_HASHED)) { alias = alias->alias_next; continue; }
-        dentry_drop(alias);
+        drop(alias);
         alias = vnode->aliases;
     }
+    vfs_lock_release();
 }
 
 void dentry_prune_children(dentry_t *directory) {
+    vfs_lock_acquire();
     for (uint32_t bucket = 0; bucket < HASH_BUCKETS; bucket++)
         for (dentry_t *dentry = buckets[bucket]; dentry; ) {
             if (dentry->parent != directory || !(dentry->flags & DENTRY_UNUSED)) { dentry = dentry->hash_next; continue; }
-            dentry_drop(dentry);
+            drop(dentry);
             dentry = buckets[bucket];
         }
+    vfs_lock_release();
 }
 
 static int descends_from(const dentry_t *dentry, const dentry_t *ancestor) {
@@ -181,6 +214,7 @@ static int descends_from(const dentry_t *dentry, const dentry_t *ancestor) {
 
 /* Each pass unlinks its victims first and frees them after, as freeing may sleep; parents left unused go in the next pass. */
 void dentry_prune_subtree(dentry_t *root) {
+    vfs_lock_acquire();
     for (;;) {
         dentry_t *victims = NULL;
         for (dentry_t *dentry = unused_oldest, *newer; dentry; dentry = newer) {
@@ -191,21 +225,25 @@ void dentry_prune_subtree(dentry_t *root) {
             dentry->hash_next = victims;
             victims = dentry;
         }
-        if (!victims) return;
+        if (!victims) break;
         while (victims) {
             dentry_t *next = victims->hash_next;
             dentry_free(victims);
             victims = next;
         }
     }
+    vfs_lock_release();
 }
 
 void dentry_release_unmounted_root(dentry_t *root) {
+    vfs_lock_acquire();
     root->vnode = NULL;
-    dentry_release(root);
+    release(root);
+    vfs_lock_release();
 }
 
 int dentry_move(dentry_t *dentry, dentry_t *new_parent, const char *new_name) {
+    vfs_lock_acquire();
     int was_hashed = dentry->flags & DENTRY_HASHED;
     if (was_hashed) hash_unlink(dentry);
     int result = name_store(dentry, new_name);
@@ -213,27 +251,30 @@ int dentry_move(dentry_t *dentry, dentry_t *new_parent, const char *new_name) {
         dentry_t *old_parent = dentry->parent;
         new_parent->reference_count++;
         dentry->parent = new_parent;
-        dentry_release(old_parent);
+        release(old_parent);
     }
-    if (result == 0 || was_hashed) dentry_hash(dentry);
+    if (result == 0 || was_hashed) hash(dentry);
+    vfs_lock_release();
     return result;
 }
 
 void dentry_invalidate_child(vnode_t *directory, const char *name) {
     uint64_t length = name_length_of(name);
+    vfs_lock_acquire();
     for (dentry_t *alias = directory->aliases; alias; ) {
         dentry_t *child = *bucket_of(alias, name, length);
         while (child && (child->parent != alias || !names_equal(child, name, length))) child = child->hash_next;
         if (!child) { alias = alias->alias_next; continue; }
-        dentry_drop(child);
+        drop(child);
         alias = directory->aliases;
     }
+    vfs_lock_release();
 }
 
-uint32_t dentry_generation(void) { return generation; }
-void dentry_generation_advance(void) { generation++; }
+uint32_t dentry_generation(void) { return __atomic_load_n(&generation, __ATOMIC_RELAXED); }
+void dentry_generation_advance(void) { __atomic_add_fetch(&generation, 1, __ATOMIC_RELAXED); }
 
-int dentry_path(const dentry_t *dentry, char *buffer, uint64_t size) {
+static int path_build(const dentry_t *dentry, char *buffer, uint64_t size) {
     int deleted = dentry->parent && !(dentry->flags & (DENTRY_HASHED | DENTRY_MOUNT_ROOT)) &&
                   dentry->vnode && dentry->vnode->link_count == 0;
     uint64_t suffix_length = deleted ? sizeof(DELETED_SUFFIX) - 1 : 0;
@@ -251,4 +292,11 @@ int dentry_path(const dentry_t *dentry, char *buffer, uint64_t size) {
     for (uint64_t index = 0; index < suffix_length; index++) buffer[length + index] = DELETED_SUFFIX[index];
     buffer[length + suffix_length] = '\0';
     return 0;
+}
+
+int dentry_path(const dentry_t *dentry, char *buffer, uint64_t size) {
+    vfs_lock_acquire();
+    int result = path_build(dentry, buffer, size);
+    vfs_lock_release();
+    return result;
 }

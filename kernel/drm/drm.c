@@ -388,7 +388,7 @@ static void drm_file_release(open_file_t *open_file) {
 
 static const file_operations_t drm_file_operations = {
     .read = drm_file_read, .poll = drm_file_poll, .ioctl = drm_file_ioctl, .release = drm_file_release,
-    .lock_free = 1,
+    .lock_free = 1, .ioctl_lock_free = 1,
 };
 
 /* Every open() gets its own DRM state, as in Linux drm_open; the first primary-node file becomes master (drm_master_open). */

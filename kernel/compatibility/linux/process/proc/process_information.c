@@ -464,11 +464,13 @@ int64_t process_information_maps(const process_view_t *view, void *buffer, uint6
     if (!space) return 0;
     output_window_t window = { .buffer = buffer, .skip = offset, .capacity = length };
     char line[LINE_CAPACITY];
+    address_space_shared_acquire(space);   /* munmap runs without the kernel lock */
     for (memory_region_t *region = address_space_next_region(space, 0); region && window.used < window.capacity;
          region = address_space_next_region(space, region->range.end)) {
         text_t text = TEXT_INITIALIZER(line);
         maps_line(&text, space, region);
         window_append(&window, line, text.length);
     }
+    address_space_shared_release(space);
     return (int64_t)window.used;
 }

@@ -381,11 +381,14 @@ int64_t socket_file_write(open_file_t *file, const void *buffer, uint64_t count)
 
 static int is_socket(const open_file_t *file) { return file->operations == &unix_operations || is_family_socket(file); }
 
+/* A referenced socket file for calls under the kernel lock: a close in another thread may free other files without it. */
 static open_file_t *socket_file(int64_t fd, int64_t *error) {
-    open_file_t *file = fd_get(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_current_reference((int)fd);
     if (!file) { *error = -EBADF; return NULL; }
-    if (!is_socket(file)) { *error = -ENOTSOCK; return NULL; }
-    return file;
+    if (is_socket(file)) return file;
+    open_file_release(file);
+    *error = -ENOTSOCK;
+    return NULL;
 }
 
 /* A referenced socket file, with the kernel lock for families that still need it; the caller releases it. */
@@ -549,18 +552,11 @@ static int unix_find_listener(const char *path, unix_sock_t **listener) {
     return path[0] == '@' ? -ECONNREFUSED : result;
 }
 
-static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    socket_address_t address;
-    int result = socket_address_from_user(&address, user_address, length);
-    if (result < 0) return result;
-    if (is_family_socket(file)) return socket_family_bind(file, &address);
+static int64_t unix_bind(open_file_t *file, const socket_address_t *address) {
     unix_sock_t *socket = file->private_data;
     if (socket->state != SOCK_ST_UNBOUND || socket->path[0]) return -EINVAL;
     char path[UNIX_PATH_MAX + 1];
-    result = unix_address_path(&address, path);
+    int result = unix_address_path(address, path);
     if (result < 0) return result;
     if (path[0] == '@' && unix_sock_find(path)) return -EADDRINUSE;
     if (path[0] != '@') {
@@ -571,16 +567,31 @@ static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
     return 0;
 }
 
-static int64_t sys_listen(int64_t fd, int64_t backlog) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    if (is_family_socket(file)) return socket_family_listen(file, (int)backlog);
-    unix_sock_t *socket = file->private_data;
+static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
+    int64_t result = 0;
+    open_file_t *file = socket_file(fd, &result);
+    if (!file) return result;
+    socket_address_t address;
+    result = socket_address_from_user(&address, user_address, length);
+    if (result == 0) result = is_family_socket(file) ? socket_family_bind(file, &address) : unix_bind(file, &address);
+    open_file_release(file);
+    return result;
+}
+
+static int64_t unix_listen(unix_sock_t *socket) {
     if (!socket->path[0] || (socket->state != SOCK_ST_UNBOUND && socket->state != SOCK_ST_LISTENING)) return -EINVAL;
     socket->state = SOCK_ST_LISTENING;
     peer_credentials_set(socket, current_ucred(1));
     return 0;
+}
+
+static int64_t sys_listen(int64_t fd, int64_t backlog) {
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    if (!file) return error;
+    int64_t result = is_family_socket(file) ? socket_family_listen(file, (int)backlog) : unix_listen(file->private_data);
+    open_file_release(file);
+    return result;
 }
 
 static int64_t unix_connect(open_file_t *file, const socket_address_t *address) {
@@ -1165,13 +1176,7 @@ static int64_t sys_recvmmsg(int64_t fd, uint64_t messages, uint64_t count, uint6
     return message_batch_transfer(fd, &batch, 0);
 }
 
-static int64_t sys_shutdown(int64_t fd, uint64_t how) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    if (how > SHUT_RDWR) return -EINVAL;
-    if (is_family_socket(file)) return socket_family_shutdown(file, (int)how);
-    unix_sock_t *socket = file->private_data;
+static int64_t unix_shutdown(unix_sock_t *socket, uint64_t how) {
     if (socket->state != SOCK_ST_CONNECTED && socket->state != SOCK_ST_DISCONNECTED) return -ENOTCONN;
     unix_sock_lock(socket);
     if (how != SHUT_RD) socket->write_shutdown = 1;
@@ -1181,12 +1186,23 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     return 0;
 }
 
+static int64_t sys_shutdown(int64_t fd, uint64_t how) {
+    int64_t error = 0;
+    open_file_t *file = socket_file(fd, &error);
+    if (!file) return error;
+    int64_t result = how > SHUT_RDWR ? -EINVAL
+                   : is_family_socket(file) ? socket_family_shutdown(file, (int)how) : unix_shutdown(file->private_data, how);
+    open_file_release(file);
+    return result;
+}
+
 static int64_t socket_name_to_user(int64_t fd, uint64_t user_address, uint64_t user_length_address, int peer) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
     socket_address_t address;
     int64_t result = socket_address_build(file, peer, &address);
+    open_file_release(file);
     if (result < 0) return result;
     return socket_address_to_user(&address, user_address, user_length_address);
 }
@@ -1235,14 +1251,16 @@ static int64_t unix_set_option(unix_sock_t *socket, const socket_option_t *optio
 }
 
 static int64_t sys_setsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length) {
-    int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
-    if (!file) return error;
-    if ((int32_t)length < 0) return -EINVAL;
+    int64_t result = 0;
+    open_file_t *file = socket_file(fd, &result);
+    if (!file) return result;
     socket_option_t option = { .level = (int)level, .name = (int)name };
     option.length = (uint32_t)length < sizeof(option.value) ? (uint32_t)length : sizeof(option.value);
-    if (copy_from_user(option.value, value_address, option.length) < 0) return -EFAULT;
-    return is_family_socket(file) ? family_set_option(file, &option) : unix_set_option(file->private_data, &option);
+    if ((int32_t)length < 0) result = -EINVAL;
+    else if (copy_from_user(option.value, value_address, option.length) < 0) result = -EFAULT;
+    else result = is_family_socket(file) ? family_set_option(file, &option) : unix_set_option(file->private_data, &option);
+    open_file_release(file);
+    return result;
 }
 
 /* AF_UNIX reports its type, domain and credentials, other options read as 0; a short buffer gets a truncated value. */
@@ -1280,16 +1298,22 @@ static int64_t family_get_option(open_file_t *file, socket_option_t *option) {
     return socket_family_get_option(file, option);
 }
 
+/* The option's value in option, read from the socket held by the caller's reference. */
+static int64_t socket_option_get(open_file_t *file, uint64_t length_address, socket_option_t *option) {
+    int32_t capacity;
+    if (get_user(capacity, length_address) < 0) return -EFAULT;
+    if (capacity < 0) return -EINVAL;
+    option->length = (uint32_t)capacity < sizeof(option->value) ? (uint32_t)capacity : sizeof(option->value);
+    return is_family_socket(file) ? family_get_option(file, option) : unix_get_option(file->private_data, option);
+}
+
 static int64_t sys_getsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length_address) {
     int64_t error = 0;
     open_file_t *file = socket_file(fd, &error);
     if (!file) return error;
-    int32_t capacity;
-    if (get_user(capacity, length_address) < 0) return -EFAULT;
-    if (capacity < 0) return -EINVAL;
     socket_option_t option = { .level = (int)level, .name = (int)name };
-    option.length = (uint32_t)capacity < sizeof(option.value) ? (uint32_t)capacity : sizeof(option.value);
-    int64_t result = is_family_socket(file) ? family_get_option(file, &option) : unix_get_option(file->private_data, &option);
+    int64_t result = socket_option_get(file, length_address, &option);
+    open_file_release(file);
     if (result < 0) return result;
     if (copy_to_user(value_address, option.value, option.length) < 0) return -EFAULT;
     return put_user((int32_t)option.length, length_address);

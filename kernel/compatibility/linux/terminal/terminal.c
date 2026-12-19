@@ -1,5 +1,6 @@
 #include "terminal.h"
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "compatibility/linux/process/credentials/credentials.h"
 #include "mm/heap/heap.h"
 #include "vfs/vfs.h"
@@ -35,25 +36,35 @@ terminal_t *terminal_create(uint32_t index) {
 }
 
 terminal_t *terminal_retain(terminal_t *terminal) {
-    if (terminal) terminal->reference_count++;
+    if (terminal) __atomic_add_fetch(&terminal->reference_count, 1, __ATOMIC_RELAXED);
     return terminal;
 }
 
 void terminal_release(terminal_t *terminal) {
-    if (terminal && --terminal->reference_count == 0) kfree(terminal);
+    if (terminal && __atomic_sub_fetch(&terminal->reference_count, 1, __ATOMIC_ACQ_REL) == 0) kfree(terminal);
 }
+
+void terminal_lock_acquire(terminal_t *terminal) { sleep_lock_acquire(&terminal->lock); }
+void terminal_lock_release(terminal_t *terminal) { sleep_lock_release(&terminal->lock); }
 
 /* ── Buffers ─────────────────────────────────────────────────────────── */
 
+/* Atomic loads: poll reads the indexes without the terminal lock. */
+static uint32_t index_load(const uint32_t *index) { return __atomic_load_n(index, __ATOMIC_ACQUIRE); }
+
 uint32_t terminal_input_space(const terminal_t *terminal) {
-    return TERMINAL_BUFFER_SIZE - (terminal->input_write - terminal->input_read);
+    return TERMINAL_BUFFER_SIZE - (index_load(&terminal->input_write) - index_load(&terminal->input_read));
 }
 
 uint32_t terminal_output_space(const terminal_t *terminal) {
-    return TERMINAL_BUFFER_SIZE - (terminal->output_write - terminal->output_read);
+    return TERMINAL_BUFFER_SIZE - (index_load(&terminal->output_write) - index_load(&terminal->output_read));
 }
 
-int terminal_input_ready(const terminal_t *terminal) { return terminal->input_committed != terminal->input_read; }
+uint32_t terminal_input_available(const terminal_t *terminal) {
+    return index_load(&terminal->input_committed) - index_load(&terminal->input_read);
+}
+
+int terminal_input_ready(const terminal_t *terminal) { return terminal_input_available(terminal) != 0; }
 
 static int terminator_at(const terminal_t *terminal, uint32_t index) {
     uint32_t slot = index & BUFFER_MASK;
@@ -297,46 +308,97 @@ void terminal_set_termios(terminal_t *terminal, const struct termios *termios, i
 
 /* ── Job control ─────────────────────────────────────────────────────── */
 
+/* Under the process lock: the session, group and terminal pointer of a process change there (setsid, setpgid). */
+static int controlling(const terminal_t *terminal, const linux_process_t *process) {
+    return process->terminal == terminal && terminal->session == process->session;
+}
+
+int terminal_is_controlling(const terminal_t *terminal, linux_process_t *process) {
+    process_lock_acquire();
+    int result = controlling(terminal, process);
+    process_lock_release();
+    return result;
+}
+
 /* POSIX: a background process that reads, or writes with TOSTOP, gets SIGTTIN or SIGTTOU; ignoring it or an orphaned group gets EIO. */
-int terminal_check_change(terminal_t *terminal, int signal) {
-    linux_thread_t *thread = linux_current_thread();
+static int background_change(const terminal_t *terminal, linux_thread_t *thread, int signal) {
     linux_process_t *process = thread->process;
-    if (process->terminal != terminal || terminal->session != process->session) return 0;
-    if (process->process_group == terminal->foreground_group) return 0;
+    if (!controlling(terminal, process) || process->process_group == terminal->foreground_group) return 0;
     if (signal_blocked_or_ignored(thread, signal)) return signal == SIGTTIN ? -EIO : 0;
     if (signal_group_orphaned(process->process_group, process->session)) return -EIO;
     signal_send_group(process->process_group, signal);
     return -ERESTARTSYS;
 }
 
-/* Every session member loses the terminal: a scan of the process table, which only a hang-up or a session leader's exit makes. */
+int terminal_check_change(terminal_t *terminal, int signal) {
+    process_lock_acquire();
+    int result = background_change(terminal, linux_current_thread(), signal);
+    process_lock_release();
+    return result;
+}
+
+int terminal_set_foreground(terminal_t *terminal, int32_t group) {
+    linux_process_t *process = linux_current_process();
+    if (!terminal_is_controlling(terminal, process)) return -ENOTTY;
+    int result = terminal_check_change(terminal, SIGTTOU);
+    if (result < 0) return result;
+    if (group < 0) return -EINVAL;
+    process_lock_acquire();
+    int in_session = linux_process_group_in_session(group, process->session);
+    process_lock_release();
+    if (!in_session) return -EPERM;
+    terminal->foreground_group = group;
+    return 0;
+}
+
+/* Every session member loses the terminal (a rare table scan); the caller's reference keeps the terminal alive. */
 static void detach_session(terminal_t *terminal) {
-    terminal_retain(terminal);
+    process_lock_acquire();
     for (linux_process_t *process = linux_process_table(); process; process = process->next_in_table) {
         if (process->terminal != terminal) continue;
         process->terminal = NULL;
         terminal_release(terminal);
     }
+    process_lock_release();
     terminal->session = 0;
     terminal->foreground_group = 0;
-    terminal_release(terminal);
+}
+
+/* Under the process lock: 1 when process may take the terminal, 0 when it already has it, else -EPERM. */
+static int acquire_allowed(const terminal_t *terminal, const linux_process_t *process, int steal) {
+    if (process->session != linux_pid(process)) return -EPERM;
+    if (process->terminal) return process->terminal == terminal ? 0 : -EPERM;
+    return terminal->session && (!steal || !capable(CAP_SYS_ADMIN)) ? -EPERM : 1;
 }
 
 int terminal_acquire(terminal_t *terminal, linux_process_t *process, int steal) {
-    if (process->session != linux_pid(process)) return -EPERM;
-    if (process->terminal) return process->terminal == terminal ? 0 : -EPERM;
-    if (terminal->session) {
-        if (!steal || !capable(CAP_SYS_ADMIN)) return -EPERM;
-        detach_session(terminal);
+    process_lock_acquire();
+    int result = acquire_allowed(terminal, process, steal);
+    if (result == 1) {
+        if (terminal->session) detach_session(terminal);
+        process->terminal = terminal_retain(terminal);
+        terminal->session = process->session;
+        terminal->foreground_group = process->process_group;
+        result = 0;
     }
-    process->terminal = terminal_retain(terminal);
-    terminal->session = process->session;
-    terminal->foreground_group = process->process_group;
+    process_lock_release();
+    return result;
+}
+
+int terminal_give_up(terminal_t *terminal, linux_process_t *process) {
+    process_lock_acquire();
+    int member = process->terminal == terminal, leader = member && terminal->session == linux_pid(process);
+    if (member && !leader) process->terminal = NULL;
+    process_lock_release();
+    if (!member) return -ENOTTY;
+    if (leader) terminal_hangup_session(terminal);
+    else terminal_release(terminal);
     return 0;
 }
 
-static void send_hangup(terminal_t *terminal) {
+static void send_hangup(const terminal_t *terminal) {
     signal_information_t information = { .code = SI_KERNEL };
+    process_lock_acquire();
     linux_process_t *leader = linux_process_find(terminal->session);
     if (terminal->foreground_group) {
         signal_send_group(terminal->foreground_group, SIGHUP);
@@ -346,6 +408,7 @@ static void send_hangup(terminal_t *terminal) {
         signal_send_process(leader, SIGHUP, &information);
         signal_send_process(leader, SIGCONT, &information);
     }
+    process_lock_release();
 }
 
 void terminal_hangup_session(terminal_t *terminal) {
@@ -356,33 +419,54 @@ void terminal_hangup_session(terminal_t *terminal) {
 
 /* ── Process lifetime ────────────────────────────────────────────────── */
 
-void terminal_process_forked(linux_process_t *child, const linux_process_t *parent) {
-    child->terminal = terminal_retain(parent->terminal);
+/* The pointer is read and referenced under the process lock: detach_session clears it there before dropping its reference. */
+terminal_t *terminal_process_controlling(linux_process_t *process) {
+    process_lock_acquire();
+    terminal_t *terminal = terminal_retain(process->terminal);
+    process_lock_release();
+    return terminal;
 }
 
-void terminal_process_session_started(linux_process_t *process) {
-    terminal_release(process->terminal);
-    process->terminal = NULL;
+void terminal_process_forked(linux_process_t *child, const linux_process_t *parent) {
+    process_lock_acquire();
+    child->terminal = terminal_retain(parent->terminal);
+    process_lock_release();
 }
+
+static void process_terminal_drop(linux_process_t *process) {
+    process_lock_acquire();
+    terminal_t *terminal = process->terminal;
+    process->terminal = NULL;
+    process_lock_release();
+    terminal_release(terminal);
+}
+
+void terminal_process_session_started(linux_process_t *process) { process_terminal_drop(process); }
 
 /* The session leader died: the foreground group is hung up and the session loses the terminal (the slave stays open). */
 void terminal_process_exited(linux_process_t *process) {
-    terminal_t *terminal = process->terminal;
-    if (!terminal || terminal->session != linux_pid(process)) return;
-    terminal_hangup_session(terminal);
+    terminal_t *terminal = terminal_process_controlling(process);
+    if (!terminal) return;
+    terminal_lock_acquire(terminal);
+    if (terminal->session == linux_pid(process)) terminal_hangup_session(terminal);
+    terminal_lock_release(terminal);
+    terminal_release(terminal);
 }
 
-void terminal_process_released(linux_process_t *process) {
-    terminal_release(process->terminal);
-    process->terminal = NULL;
-}
+void terminal_process_released(linux_process_t *process) { process_terminal_drop(process); }
 
 uint32_t terminal_process_device(const linux_process_t *process) {
+    process_lock_acquire();
     const terminal_t *terminal = process->terminal;
-    if (!terminal) return 0;
-    return vfs_device_encode(PTY_SLAVE_MAJOR + terminal->index / PTY_SLAVES_PER_MAJOR, terminal->index % PTY_SLAVES_PER_MAJOR);
+    uint32_t device = terminal ? vfs_device_encode(PTY_SLAVE_MAJOR + terminal->index / PTY_SLAVES_PER_MAJOR,
+                                                   terminal->index % PTY_SLAVES_PER_MAJOR) : 0;
+    process_lock_release();
+    return device;
 }
 
 int32_t terminal_process_foreground_group(const linux_process_t *process) {
-    return process->terminal ? process->terminal->foreground_group : -1;
+    process_lock_acquire();
+    int32_t group = process->terminal ? __atomic_load_n(&process->terminal->foreground_group, __ATOMIC_RELAXED) : -1;
+    process_lock_release();
+    return group;
 }

@@ -1,4 +1,5 @@
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "compatibility/linux/io_uring/io_uring.h"
 #include "compatibility/linux/vdso/vdso.h"
 #include "hal/cpu/msr.h"
@@ -102,11 +103,18 @@ static void release_fpu_and_tls(void) {
 }
 
 static void kill_other_threads(linux_process_t *process, thread_t *self) {
+    process_lock_acquire();
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
         if (thread == self || thread->state == THREAD_DEAD) continue;
         thread->linux_thread->killed = 1;
         linux_thread_kick(thread);
     }
+    process_lock_release();
+}
+
+static int other_threads_released(void *context) {
+    const thread_t *self = context;
+    return self->process->threads == self && !self->process_next;
 }
 
 /* execve in a multi-threaded process (Linux de_thread): the others are killed, then freed by the reaper; a second exec fails. */
@@ -116,8 +124,11 @@ static int stop_other_threads(linux_process_t *process) {
     process->exec_in_progress = 1;
     kill_other_threads(process, self->thread);
     int result = 0;
-    while (process->process->threads != self->thread || self->thread->process_next) {
-        if (linux_wait_queue_sleep_killable(&process->thread_released) == WAIT_INTERRUPTED) { result = -EAGAIN; break; }
+    while (!other_threads_released(self->thread)) {
+        if (linux_wait_queue_sleep_killable(&process->thread_released, other_threads_released, self->thread) == WAIT_INTERRUPTED) {
+            result = -EAGAIN;
+            break;
+        }
     }
     process->exec_in_progress = 0;
     return result;
@@ -273,11 +284,22 @@ static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_poin
     frame->ss     = GDT_USER_SS | 3;
 }
 
+/* Under the process lock: other processes read the pointer and the peak under it (wait4, prlimit). */
+static address_space_t *address_space_swap(linux_process_t *process, const exec_plan_t *plan) {
+    process_lock_acquire();
+    address_space_t *old_space = process->address_space;
+    if (old_space) accounting_space_detached(process, old_space);
+    process->address_space = plan->space;
+    process->process->pagemap = plan->pagemap;
+    process_lock_release();
+    return old_space;
+}
+
 /* Point of no return: the old image is discarded and nothing can fail any more. */
 static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame_t *frame) {
     int is_current = process == linux_current_process();
     if (is_current) {
-        linux_thread_release_user_memory(linux_current_thread());
+        linux_thread_release_user_memory(linux_current_thread(), 0);
         linux_credentials_commit(plan->credentials.credentials);
     }
     io_uring_task_cancel(process);
@@ -285,19 +307,14 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
     plan->space->brk_start = plan->space->brk_end = plan->image.main.image_end + plan->space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
-    address_space_t *old_space = process->address_space;
-    process->address_space = plan->space;
+    address_space_t *old_space = address_space_swap(process, plan);
     linux_process_apply_memory_limits(process);
-    process->process->pagemap = plan->pagemap;
     if (is_current) {
         vmm_switch_pagemap(plan->pagemap);
         release_fpu_and_tls();
         linux_current_thread()->alternate_stack.ss_flags = SS_DISABLE;
     }
-    if (old_space) {
-        accounting_space_detached(process, old_space);
-        address_space_release(old_space);
-    }
+    if (old_space) address_space_release(old_space);
     frame_reset(frame, plan->image.entry, (uint64_t)plan->stack_pointer);
     process->executed = 1;
     string_copy(process->executable_path, plan->request->path, VFS_PATH_MAX);

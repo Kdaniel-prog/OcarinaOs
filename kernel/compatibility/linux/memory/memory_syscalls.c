@@ -6,7 +6,6 @@
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
-#define BRK_LIMIT (1ULL << 30)
 #define SWAP_FLAG_PREFER        0x8000
 #define SWAP_FLAG_PRIORITY_MASK 0x7FFF
 #define SWAP_FLAG_DISCARD_ALL   0x70000   /* SWAP_FLAG_DISCARD, _ONCE and _PAGES: accepted, discard is MEM-10 */
@@ -44,6 +43,35 @@ static int64_t file_map(address_space_t *space, region_request_t request, uint64
     return address_space_map(space, &request);
 }
 
+/* mmap of an open file; request holds the caller's address, length, protection, flags and file offset. */
+static int64_t file_mmap(address_space_t *space, open_file_t *file, region_request_t request, uint64_t map_type) {
+    vnode_t *vn = file->vnode;
+    if (!vn || (file->status_flags & O_PATH)) return -EACCES;
+    if (vn->type == VFS_TYPE_DIR) return -ENODEV;
+    if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
+    request.write_denied = map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR;
+    if (request.write_denied && (request.protection & PROT_WRITE)) return -EACCES;
+    if (map_type != MAP_PRIVATE && (vn->seals & (VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE))) {
+        if (request.protection & PROT_WRITE) return -EPERM;
+        request.write_denied = 1;   /* Linux clears VM_MAYWRITE: mprotect cannot add PROT_WRITE later */
+    }
+    /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
+    int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
+    if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
+    uint64_t offset = request.file_offset;
+    if (vn->ops && vn->ops->mmap_redirect) {
+        int error = -EINVAL;
+        if (!(vn = vn->ops->mmap_redirect(file, &offset, request.length, &error))) return error;
+    } else {
+        vnode_retain(vn);
+    }
+    request.vnode       = vn;
+    request.file_offset = offset;
+    int64_t mapped = device_memory && !buffer_range_valid(vn, offset, request.length) ? -EINVAL : file_map(space, request, map_type);
+    vnode_release(vn);
+    return mapped;
+}
+
 static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, uint64_t flags,
                         int64_t fd, uint64_t offset) {
     if (!length || (offset & PAGE_MASK)) return -EINVAL;
@@ -52,16 +80,18 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
     if (map_type != MAP_SHARED && map_type != MAP_PRIVATE && map_type != MAP_SHARED_VALIDATE) return -EINVAL;
     address_space_t *space = linux_current_process()->address_space;
     region_request_t request = {
-        .address    = address,
-        .length     = length,
-        .protection = (uint32_t)protection & (PROT_READ | PROT_WRITE | PROT_EXEC),
-        .kind       = REGION_ANONYMOUS,
-        .fixed      = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
-        .no_replace = (flags & MAP_FIXED_NOREPLACE) != 0,
-        .grows_down = (flags & MAP_GROWSDOWN) != 0,
-        .no_reserve = (flags & MAP_NORESERVE) != 0,
+        .address     = address,
+        .length      = length,
+        .protection  = (uint32_t)protection & (PROT_READ | PROT_WRITE | PROT_EXEC),
+        .kind        = REGION_ANONYMOUS,
+        .file_offset = offset,
+        .fixed       = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
+        .no_replace  = (flags & MAP_FIXED_NOREPLACE) != 0,
+        .grows_down  = (flags & MAP_GROWSDOWN) != 0,
+        .no_reserve  = (flags & MAP_NORESERVE) != 0,
     };
     if (flags & MAP_ANONYMOUS) {
+        request.file_offset = 0;
         if (map_type != MAP_PRIVATE) {
             vnode_t *backing = ramfs_create_anonymous_file();
             if (!backing) return -ENOMEM;
@@ -73,32 +103,10 @@ static int64_t sys_mmap(uint64_t address, uint64_t length, uint64_t protection, 
         }
         return address_space_map(space, &request);
     }
-
-    open_file_t *file = fd_get(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_call_reference((int)fd);   /* a driver's mmap operation runs under the kernel lock */
     if (!file) return -EBADF;
-    vnode_t *vn = file->vnode;
-    if (!vn || (file->status_flags & O_PATH)) return -EACCES;
-    if (vn->type == VFS_TYPE_DIR) return -ENODEV;
-    if ((file->status_flags & O_ACCMODE) == O_WRONLY) return -EACCES;
-    request.write_denied = map_type != MAP_PRIVATE && (file->status_flags & O_ACCMODE) != O_RDWR;
-    if (request.write_denied && (protection & PROT_WRITE)) return -EACCES;
-    if (map_type != MAP_PRIVATE && (vn->seals & (VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE))) {
-        if (protection & PROT_WRITE) return -EPERM;
-        request.write_denied = 1;   /* Linux clears VM_MAYWRITE: mprotect cannot add PROT_WRITE later */
-    }
-    /* GEM objects and dma-bufs have no private copy: Linux drm_gem_shmem_mmap refuses copy-on-write mappings. */
-    int device_memory = vn->ops && (vn->ops->mmap_redirect || (vn->ops->page && !vn->ops->read));
-    if (device_memory && map_type == MAP_PRIVATE) return -EINVAL;
-    if (vn->ops && vn->ops->mmap_redirect) {
-        int error = -EINVAL;
-        if (!(vn = vn->ops->mmap_redirect(file, &offset, length, &error))) return error;
-    } else {
-        vnode_retain(vn);
-    }
-    request.vnode       = vn;
-    request.file_offset = offset;
-    int64_t mapped = device_memory && !buffer_range_valid(vn, offset, length) ? -EINVAL : file_map(space, request, map_type);
-    vnode_release(vn);
+    int64_t mapped = file_mmap(space, file, request, map_type);
+    open_file_release(file);
     return mapped;
 }
 
@@ -114,21 +122,7 @@ static int64_t sys_mprotect(uint64_t address, uint64_t length, uint64_t protecti
 }
 
 static int64_t sys_brk(uint64_t requested) {
-    address_space_t *space = linux_current_process()->address_space;
-    if (requested < space->brk_start || requested > space->brk_start + BRK_LIMIT) return (int64_t)space->brk_end;
-    uint64_t old_top = page_up(space->brk_end);
-    uint64_t new_top = page_up(requested);
-    if (new_top > old_top) {
-        region_request_t request = {
-            .address = old_top, .length = new_top - old_top, .protection = PROT_READ | PROT_WRITE,
-            .kind = REGION_ANONYMOUS, .fixed = 1, .no_replace = 1,
-        };
-        if (address_space_map(space, &request) < 0) return (int64_t)space->brk_end;
-    } else if (new_top < old_top) {
-        address_space_unmap(space, new_top, old_top - new_top);
-    }
-    space->brk_end = requested;
-    return (int64_t)requested;
+    return (int64_t)address_space_set_break(linux_current_process()->address_space, requested);
 }
 
 /* Moves or resizes a mapping with its pages; shared and file mappings stay what they are. */

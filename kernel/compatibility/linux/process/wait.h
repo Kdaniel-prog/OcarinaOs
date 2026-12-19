@@ -42,8 +42,9 @@ int  linux_sleep(uint64_t deadline_tick);
 int  linux_wait_queue_sleep(linux_wait_queue_t *queue, uint64_t deadline_tick);
 /* Queues the caller first, then sleeps unless ready(context): a wake-up between the check and the sleep is not lost. */
 int  linux_wait_queue_sleep_unless(linux_wait_queue_t *queue, uint64_t deadline_tick, int (*ready)(void *context), void *context);
-/* One sleep that only a wake-up or a fatal signal ends (Linux TASK_KILLABLE: vfork, execve); WAIT_INTERRUPTED once a kill is pending. */
-int  linux_wait_queue_sleep_killable(linux_wait_queue_t *queue);
+/* One sleep, skipped when ready(context) holds once queued, that only a wake-up or a fatal signal ends (Linux TASK_KILLABLE: vfork,
+   execve); WAIT_INTERRUPTED once a kill is pending. */
+int  linux_wait_queue_sleep_killable(linux_wait_queue_t *queue, int (*ready)(void *context), void *context);
 
 void linux_wait_queue_add(linux_wait_queue_t *queue, linux_wait_entry_t *entry);
 void linux_wait_queue_remove(linux_wait_queue_t *queue, linux_wait_entry_t *entry);
