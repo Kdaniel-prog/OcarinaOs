@@ -110,11 +110,10 @@ walk_desktop() {
     run_bounded "$1.walk" "$INSTALLED_TIMEOUT_SECONDS" python3 - "$1" "$2" "$3" <<'PYTHON'
 import json, os, re, socket, sys, time
 log_path, socket_path, screenshots = sys.argv[1], sys.argv[2], sys.argv[3]
-# (line to wait for, screenshot name or None, actions); an action is a key ("alt-f4" holds both), "move:x,y" moves the
-# mouse and "shot:name" takes a screenshot. The typed words avoid y and z (Hungarian layout).
+# (line to wait for or a tuple of lines in any order, screenshot name or None, actions); an action is a key ("alt-f4"
+# holds both), "move:x,y" moves the mouse and "shot:name" takes a screenshot. The typed words avoid y and z (Hungarian layout).
 STEPS = [
-    (b"[wayland] layer surface desktop mapped", "desktop", []),
-    (b"[wayland] layer surface taskbar mapped", None, ["meta_l"]),
+    ((b"[wayland] layer surface desktop mapped", b"[wayland] layer surface taskbar mapped"), "desktop", ["meta_l"]),   # two programs: either maps first
     (b"[shell] start menu opened", "start-menu",
      ["move:160,0", "shot:start-menu-hover", "move:-160,0", "shot:start-menu-back"] + list("task") + ["ret"]),
     (b"[task manager] showing", "task-manager", ["alt-f4", "meta_l"]),
@@ -138,14 +137,16 @@ def command(name, arguments=None):
     while "event" in json.loads(stream.readline()): pass   # wait for the reply: QEMU drops queued commands on disconnect
 command("qmp_capabilities")
 position = 0
-for line, screenshot, keys in STEPS:
+for wanted, screenshot, keys in STEPS:
+    lines = wanted if isinstance(wanted, tuple) else (wanted,)
     while True:
         log = open(log_path, "rb").read()
-        found = log.find(line, position)
-        if found >= 0 or END.search(log): break
+        found = [log.find(line, position) for line in lines]
+        if min(found) >= 0 or END.search(log): break
         time.sleep(POLL_SECONDS)
-    if found < 0: sys.exit("desktop walk: stopped before " + line.decode())
-    position = found + len(line)
+    named = " and ".join(line.decode() for line in lines)
+    if min(found) < 0: sys.exit("desktop walk: stopped before " + named)
+    position = max(index + len(line) for index, line in zip(found, lines))
     time.sleep(SETTLE_SECONDS)
     if screenshot: command("screendump", {"filename": os.path.join(screenshots, "desktop-%s.ppm" % screenshot)})
     for key in keys:
@@ -159,7 +160,7 @@ for line, screenshot, keys in STEPS:
             continue
         command("send-key", {"keys": [{"type": "qcode", "data": part} for part in key.split("-")]})
         time.sleep(KEY_GAP_SECONDS)
-    print("desktop: %s -> %s" % (line.decode(), " ".join(keys) or "no keys"), flush=True)
+    print("desktop: %s -> %s" % (named, " ".join(keys) or "no keys"), flush=True)
 def screen_rows(name):
     data = open(os.path.join(screenshots, "desktop-%s.ppm" % name), "rb").read()
     header = data.split(b"\n", 3)
@@ -198,7 +199,7 @@ cat "$work/walk.report"
 grep -qF "[setup] page 14: Done" "$work/live.log" || { echo "  the live session ended with:"; tail -n 25 "$work/live.log" | sed 's/^/    /'; }
 for line in "[setup] page 1: Language" "[setup] page 7: Personal or work" "[setup] page 9: Account" "[setup] account anna saved" \
             "[setup] page 11: Apps" "[setup] page 12: Summary" \
-            "[setup] page 13: Install" "[setup] installing on vda" "[installer] GPT written on /dev/vda" "[setup] install step: system" \
+            "[setup] page 13: Install" "[setup] installing on /dev/vda" "[installer] GPT written on /dev/vda" "[setup] install step: system" \
             "[setup] install step: account" "[setup] installed" "[setup] page 14: Done" "[setup] restarting" "reboot: Restarting system"; do
     expect_line "$work/live.log" "$line" "live: $line"
 done
