@@ -383,13 +383,15 @@ static int window_connect(toolkit_window_t *window) {
     window->registry = wl_display_get_registry(window->display);
     wl_registry_add_listener(window->registry, &registry_listener, window);
     wl_display_roundtrip(window->display);
-    wl_display_roundtrip(window->display);   /* the output's mode */
+    /* The seat's listener must be in place before the next roundtrip, which delivers its capabilities. */
+    if (window->seat && toolkit_input_initialize(window) < 0) return -1;
+    wl_display_roundtrip(window->display);   /* the output's mode and the seat's capabilities */
     if (!window->compositor || !window->shm || !window->wm_base || (window->options.layer && !window->layer_shell)) {
         fprintf(stderr, "[toolkit] compositor globals missing\n");
         return -1;
     }
     xdg_wm_base_add_listener(window->wm_base, &wm_base_listener, window);
-    return window->seat ? toolkit_input_initialize(window) : 0;
+    return 0;
 }
 
 static void layer_create(toolkit_window_t *window) {
