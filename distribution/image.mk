@@ -24,6 +24,12 @@ iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS) $(TIME_OUTPUTS) $(VOICE_ARCHIVE)
 	mkdir -p iso/usr/bin iso/usr/share/ocarina iso/usr/share/fonts/inter
 	cp $(WAYLAND_COMPOSITOR_ELF) iso/usr/bin/ocarina-compositor
 	strip -o iso/usr/bin/ocarina-setup $(SETUP_ELF)
+	strip -o iso/usr/bin/ocarina-taskbar $(TASKBAR_ELF)
+	strip -o iso/usr/bin/ocarina-desktop $(DESKTOP_ELF)
+	strip -o iso/usr/bin/ocarina-files $(FILE_EXPLORER_ELF)
+	strip -o iso/usr/bin/ocarina-settings $(SETTINGS_ELF)
+	strip -o iso/usr/bin/ocarina-task-manager $(TASK_MANAGER_ELF)
+	cp $(APPLICATIONS_ARCHIVE) iso/usr/share/ocarina/applications.cpio
 	strip -o iso/lib/x86_64-linux-gnu/$(TOOLKIT_LIBRARY_NAME) $(TOOLKIT_LIBRARY)
 	cp $(KEYMAP_ARCHIVE)   iso/usr/share/ocarina/keymaps.cpio
 	cp $(ICON_PACK)        iso/usr/share/ocarina/icons.pack
