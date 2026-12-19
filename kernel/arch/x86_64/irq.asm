@@ -4,11 +4,6 @@ section .text
 
 TRAP_FRAME_DEVICE_INTERRUPT equ -1     ; error_code of device interrupt frames (syscalls use 0)
 TRAP_FRAME_CS_OFFSET        equ 144    ; 15 registers, vector, error_code, RIP, then CS
-TRAP_FRAME_VECTOR_OFFSET    equ 120
-EXCEPTION_NMI               equ 2
-EXCEPTION_DOUBLE_FAULT      equ 8
-EXCEPTION_PAGE_FAULT        equ 14
-EXCEPTION_MACHINE_CHECK     equ 18
 
 extern trap_return
 extern user_access_smap_enabled
@@ -88,7 +83,6 @@ section .text
 ; Exceptions that push an error code: 8, 10, 11, 12, 13, 14, 17, 21, 29, 30
 
 extern exception_dispatch       ; void exception_dispatch(trap_frame_t *frame, uint64_t fault_address)
-extern kernel_lock_acquire
 
 %macro isr_noerr 1
 global isr_stub_%1
@@ -162,19 +156,6 @@ isr_common:
     cld
     user_access_close
     mov rbx, cr2                    ; read before anything can block: another thread's fault would overwrite CR2
-    test qword [rsp + TRAP_FRAME_CS_OFFSET], 3
-    jz .dispatch
-    mov rax, [rsp + TRAP_FRAME_VECTOR_OFFSET]
-    cmp rax, EXCEPTION_PAGE_FAULT   ; the Linux hook resolves most page faults without the kernel lock
-    je .dispatch
-    cmp rax, EXCEPTION_NMI          ; NMI, #DF and #MC are fatal and never sleep on the kernel lock
-    je .dispatch
-    cmp rax, EXCEPTION_DOUBLE_FAULT
-    je .dispatch
-    cmp rax, EXCEPTION_MACHINE_CHECK
-    je .dispatch
-    call kernel_lock_acquire        ; user-mode exceptions run personality code (signals)
-.dispatch:
     mov rdi, rsp
     mov rsi, rbx
     call exception_dispatch         ; returns only if the fault was resolved

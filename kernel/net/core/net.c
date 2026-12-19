@@ -226,5 +226,5 @@ void net_init(void) {
         addrconf_interface_changed(network_interface_at(position));
     }
     network_lock_release();
-    kernel_thread_start(network_thread);
+    kernel_thread_start_lock_free(network_thread);
 }

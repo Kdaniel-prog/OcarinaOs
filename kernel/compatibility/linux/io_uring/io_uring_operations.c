@@ -342,8 +342,10 @@ static int64_t close_issue(io_uring_request_t *request) {
     const struct io_uring_sqe *entry = &request->entry;
     if (entry->file_index) return io_uring_fixed_file_remove(request->ring, entry->file_index - 1);
     fd_table_t *files = fd_table_current();
-    open_file_t *file = fd_get(files, entry->fd);
-    if (!file || io_uring_is_ring_file(file)) return -EBADF;
+    open_file_t *file = fd_get_reference(files, entry->fd);
+    int ring_file = file && io_uring_is_ring_file(file);
+    if (file) open_file_release(file);
+    if (!file || ring_file) return -EBADF;
     return fd_close(files, entry->fd);
 }
 

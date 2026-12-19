@@ -134,6 +134,8 @@ typedef struct vnode_ops {
     int      (*statistics)(struct vnode *vnode, vfs_statistics_t *out);
     /* umount on the mount root: VFS_ERROR_BUSY while another node is in use, else writes back and frees the volume and root. */
     int      (*unmount)(struct vnode *root);
+    /* The operations run under the VFS lock alone; without it they run under the kernel lock (docs/kernel/filesystems.md, "Locking"). */
+    int      lock_free;
 } vnode_ops_t;
 
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
@@ -171,7 +173,7 @@ typedef struct vnode {
     void           *page_tree;      /* page_cache.c: radix tree of this vnode's cached pages */
     struct cached_page *dirty_pages;    /* page_cache.c: this vnode's pages a mapping wrote */
     uint8_t         page_tree_height;   /* 0: page_tree is the page at index 0 itself */
-    uint32_t        writable_mappings;  /* shared mappings that may write (Linux i_mmap_writable) */
+    int32_t         writable_mappings;  /* atomic: shared mappings that may write, -1 after F_SEAL_WRITE (Linux i_mmap_writable) */
 } vnode_t;
 
 typedef struct mount {
@@ -211,10 +213,19 @@ int      vfs_mount_count(void);
 const mount_t *vfs_mount_at(int index);
 int      vfs_mount_index(const mount_t *mount);
 
+/* Brackets a call into vnode's operations with the lock they need; vfs_operation_end gets the begin's result. */
+int      vfs_operation_begin(const vnode_t *vnode);
+void     vfs_operation_end(int kernel_lock_taken);
+
 void     vnode_retain(vnode_t *vnode);
 void     vnode_release(vnode_t *vnode);
 /* For release operations after taking their lock: clears the pending flag; 1 if nobody took a new reference meanwhile. */
 int      vnode_release_finish(vnode_t *vnode);
+/* Linux mapping_map_writable: 0 once F_SEAL_WRITE denied writable shared mappings. */
+int      vnode_writable_mapping_claim(vnode_t *vnode);
+void     vnode_writable_mapping_release(vnode_t *vnode);
+/* Linux mapping_deny_writable: 0 while a writable shared mapping exists. */
+int      vnode_writable_mappings_deny(vnode_t *vnode);
 /* Referenced, or a release operation is waiting for the volume lock: the filesystem must not free it yet. */
 static inline int vnode_in_use(const vnode_t *vnode) {
     return vnode->reference_count || (vnode->flags & VNODE_FLAG_RELEASE_PENDING);

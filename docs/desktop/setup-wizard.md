@@ -167,7 +167,7 @@ lines (UTF-8, one setting per line). The wizard runs in the live session, so the
   show `[setup] answers saved` and `[setup] page 2: Text size and voice`.
 
 ### End-to-end test
-`make test` step 31, `tools/test/system/setup_install_test.sh`: QEMU `q35` with OVMF, 1920×1080, an empty 64 GB
+`make test` step 33, `tools/test/system/setup_install_test.sh`: QEMU `q35` with OVMF, 1920×1080, an empty 64 GB
 (sparse) virtio disk. QMP walks every page with the keyboard as a user would (Enter on most pages; on the Account page
 it types the name "kovacs anna" and a password, Tab and Enter; on the Apps page it unticks Steam and ticks
 LibreOffice), Install runs, Restart now reboots. The host then checks the GPT (`sgdisk -v`), the ext4 root

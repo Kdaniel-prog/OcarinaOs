@@ -1,0 +1,41 @@
+name: Hardware report
+description: A device that does not work, or a report that a device works.
+labels: ["hardware", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The support matrix is in [docs/hardware.md](https://github.com/Kdaniel-prog/OcarinaOs/blob/main/docs/hardware.md). Please write in English.
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Does not work
+        - Works partly
+        - Works
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Vendor and model, for example "Realtek RTL8125BG" or "AMD Radeon RX 6500".
+    validations:
+      required: true
+  - type: input
+    id: identifiers
+    attributes:
+      label: PCI or USB IDs
+      description: From `lspci -nn` or `lsusb` on Linux, or the kernel log line that lists the device.
+  - type: input
+    id: version
+    attributes:
+      label: OcarinaOs version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Serial log
+      render: text

@@ -4,13 +4,15 @@
 #include "mm/physical/pmm.h"
 #include "mm/virtual/vmm.h"
 #include "hal/platform/serial.h"
-#include "core/panic/panic.h"
+#include "hal/cpu/smp/per_cpu.h"
 
 #define PAGE_SIZE            4096u
 #define SLAB_MAGIC           0x51AB51ABu
 #define OBJECT_FREE          0xFF       /* tag byte of a free slot */
 #define RED_ZONE_PATTERN     0xFD
 #define POISON_PATTERN       0x6B
+#define CPU_CACHE_CAPACITY   8          /* free slots per CPU and size class (Linux SLUB per-CPU freelist, bounded) */
+#define CPU_CACHE_BATCH      4          /* slots moved between a CPU cache and its slabs under one cache-lock hold */
 
 /* Lives at the start of its page (slots start after it, never page-aligned), so kfree finds it by rounding down. */
 typedef struct slab {
@@ -31,8 +33,24 @@ static slab_cache_t size_classes[] = {
 };
 #define SIZE_CLASS_COUNT (sizeof(size_classes) / sizeof(size_classes[0]))
 
-static uint64_t heap_pages;
-static uint64_t tag_bytes[MEMORY_TAG_COUNT];
+/* A CPU's free slots of one size class: taken and given back with interrupts off, no lock. Its slots stay tagged free. */
+typedef struct cpu_object_cache {
+    uint32_t count;
+    uint8_t *slots[CPU_CACHE_CAPACITY];
+} cpu_object_cache_t;
+
+/* One page per CPU, made at its first allocation; its tag counts may go negative, only their sum is meaningful. */
+typedef struct heap_cpu {
+    cpu_object_cache_t classes[SIZE_CLASS_COUNT];
+    int64_t            tag_bytes[MEMORY_TAG_COUNT];
+} heap_cpu_t;
+
+_Static_assert(sizeof(heap_cpu_t) <= 4096, "a CPU's heap caches fit one page");
+
+static uint64_t    heap_pages;
+static uint64_t    tag_bytes[MEMORY_TAG_COUNT];   /* slots of the named slab caches and of boot allocations */
+static int         cpu_caches_enabled;            /* GS points at the per-CPU block from heap_init on */
+static heap_cpu_t *heap_cpus[SMP_MAXIMUM_CPUS];
 
 static void heap_report_corruption(const char *problem, const void *pointer) {
     if (HEAP_DEBUG) kernel_panic("heap: %s at %p", problem, pointer);
@@ -74,6 +92,7 @@ static void slot_take_back(uint8_t *slot, uint64_t slot_bytes, const void *point
 }
 
 void heap_init(void) {
+    cpu_caches_enabled = 1;
     serial_puts(HEAP_DEBUG ? "[Heap] slab heap ready, grows on demand (debug red zones + poison).\n"
                            : "[Heap] slab heap ready, grows on demand.\n");
 }
@@ -128,27 +147,115 @@ static void partial_remove(slab_cache_t *cache, slab_t *slab) {
     if (slab->next) slab->next->previous = slab->previous;
 }
 
-static void *cache_allocate(slab_cache_t *cache, memory_tag_t tag, uint32_t requested) {
-    uint64_t flags = spinlock_acquire_save(&cache->lock);
+static slab_t *slab_of(const uint8_t *slot) { return (slab_t *)((uintptr_t)slot & ~(uintptr_t)(PAGE_SIZE - 1)); }
+
+static uint8_t *slot_tag(const uint8_t *slot) {
+    slab_t *slab = slab_of(slot);
+    return &slab->tags[(uint64_t)(slot - slab_slot(slab, 0)) / slab->cache->slot_size];
+}
+
+/* Cache locked: one free slot off a partial slab, still tagged free; NULL when the PMM is out of pages. */
+static uint8_t *slot_take_locked(slab_cache_t *cache) {
     if (!cache->objects_per_slab) slab_layout(cache);
     slab_t *slab = cache->partial;
     if (!slab) {
         slab = cache->empty ? cache->empty : slab_create(cache);
         cache->empty = NULL;
-        if (!slab) {
-            spinlock_release_restore(&cache->lock, flags);
-            serial_puts("[Heap] out of memory\n");
-            return NULL;
-        }
+        if (!slab) return NULL;
         partial_push(cache, slab);
     }
     uint8_t *slot = slab->free_list;
     slab->free_list = *(void **)slot;
     if (--slab->free_count == 0) partial_remove(cache, slab);
-    slab->tags[(slot - slab_slot(slab, 0)) / cache->slot_size] = (uint8_t)tag;
+    return slot;
+}
+
+/* Cache locked: the slot goes back on its slab's free list; returns a second empty slab for the caller to destroy unlocked. */
+static slab_t *slot_return_locked(slab_cache_t *cache, uint8_t *slot) {
+    slab_t *slab = slab_of(slot);
+    *(void **)slot = slab->free_list;
+    slab->free_list = slot;
+    if (++slab->free_count == 1) partial_push(cache, slab);
+    if (slab->free_count != cache->objects_per_slab) return NULL;
+    partial_remove(cache, slab);
+    if (cache->empty) return slab;
+    cache->empty = slab;
+    return NULL;
+}
+
+static void *out_of_memory(void) {
+    serial_puts("[Heap] out of memory\n");
+    return NULL;
+}
+
+static void *cache_allocate(slab_cache_t *cache, memory_tag_t tag, uint32_t requested) {
+    uint64_t flags = spinlock_acquire_save(&cache->lock);
+    uint8_t *slot = slot_take_locked(cache);
+    if (slot) *slot_tag(slot) = (uint8_t)tag;
     spinlock_release_restore(&cache->lock, flags);
+    if (!slot) return out_of_memory();
     counter_add(&tag_bytes[tag], cache->slot_size);
     return slot_hand_out(slot, cache->slot_size, requested);
+}
+
+/* Interrupts off: this CPU's caches, made on its first allocation; NULL before heap_init or when no page is free. */
+static heap_cpu_t *heap_cpu_current(void) {
+    if (!cpu_caches_enabled) return NULL;
+    uint32_t index = per_cpu_current()->index;
+    if (heap_cpus[index]) return heap_cpus[index];
+    void *physical = pmm_allocate_page(MEMORY_TAG_MEMORY);
+    if (!physical) return NULL;
+    heap_cpu_t *cpu = phys_to_virt((uint64_t)(uintptr_t)physical);
+    *cpu = (heap_cpu_t){ 0 };
+    __atomic_store_n(&heap_cpus[index], cpu, __ATOMIC_RELEASE);
+    return cpu;
+}
+
+/* Only this CPU writes its counts; heap_tag_bytes reads them from any CPU. */
+static void cpu_tag_add(heap_cpu_t *cpu, memory_tag_t tag, int64_t bytes) {
+    __atomic_store_n(&cpu->tag_bytes[tag], cpu->tag_bytes[tag] + bytes, __ATOMIC_RELAXED);
+}
+
+static void cpu_cache_refill(slab_cache_t *cache, cpu_object_cache_t *objects) {
+    spinlock_acquire(&cache->lock);
+    for (uint8_t *slot; objects->count < CPU_CACHE_BATCH && (slot = slot_take_locked(cache)); )
+        objects->slots[objects->count++] = slot;
+    spinlock_release(&cache->lock);
+}
+
+/* The oldest half goes back to the slabs, so the slots most recently freed (still in the CPU's cache lines) stay. */
+static void cpu_cache_drain(slab_cache_t *cache, cpu_object_cache_t *objects) {
+    slab_t *released[CPU_CACHE_BATCH];
+    uint32_t released_count = 0;
+    spinlock_acquire(&cache->lock);
+    for (uint32_t index = 0; index < CPU_CACHE_BATCH; index++) {
+        slab_t *slab = slot_return_locked(cache, objects->slots[index]);
+        if (slab) released[released_count++] = slab;
+    }
+    spinlock_release(&cache->lock);
+    objects->count -= CPU_CACHE_BATCH;
+    for (uint32_t index = 0; index < objects->count; index++) objects->slots[index] = objects->slots[index + CPU_CACHE_BATCH];
+    for (uint32_t index = 0; index < released_count; index++) slab_destroy(released[index]);
+}
+
+/* Size classes go through the CPU's cache: an alloc/free pair on one CPU takes no lock and touches no shared line. */
+static void *class_allocate(uint64_t class_index, memory_tag_t tag, uint32_t requested) {
+    slab_cache_t *cache = &size_classes[class_index];
+    uint64_t flags = interrupts_save_and_disable();
+    heap_cpu_t *cpu = heap_cpu_current();
+    if (!cpu) {
+        interrupts_restore(flags);
+        return cache_allocate(cache, tag, requested);
+    }
+    cpu_object_cache_t *objects = &cpu->classes[class_index];
+    if (!objects->count) cpu_cache_refill(cache, objects);
+    uint8_t *slot = objects->count ? objects->slots[--objects->count] : NULL;
+    if (slot) {
+        __atomic_store_n(slot_tag(slot), (uint8_t)tag, __ATOMIC_RELAXED);
+        cpu_tag_add(cpu, tag, cache->slot_size);
+    }
+    interrupts_restore(flags);
+    return slot ? slot_hand_out(slot, cache->slot_size, requested) : out_of_memory();
 }
 
 void *slab_cache_allocate(slab_cache_t *cache, memory_tag_t tag) {
@@ -170,7 +277,7 @@ void *heap_allocate(size_t size, memory_tag_t tag) {
     if (!size || size > UINT32_MAX) return NULL;
     uint64_t needed = size + 2 * HEAP_RED_ZONE_BYTES;
     for (uint64_t index = 0; index < SIZE_CLASS_COUNT; index++)
-        if (needed <= size_classes[index].slot_size) return cache_allocate(&size_classes[index], tag, (uint32_t)size);
+        if (needed <= size_classes[index].slot_size) return class_allocate(index, tag, (uint32_t)size);
     return large_allocate(needed, tag, (uint32_t)size);
 }
 
@@ -183,6 +290,22 @@ static void large_free(uint8_t *slot, const void *pointer) {
     if (!pmm_free_block(physical)) heap_report_corruption("free of a non-heap pointer or double free", pointer);
 }
 
+/* A freed size-class slot goes into the CPU's cache; 0 before heap_init, when the caller frees it under the cache lock. */
+static int class_free(slab_cache_t *cache, uint8_t *slot, uint8_t tag) {
+    uint64_t flags = interrupts_save_and_disable();
+    heap_cpu_t *cpu = heap_cpu_current();
+    if (!cpu) {
+        interrupts_restore(flags);
+        return 0;
+    }
+    cpu_object_cache_t *objects = &cpu->classes[cache - size_classes];
+    if (objects->count == CPU_CACHE_CAPACITY) cpu_cache_drain(cache, objects);
+    objects->slots[objects->count++] = slot;
+    cpu_tag_add(cpu, tag, -(int64_t)cache->slot_size);
+    interrupts_restore(flags);
+    return 1;
+}
+
 static void slab_free(slab_t *slab, const void *pointer) {
     slab_cache_t *cache = slab->cache;
     uint8_t *slot = (uint8_t *)pointer - HEAP_RED_ZONE_BYTES;
@@ -192,24 +315,15 @@ static void slab_free(slab_t *slab, const void *pointer) {
         heap_report_corruption("free of a non-heap pointer", pointer);
         return;
     }
-    uint64_t flags = spinlock_acquire_save(&cache->lock);
-    uint8_t tag = slab->tags[index];
+    uint8_t tag = __atomic_exchange_n(&slab->tags[index], (uint8_t)OBJECT_FREE, __ATOMIC_ACQ_REL);   /* exact even across CPUs */
     if (tag == OBJECT_FREE) {
-        spinlock_release_restore(&cache->lock, flags);
         heap_report_corruption("double free", pointer);
         return;
     }
     slot_take_back(slot, cache->slot_size, pointer);
-    slab->tags[index] = OBJECT_FREE;
-    *(void **)slot = slab->free_list;
-    slab->free_list = slot;
-    if (++slab->free_count == 1) partial_push(cache, slab);
-    slab_t *released = NULL;
-    if (slab->free_count == cache->objects_per_slab) {
-        partial_remove(cache, slab);
-        if (cache->empty) released = slab;
-        else cache->empty = slab;
-    }
+    if (cache >= size_classes && cache < size_classes + SIZE_CLASS_COUNT && class_free(cache, slot, tag)) return;
+    uint64_t flags = spinlock_acquire_save(&cache->lock);
+    slab_t *released = slot_return_locked(cache, slot);
     spinlock_release_restore(&cache->lock, flags);
     counter_add(&tag_bytes[tag], -(int64_t)cache->slot_size);
     if (released) slab_destroy(released);
@@ -218,11 +332,19 @@ static void slab_free(slab_t *slab, const void *pointer) {
 void kfree(void *pointer) {
     if (!pointer) return;
     uint8_t *slot = (uint8_t *)pointer - HEAP_RED_ZONE_BYTES;
-    slab_t *slab = (slab_t *)((uintptr_t)slot & ~(uintptr_t)(PAGE_SIZE - 1));
+    slab_t *slab = slab_of(slot);
     if ((uint8_t *)slab == slot) large_free(slot, pointer);
     else if (slab->magic == SLAB_MAGIC) slab_free(slab, pointer);
     else heap_report_corruption("free of a non-heap pointer", pointer);
 }
 
-uint64_t heap_tag_bytes(memory_tag_t tag) { return tag_bytes[tag]; }
+/* The named caches' count plus every CPU's; the CPU counts are read without stopping them, so a live total may be a slot off. */
+uint64_t heap_tag_bytes(memory_tag_t tag) {
+    int64_t total = (int64_t)__atomic_load_n(&tag_bytes[tag], __ATOMIC_RELAXED);
+    for (uint32_t index = 0; index < SMP_MAXIMUM_CPUS; index++) {
+        heap_cpu_t *cpu = __atomic_load_n(&heap_cpus[index], __ATOMIC_ACQUIRE);
+        if (cpu) total += __atomic_load_n(&cpu->tag_bytes[tag], __ATOMIC_RELAXED);
+    }
+    return total > 0 ? (uint64_t)total : 0;
+}
 uint64_t heap_capacity_bytes(void) { return heap_pages * PAGE_SIZE; }

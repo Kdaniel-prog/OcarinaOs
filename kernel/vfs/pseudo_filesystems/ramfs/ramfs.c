@@ -1,5 +1,6 @@
 #include "ramfs.h"
 #include "vfs/cache/dentry.h"
+#include "vfs/vfs_lock.h"
 #include "lib/memory.h"
 #include "mm/physical/pmm.h"
 #include "mm/virtual/vmm.h"
@@ -417,15 +418,16 @@ int ramfs_statistics(vnode_t *vnode, vfs_statistics_t *out) {
 
 static vnode_ops_t directory_ops = {
     .statistics = ramfs_statistics, .release = node_release, .lookup = directory_lookup, .readdir = directory_readdir, .create = directory_create,
-    .unlink = directory_unlink, .rename = directory_rename, .symlink = directory_symlink,
+    .unlink = directory_unlink, .rename = directory_rename, .symlink = directory_symlink, .lock_free = 1,
 };
 static vnode_ops_t file_ops = {
     .statistics = ramfs_statistics, .release = node_release, .read = file_read, .write = file_write,
-    .truncate = file_truncate, .page = file_mapped_page, .read_page = file_mapped_page,
+    .truncate = file_truncate, .page = file_mapped_page, .read_page = file_mapped_page, .lock_free = 1,
 };
-static vnode_ops_t symlink_ops = { .statistics = ramfs_statistics, .release = node_release, .readlink = symlink_readlink };
-static vnode_ops_t socket_ops  = { .statistics = ramfs_statistics, .release = node_release };   /* AF_UNIX bind() target */
-static vnode_ops_t bigfile_ops = { .statistics = ramfs_statistics, .release = node_release, .read = bigfile_read, .read_page = bigfile_read_page };
+static vnode_ops_t symlink_ops = { .statistics = ramfs_statistics, .release = node_release, .readlink = symlink_readlink, .lock_free = 1 };
+static vnode_ops_t socket_ops  = { .statistics = ramfs_statistics, .release = node_release, .lock_free = 1 };   /* AF_UNIX bind() target */
+static vnode_ops_t bigfile_ops = { .statistics = ramfs_statistics, .release = node_release, .read = bigfile_read, .read_page = bigfile_read_page,
+                                   .lock_free = 1 };
 
 /* ── Public API ──────────────────────────────────────────────────────── */
 
@@ -443,14 +445,22 @@ static int entry_add_by_kernel(vnode_t *directory, const char *name, vnode_t *ch
     return result;
 }
 
-vnode_t *ramfs_mkdir(vnode_t *parent_dir, const char *name) {
+/* The rest of the API is for kernel code; each call takes the VFS lock, which also guards every ramfs operation. */
+static vnode_t *directory_make(vnode_t *parent_dir, const char *name) {
     vnode_t *created = node_create_for_mode(VFS_TYPE_DIR);
     if (!created) return NULL;
     if (entry_add_by_kernel(parent_dir, name, created) < 0) { node_free(created->private); return NULL; }
     return created;
 }
 
-vnode_t *ramfs_create_file(vnode_t *parent_dir, const char *name, const char *data, uint32_t size) {
+vnode_t *ramfs_mkdir(vnode_t *parent_dir, const char *name) {
+    vfs_lock_acquire();
+    vnode_t *created = directory_make(parent_dir, name);
+    vfs_lock_release();
+    return created;
+}
+
+static vnode_t *file_make(vnode_t *parent_dir, const char *name, const char *data, uint32_t size) {
     vnode_t *created = node_create_for_mode(VFS_TYPE_REG);
     if (!created) return NULL;
     file_write(created, data, 0, size);
@@ -458,27 +468,45 @@ vnode_t *ramfs_create_file(vnode_t *parent_dir, const char *name, const char *da
     return created;
 }
 
+vnode_t *ramfs_create_file(vnode_t *parent_dir, const char *name, const char *data, uint32_t size) {
+    vfs_lock_acquire();
+    vnode_t *created = file_make(parent_dir, name, data, size);
+    vfs_lock_release();
+    return created;
+}
+
 int ramfs_create_symlink(vnode_t *parent_dir, const char *name, const char *target) {
+    vfs_lock_acquire();
     int result = directory_symlink(parent_dir, name, target);
     if (result == 0) dentry_invalidate_child(parent_dir, name);
+    vfs_lock_release();
     return result;
 }
 
-int ramfs_remove(vnode_t *parent_dir, const char *name) {
+static int entry_remove_tree(vnode_t *parent_dir, const char *name) {
     ramfs_entry_t *entry = entry_find(parent_dir->private, name);
     if (!entry) return VFS_ERROR_NOT_FOUND;
     vnode_t *child = entry->vnode;
     if (child->ops == &directory_ops)
         while (((ramfs_node_t *)child->private)->content.directory.first)
-            ramfs_remove(child, ((ramfs_node_t *)child->private)->content.directory.first->name);
+            entry_remove_tree(child, ((ramfs_node_t *)child->private)->content.directory.first->name);
     dentry_generation_advance();
     dentry_invalidate_child(parent_dir, name);
     entry_remove(parent_dir, entry, 1);
     return 0;
 }
 
+int ramfs_remove(vnode_t *parent_dir, const char *name) {
+    vfs_lock_acquire();
+    int result = entry_remove_tree(parent_dir, name);
+    vfs_lock_release();
+    return result;
+}
+
 vnode_t *ramfs_child(vnode_t *parent_dir, const char *name) {
+    vfs_lock_acquire();
     ramfs_entry_t *entry = entry_find(parent_dir->private, name);
+    vfs_lock_release();
     return entry ? entry->vnode : NULL;
 }
 
@@ -491,32 +519,42 @@ vnode_t *ramfs_create_node(vnode_t *parent_dir, const char *name, uint16_t type,
     vn->permissions  = type == VFS_TYPE_DIR ? DEFAULT_DIRECTORY_PERMISSIONS :
                        type == VFS_TYPE_CHR ? DEFAULT_DEVICE_PERMISSIONS : DEFAULT_FILE_PERMISSIONS;
     vn->link_count   = 1;
-    vn->inode_number = next_inode_number++;
     vn->ops          = ops;
     vn->private      = private_data;
-    if (entry_add_by_kernel(parent_dir, name, vn) < 0) { kfree(vn); return NULL; }
+    vfs_lock_acquire();
+    vn->inode_number = next_inode_number++;
+    int result = entry_add_by_kernel(parent_dir, name, vn);
+    vfs_lock_release();
+    if (result < 0) { kfree(vn); return NULL; }
     return vn;
 }
 
 vnode_t *ramfs_set_access(vnode_t *node, uint16_t permissions, uint32_t gid) {
     if (!node) return NULL;
+    vfs_lock_acquire();
     node->permissions = permissions;
     node->flags |= VNODE_FLAG_MODE_SET;
     node->gid = gid;
+    vfs_lock_release();
     return node;
 }
 
 vnode_t *ramfs_create_bigfile(vnode_t *parent_dir, const char *name, const void *data, uint64_t size) {
+    vfs_lock_acquire();
     ramfs_node_t *node = node_allocate(VFS_TYPE_REG, DEFAULT_FILE_PERMISSIONS | 0111, &bigfile_ops);
-    if (!node) return NULL;
-    node->content.external_data = data;
-    node->vnode.size = size;
-    if (entry_add_by_kernel(parent_dir, name, &node->vnode) < 0) { kfree(node); return NULL; }
-    return &node->vnode;
+    if (node) {
+        node->content.external_data = data;
+        node->vnode.size = size;
+        if (entry_add_by_kernel(parent_dir, name, &node->vnode) < 0) { kfree(node); node = NULL; }
+    }
+    vfs_lock_release();
+    return node ? &node->vnode : NULL;
 }
 
 vnode_t *ramfs_create_anonymous_file(void) {
+    vfs_lock_acquire();
     ramfs_node_t *node = node_allocate(VFS_TYPE_REG, DEFAULT_FILE_PERMISSIONS, &file_ops);
+    vfs_lock_release();
     if (!node) return NULL;
     node->vnode.link_count = 0;
     node->vnode.reference_count = 1;

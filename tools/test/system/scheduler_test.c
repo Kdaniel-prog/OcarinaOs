@@ -4,9 +4,12 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <linux/io_uring.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,10 +19,18 @@
 #include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include "common/host_load.h"
@@ -236,6 +247,20 @@ static void call_dup_close(uint32_t *word) {
     close(dup((int)*word - 1));
 }
 
+/* Wine's esync makes an eventfd per synchronization object. */
+static void call_eventfd_create_close(uint32_t *word) {
+    (void)word;
+    close(eventfd(0, EFD_CLOEXEC));
+}
+
+/* Block and unblock SIGUSR2 the way Wine brackets its calls into the wineserver. */
+static void call_signal_mask_round_trip(uint32_t *word) {
+    (void)word;
+    uint64_t blocked = 1ULL << (SIGUSR2 - 1);
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &blocked, NULL, sizeof(blocked));
+    syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &blocked, NULL, sizeof(blocked));
+}
+
 /* A level-triggered epoll on an eventfd that stays readable: every epoll_wait reports it. */
 static void call_epoll_wait_ready(uint32_t *word) {
     if (!*word) {
@@ -256,6 +281,8 @@ static void test_syscall_scaling(void) {
     scaling_check("EPOLL-SCALING", "epoll_wait", call_epoll_wait_ready, SCALING_MINIMUM_PERCENT);
     scaling_check("UNIX-SCALING", "AF_UNIX send and recv", call_unix_round_trip, SCALING_MINIMUM_PERCENT);
     scaling_check("DUP-SCALING", "dup and close", call_dup_close, DUP_SCALING_MINIMUM_PERCENT);
+    scaling_check("SIGMASK-SCALING", "rt_sigprocmask", call_signal_mask_round_trip, SCALING_MINIMUM_PERCENT);
+    scaling_check("CREATE-SCALING", "eventfd and close", call_eventfd_create_close, DUP_SCALING_MINIMUM_PERCENT);
 }
 
 /* ── Page faults run on every CPU at once: no kernel lock on anonymous memory ── */
@@ -1240,6 +1267,1259 @@ static void test_inet_races(void) {
     report("INET-RACES", !atomic_load(&inet_failures) && hangup, detail);
 }
 
+#define VFS_ROUNDS        200
+#define VFS_PIECE         512
+#define VFS_RECORDS       1024
+#define VFS_DIRECTORY     "/tmp/vfs-races"
+#define VFS_PATH_LENGTH   96
+#define VFS_NAME_LENGTH   48        /* a worker directory, so its file paths fit VFS_PATH_LENGTH */
+
+static atomic_int vfs_failures;
+static atomic_int vfs_namespace_done;
+static const char *vfs_first_failure = "none";
+static int vfs_first_errno;
+
+/* Counts a failure and keeps the first one's step and errno for the report. */
+static void vfs_fail(const char *step) {
+    if (atomic_fetch_add(&vfs_failures, 1) == 0) { vfs_first_failure = step; vfs_first_errno = errno; }
+}
+
+/* Write a piece, read it back through the same descriptor, and check both stat calls see its size. */
+static const char *vfs_file_round_trip(const char *path, int seed) {
+    uint8_t piece[VFS_PIECE], back[VFS_PIECE];
+    for (int index = 0; index < VFS_PIECE; index++) piece[index] = (uint8_t)(seed + index);
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return "open";
+    struct stat by_descriptor, by_path;
+    const char *failed = write(fd, piece, sizeof(piece)) != (ssize_t)sizeof(piece) ? "write"
+                       : lseek(fd, 0, SEEK_SET) != 0 ? "lseek"
+                       : read(fd, back, sizeof(back)) != (ssize_t)sizeof(back) || memcmp(piece, back, sizeof(piece)) ? "read"
+                       : fstat(fd, &by_descriptor) != 0 || by_descriptor.st_size != VFS_PIECE ? "fstat"
+                       : stat(path, &by_path) != 0 || by_path.st_ino != by_descriptor.st_ino ? "stat" : NULL;
+    close(fd);
+    return failed;
+}
+
+/* Rename into the shared directory, link to the new name, read the link, then remove both. */
+static const char *vfs_rename_and_link(const char *path, const char *moved, const char *link) {
+    char target[VFS_PATH_LENGTH];
+    struct stat gone;
+    if (rename(path, moved) < 0) return "rename";
+    if (stat(path, &gone) == 0 || errno != ENOENT) return "stat after rename";
+    if (access(moved, R_OK | W_OK) < 0) return "access";
+    if (symlink(moved, link) < 0) return "symlink";
+    ssize_t length = readlink(link, target, sizeof(target) - 1);
+    if (length != (ssize_t)strlen(moved) || memcmp(target, moved, (size_t)length)) return "readlink";
+    if (unlink(link) < 0) return "unlink link";
+    return unlink(moved) < 0 ? "unlink" : NULL;
+}
+
+static void *vfs_namespace_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    char directory[VFS_NAME_LENGTH], path[VFS_PATH_LENGTH], moved[VFS_PATH_LENGTH], link[VFS_PATH_LENGTH];
+    snprintf(directory, sizeof(directory), VFS_DIRECTORY "/worker-%d", seed);
+    if (mkdir(directory, 0755) < 0) { vfs_fail("mkdir"); return NULL; }
+    for (int round = 0; round < VFS_ROUNDS; round++) {
+        snprintf(path, sizeof(path), "%s/file-%d", directory, round);
+        snprintf(moved, sizeof(moved), VFS_DIRECTORY "/shared/moved-%d-%d", seed, round);
+        snprintf(link, sizeof(link), "%s/link-%d", directory, round);
+        const char *failed = vfs_file_round_trip(path, seed + round);
+        if (!failed) failed = vfs_rename_and_link(path, moved, link);
+        if (failed) vfs_fail(failed);
+    }
+    if (rmdir(directory) < 0) vfs_fail("rmdir");
+    atomic_fetch_add(&vfs_namespace_done, 1);
+    return NULL;
+}
+
+/* chdir flips between two directories; getcwd in the other threads must always name one of them whole. */
+static void *vfs_directory_flipper(void *argument) {
+    (void)argument;
+    for (int round = 0; atomic_load(&vfs_namespace_done) < WORKER_COUNT; round++)
+        if (chdir(round & 1 ? VFS_DIRECTORY "/shared" : VFS_DIRECTORY) < 0) { vfs_fail("chdir"); break; }
+    return NULL;
+}
+
+static void *vfs_directory_reader(void *argument) {
+    (void)argument;
+    char name[VFS_PATH_LENGTH];
+    while (atomic_load(&vfs_namespace_done) < WORKER_COUNT)
+        if (!getcwd(name, sizeof(name)) || (strcmp(name, VFS_DIRECTORY) && strcmp(name, VFS_DIRECTORY "/shared"))) { vfs_fail("getcwd"); break; }
+    return NULL;
+}
+
+static int vfs_record_fd = -1;
+static atomic_int vfs_records_seen[VFS_RECORDS];
+
+/* Two threads read 4-byte records through one descriptor: the shared position hands each record out once. */
+static void *vfs_record_reader(void *argument) {
+    (void)argument;
+    uint32_t record;
+    while (read(vfs_record_fd, &record, sizeof(record)) == (ssize_t)sizeof(record))
+        if (record >= VFS_RECORDS || atomic_fetch_add(&vfs_records_seen[record], 1)) vfs_fail("shared position");
+    return NULL;
+}
+
+static int vfs_shared_position_intact(void) {
+    const char *path = VFS_DIRECTORY "/records";
+    vfs_record_fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (vfs_record_fd < 0) return 0;
+    for (uint32_t record = 0; record < VFS_RECORDS; record++)
+        if (write(vfs_record_fd, &record, sizeof(record)) != (ssize_t)sizeof(record)) return 0;
+    lseek(vfs_record_fd, 0, SEEK_SET);
+    pthread_t readers[2];
+    for (int index = 0; index < 2; index++) pthread_create(&readers[index], NULL, vfs_record_reader, NULL);
+    for (int index = 0; index < 2; index++) pthread_join(readers[index], NULL);
+    close(vfs_record_fd);
+    unlink(path);
+    int every = 1;
+    for (int record = 0; record < VFS_RECORDS; record++) every &= atomic_load(&vfs_records_seen[record]) == 1;
+    return every;
+}
+
+/* Path calls and ramfs files run under the VFS lock instead of the kernel lock: the namespace stays consistent. */
+static void test_vfs_races(void) {
+    char original[VFS_PATH_LENGTH];
+    if (!getcwd(original, sizeof(original)) || (mkdir(VFS_DIRECTORY, 0755) < 0 && errno != EEXIST) ||
+        (mkdir(VFS_DIRECTORY "/shared", 0755) < 0 && errno != EEXIST) || chdir(VFS_DIRECTORY) < 0) {
+        report("VFS-RACES", 0, "cannot create " VFS_DIRECTORY);
+        return;
+    }
+    pthread_t workers[WORKER_COUNT], flipper, reader;
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, vfs_namespace_worker, (void *)(intptr_t)index);
+    pthread_create(&flipper, NULL, vfs_directory_flipper, NULL);
+    pthread_create(&reader, NULL, vfs_directory_reader, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    pthread_join(flipper, NULL);
+    pthread_join(reader, NULL);
+    int namespace_intact = !atomic_load(&vfs_failures);
+    int records = vfs_shared_position_intact();
+    if (chdir(original) < 0 || rmdir(VFS_DIRECTORY "/shared") < 0 || rmdir(VFS_DIRECTORY) < 0) namespace_intact = 0;
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads create, rename, link and remove files intact %s (cwd flips meanwhile), "
+             "two readers of one descriptor get each record once %s, first failure %s (errno %d)", WORKER_COUNT,
+             namespace_intact ? "yes" : "no", records ? "yes" : "no", vfs_first_failure, vfs_first_errno);
+    report("VFS-RACES", namespace_intact && records && !atomic_load(&vfs_failures), detail);
+}
+
+/* ── File and filesystem calls without the kernel lock: fd lookups, flock, inotify, epoll_ctl and timerfd have their own locks ── */
+
+#define FILE_CALL_DIRECTORY          "/tmp/file-call-races"
+#define FILE_CALL_ROUNDS             150
+#define FILE_CALL_LISTED             64        /* entries two threads list through one directory descriptor */
+#define FILE_CALL_PATH_LENGTH        96
+#define DIRECTORY_BUFFER_BYTES       256       /* a few records per getdents64 call, so one listing takes many calls */
+#define FLOCK_ROUNDS                 300
+#define FLOCK_EXCLUSIVE_EVERY        3         /* every third lock a thread takes is exclusive */
+#define INOTIFY_ROUNDS               200
+#define INOTIFY_BUFFER_BYTES         4096
+#define INOTIFY_NAMES                8
+#define EPOLL_CONTROL_ROUNDS         300
+#define EPOLL_WAIT_EVENTS            8
+#define FILE_CALL_WAIT_MILLISECONDS  10
+#define TIMERFD_ROUNDS               300
+#define TIMERFD_INTERVAL_NANOSECONDS 1000000L
+
+static atomic_int file_call_failures;
+static atomic_int file_call_workers_done;
+static const char *file_call_first_failure = "none";
+static int file_call_first_errno;
+
+static void file_call_fail(const char *step) {
+    if (atomic_fetch_add(&file_call_failures, 1) == 0) { file_call_first_failure = step; file_call_first_errno = errno; }
+}
+
+/* struct linux_dirent64 of the getdents64 ABI. */
+typedef struct directory_record {
+    uint64_t       inode;
+    int64_t        offset;
+    unsigned short length;
+    unsigned char  type;
+    char           name[];
+} directory_record_t;
+
+/* One worker round on the shared tree: every change is checked by a second call. */
+static const char *tree_file_round(const char *file, int size) {
+    int fd = open(file, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return "open";
+    struct stat status;
+    const char *failed = ftruncate(fd, size) < 0 ? "ftruncate"
+                       : fchmod(fd, 0600) < 0 || fchown(fd, getuid(), getgid()) < 0 ? "fchmod"
+                       : fstat(fd, &status) < 0 || status.st_size != size || (status.st_mode & 0777) != 0600 ? "fstat after ftruncate"
+                       : truncate(file, 0) < 0 || stat(file, &status) < 0 || status.st_size != 0 ? "truncate"
+                       : utimensat(AT_FDCWD, file, NULL, 0) < 0 || fsync(fd) < 0 ? "utimensat" : NULL;
+    close(fd);
+    return failed;
+}
+
+static const char *tree_round(int seed, int round) {
+    char directory[FILE_CALL_PATH_LENGTH], moved[FILE_CALL_PATH_LENGTH], file[FILE_CALL_PATH_LENGTH + sizeof("/f")];
+    snprintf(directory, sizeof(directory), FILE_CALL_DIRECTORY "/tree/d-%d-%d", seed, round);
+    snprintf(moved, sizeof(moved), FILE_CALL_DIRECTORY "/tree/m-%d-%d", seed, round);
+    snprintf(file, sizeof(file), "%s/f", moved);
+    if (mkdir(directory, 0755) < 0) return "mkdir";
+    if (rename(directory, moved) < 0) return "rename";
+    const char *failed = tree_file_round(file, round + 1);
+    if (failed) return failed;
+    if (unlink(file) < 0) return "unlink";
+    return rmdir(moved) < 0 ? "rmdir" : NULL;
+}
+
+static void *tree_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    for (int round = 0; round < FILE_CALL_ROUNDS; round++) {
+        const char *failed = tree_round(seed, round);
+        if (failed) { file_call_fail(failed); break; }
+    }
+    atomic_fetch_add(&file_call_workers_done, 1);
+    return NULL;
+}
+
+/* Every record of a listing of the changing tree is whole and names an entry the workers make. */
+static int records_well_formed(const char *buffer, long length) {
+    for (long offset = 0; offset < length; ) {
+        const directory_record_t *record = (const directory_record_t *)(buffer + offset);
+        if (record->length <= sizeof(directory_record_t) || offset + record->length > length) return 0;
+        const char *name = record->name;
+        if (strcmp(name, ".") && strcmp(name, "..") && strncmp(name, "d-", 2) && strncmp(name, "m-", 2)) return 0;
+        offset += record->length;
+    }
+    return 1;
+}
+
+static void *tree_lister(void *argument) {
+    (void)argument;
+    char buffer[DIRECTORY_BUFFER_BYTES] __attribute__((aligned(8)));
+    while (atomic_load(&file_call_workers_done) < WORKER_COUNT) {
+        int fd = open(FILE_CALL_DIRECTORY "/tree", O_RDONLY | O_DIRECTORY);
+        if (fd < 0) { file_call_fail("open tree"); return NULL; }
+        long length;
+        while ((length = syscall(SYS_getdents64, fd, buffer, sizeof(buffer))) > 0 && records_well_formed(buffer, length)) {}
+        if (length != 0) file_call_fail("getdents64 record");
+        close(fd);
+    }
+    return NULL;
+}
+
+/* fchdir flips between two directories while the tree changes; getcwd names the one just entered. */
+static void *directory_flipper(void *argument) {
+    (void)argument;
+    static const char *const names[2] = { FILE_CALL_DIRECTORY, FILE_CALL_DIRECTORY "/tree" };
+    int directories[2] = { open(names[0], O_RDONLY | O_DIRECTORY), open(names[1], O_RDONLY | O_DIRECTORY) };
+    char name[FILE_CALL_PATH_LENGTH];
+    if (directories[0] < 0 || directories[1] < 0) file_call_fail("open directories");
+    for (int round = 0; directories[0] >= 0 && directories[1] >= 0 && atomic_load(&file_call_workers_done) < WORKER_COUNT; round++)
+        if (fchdir(directories[round & 1]) < 0 || !getcwd(name, sizeof(name)) || strcmp(name, names[round & 1])) { file_call_fail("fchdir"); break; }
+    for (int index = 0; index < 2; index++) if (directories[index] >= 0) close(directories[index]);
+    return NULL;
+}
+
+static int listed_fd = -1;
+static atomic_int listed_seen[FILE_CALL_LISTED];
+
+static void *listing_reader(void *argument) {
+    (void)argument;
+    char buffer[DIRECTORY_BUFFER_BYTES] __attribute__((aligned(8)));
+    long length;
+    while ((length = syscall(SYS_getdents64, listed_fd, buffer, sizeof(buffer))) > 0)
+        for (long offset = 0; offset < length; ) {
+            const directory_record_t *record = (const directory_record_t *)(buffer + offset);
+            int index;
+            if (sscanf(record->name, "e-%d", &index) == 1 && index >= 0 && index < FILE_CALL_LISTED) atomic_fetch_add(&listed_seen[index], 1);
+            offset += record->length;
+        }
+    return NULL;
+}
+
+static void listed_path(char *path, int index) { snprintf(path, FILE_CALL_PATH_LENGTH, FILE_CALL_DIRECTORY "/listed/e-%d", index); }
+
+/* Two threads list one directory through one descriptor: the position lock hands each entry out once. */
+static int shared_listing_intact(void) {
+    char path[FILE_CALL_PATH_LENGTH];
+    if (mkdir(FILE_CALL_DIRECTORY "/listed", 0755) < 0) return 0;
+    for (int index = 0; index < FILE_CALL_LISTED; index++) {
+        listed_path(path, index);
+        int fd = open(path, O_CREAT | O_WRONLY, 0644);
+        if (fd < 0) return 0;
+        close(fd);
+    }
+    listed_fd = open(FILE_CALL_DIRECTORY "/listed", O_RDONLY | O_DIRECTORY);
+    pthread_t readers[2];
+    for (int index = 0; index < 2; index++) pthread_create(&readers[index], NULL, listing_reader, NULL);
+    for (int index = 0; index < 2; index++) pthread_join(readers[index], NULL);
+    close(listed_fd);
+    int every = 1;
+    for (int index = 0; index < FILE_CALL_LISTED; index++) {
+        every &= atomic_load(&listed_seen[index]) == 1;
+        listed_path(path, index);
+        unlink(path);
+    }
+    return rmdir(FILE_CALL_DIRECTORY "/listed") == 0 && every;
+}
+
+static int namespace_calls_intact(void) {
+    if (mkdir(FILE_CALL_DIRECTORY "/tree", 0755) < 0) return 0;
+    pthread_t workers[WORKER_COUNT], lister, flipper;
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, tree_worker, (void *)(intptr_t)index);
+    pthread_create(&lister, NULL, tree_lister, NULL);
+    pthread_create(&flipper, NULL, directory_flipper, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    pthread_join(lister, NULL);
+    pthread_join(flipper, NULL);
+    return rmdir(FILE_CALL_DIRECTORY "/tree") == 0 && !atomic_load(&file_call_failures);
+}
+
+static atomic_int flock_exclusive_holders, flock_shared_holders, flock_overlaps;
+
+/* Each thread opens the file itself, so its flock locks conflict with the other threads' (one open file description each). */
+static void *flock_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    int fd = open(FILE_CALL_DIRECTORY "/lock", O_RDWR);
+    if (fd < 0) { file_call_fail("open lock file"); return NULL; }
+    for (int round = 0; round < FLOCK_ROUNDS; round++) {
+        int exclusive = (round + seed) % FLOCK_EXCLUSIVE_EVERY == 0;
+        if (flock(fd, exclusive ? LOCK_EX : LOCK_SH) < 0) { file_call_fail("flock"); break; }
+        atomic_int *holders = exclusive ? &flock_exclusive_holders : &flock_shared_holders;
+        int others = atomic_fetch_add(holders, 1);
+        if (exclusive ? others || atomic_load(&flock_shared_holders) : atomic_load(&flock_exclusive_holders) != 0) atomic_fetch_add(&flock_overlaps, 1);
+        sched_yield();
+        atomic_fetch_sub(holders, 1);
+        if (flock(fd, LOCK_UN) < 0) { file_call_fail("flock unlock"); break; }
+    }
+    close(fd);
+    return NULL;
+}
+
+static int flock_exclusive(void) {
+    int fd = open(FILE_CALL_DIRECTORY "/lock", O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return 0;
+    close(fd);
+    pthread_t workers[WORKER_COUNT];
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, flock_worker, (void *)(intptr_t)index);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    return unlink(FILE_CALL_DIRECTORY "/lock") == 0 && !atomic_load(&flock_overlaps);
+}
+
+static int inotify_fd = -1;
+static atomic_int inotify_done;
+
+static void *inotify_watcher(void *argument) {
+    (void)argument;
+    for (int round = 0; round < INOTIFY_ROUNDS; round++) {
+        int watch = inotify_add_watch(inotify_fd, FILE_CALL_DIRECTORY "/watched", IN_CREATE | IN_DELETE | IN_MODIFY);
+        if (watch < 0) { file_call_fail("inotify_add_watch"); break; }
+        if (inotify_rm_watch(inotify_fd, watch) < 0) { file_call_fail("inotify_rm_watch"); break; }
+    }
+    atomic_store(&inotify_done, 1);
+    return NULL;
+}
+
+static void *inotify_changer(void *argument) {
+    (void)argument;
+    char path[FILE_CALL_PATH_LENGTH];
+    for (int round = 0; !atomic_load(&inotify_done); round++) {
+        snprintf(path, sizeof(path), FILE_CALL_DIRECTORY "/watched/c-%d", round % INOTIFY_NAMES);
+        int fd = open(path, O_CREAT | O_WRONLY, 0644);
+        int written = fd >= 0 && write(fd, "x", 1) == 1;
+        if (fd >= 0) close(fd);
+        if (!written || unlink(path) < 0) { file_call_fail("watched file"); break; }
+    }
+    return NULL;
+}
+
+/* Reads events while watches come and go: each one is a whole struct inotify_event with a padded name. */
+static void *inotify_reader(void *argument) {
+    (void)argument;
+    char buffer[INOTIFY_BUFFER_BYTES] __attribute__((aligned(8)));
+    struct pollfd ready = { .fd = inotify_fd, .events = POLLIN };
+    while (!atomic_load(&inotify_done)) {
+        if (poll(&ready, 1, FILE_CALL_WAIT_MILLISECONDS) <= 0) continue;
+        ssize_t length = read(inotify_fd, buffer, sizeof(buffer));
+        if (length < 0 && errno == EAGAIN) continue;
+        if (length <= 0) { file_call_fail("inotify read"); break; }
+        for (ssize_t offset = 0; offset < length; ) {
+            const struct inotify_event *event = (const struct inotify_event *)(buffer + offset);
+            if (event->len % sizeof(struct inotify_event) || offset + (ssize_t)(sizeof(*event) + event->len) > length) { file_call_fail("inotify event"); return NULL; }
+            offset += (ssize_t)(sizeof(*event) + event->len);
+        }
+    }
+    return NULL;
+}
+
+static int inotify_watches_intact(void) {
+    int failures = atomic_load(&file_call_failures);
+    inotify_fd = inotify_init1(IN_NONBLOCK);
+    if (inotify_fd < 0 || mkdir(FILE_CALL_DIRECTORY "/watched", 0755) < 0) return 0;
+    pthread_t threads[3];
+    pthread_create(&threads[0], NULL, inotify_watcher, NULL);
+    pthread_create(&threads[1], NULL, inotify_changer, NULL);
+    pthread_create(&threads[2], NULL, inotify_reader, NULL);
+    for (int index = 0; index < 3; index++) pthread_join(threads[index], NULL);
+    close(inotify_fd);
+    return rmdir(FILE_CALL_DIRECTORY "/watched") == 0 && atomic_load(&file_call_failures) == failures;
+}
+
+static int epoll_shared_fd = -1;
+static atomic_int epoll_control_done;
+
+/* Adds an eventfd, makes it ready, then removes it by EPOLL_CTL_DEL or by close while other threads wait. */
+static void *epoll_control_worker(void *argument) {
+    uint32_t seed = (uint32_t)(intptr_t)argument;
+    uint64_t one = 1;
+    for (int round = 0; round < EPOLL_CONTROL_ROUNDS; round++) {
+        int event_fd = eventfd(0, EFD_NONBLOCK);
+        struct epoll_event event = { .events = EPOLLIN, .data.u32 = seed };
+        const char *failed = event_fd < 0 || epoll_ctl(epoll_shared_fd, EPOLL_CTL_ADD, event_fd, &event) < 0 ? "epoll_ctl add"
+                           : write(event_fd, &one, sizeof(one)) != (ssize_t)sizeof(one) ? "eventfd write"
+                           : (round & 1) && epoll_ctl(epoll_shared_fd, EPOLL_CTL_DEL, event_fd, NULL) < 0 ? "epoll_ctl del" : NULL;
+        if (event_fd >= 0) close(event_fd);
+        if (failed) { file_call_fail(failed); break; }
+    }
+    return NULL;
+}
+
+/* An epoll file nested in the shared one: the reverse add would close a loop and must fail with ELOOP. */
+static void *epoll_nesting_worker(void *argument) {
+    (void)argument;
+    for (int round = 0; round < EPOLL_CONTROL_ROUNDS; round++) {
+        int inner = epoll_create1(0);
+        struct epoll_event event = { .events = EPOLLIN, .data.u32 = 0 };
+        const char *failed = inner < 0 || epoll_ctl(epoll_shared_fd, EPOLL_CTL_ADD, inner, &event) < 0 ? "nested epoll_ctl add"
+                           : epoll_ctl(inner, EPOLL_CTL_ADD, epoll_shared_fd, &event) == 0 || errno != ELOOP ? "epoll loop"
+                           : epoll_ctl(epoll_shared_fd, EPOLL_CTL_DEL, inner, NULL) < 0 ? "nested epoll_ctl del" : NULL;
+        if (inner >= 0) close(inner);
+        if (failed) { file_call_fail(failed); break; }
+    }
+    return NULL;
+}
+
+static void *epoll_waiter(void *argument) {
+    (void)argument;
+    struct epoll_event events[EPOLL_WAIT_EVENTS];
+    while (!atomic_load(&epoll_control_done)) {
+        int ready = epoll_wait(epoll_shared_fd, events, EPOLL_WAIT_EVENTS, FILE_CALL_WAIT_MILLISECONDS);
+        if (ready < 0 && errno != EINTR) { file_call_fail("epoll_wait"); break; }
+        for (int index = 0; index < ready; index++) if (events[index].data.u32 >= WORKER_COUNT) file_call_fail("epoll data");
+    }
+    return NULL;
+}
+
+static int epoll_control_intact(void) {
+    int failures = atomic_load(&file_call_failures);
+    epoll_shared_fd = epoll_create1(0);
+    if (epoll_shared_fd < 0) return 0;
+    pthread_t workers[2], nesting, waiters[2];
+    for (int index = 0; index < 2; index++) pthread_create(&workers[index], NULL, epoll_control_worker, (void *)(intptr_t)index);
+    pthread_create(&nesting, NULL, epoll_nesting_worker, NULL);
+    for (int index = 0; index < 2; index++) pthread_create(&waiters[index], NULL, epoll_waiter, NULL);
+    for (int index = 0; index < 2; index++) pthread_join(workers[index], NULL);
+    pthread_join(nesting, NULL);
+    atomic_store(&epoll_control_done, 1);
+    for (int index = 0; index < 2; index++) pthread_join(waiters[index], NULL);
+    struct epoll_event event;
+    int empty = epoll_wait(epoll_shared_fd, &event, 1, 0) == 0;   /* every interest went with its close or EPOLL_CTL_DEL */
+    close(epoll_shared_fd);
+    return empty && atomic_load(&file_call_failures) == failures;
+}
+
+static int timer_fd = -1;
+static atomic_int timer_done;
+
+/* Two threads re-arm one periodic timerfd at once while a third reads its expirations. */
+static void *timer_setter(void *argument) {
+    (void)argument;
+    struct itimerspec value = { .it_interval = { 0, TIMERFD_INTERVAL_NANOSECONDS }, .it_value = { 0, TIMERFD_INTERVAL_NANOSECONDS } };
+    struct itimerspec old_value;
+    for (int round = 0; round < TIMERFD_ROUNDS; round++)
+        if (timerfd_settime(timer_fd, 0, &value, &old_value) < 0) { file_call_fail("timerfd_settime"); break; }
+    return NULL;
+}
+
+static void *timer_reader(void *argument) {
+    (void)argument;
+    struct pollfd ready = { .fd = timer_fd, .events = POLLIN };
+    uint64_t expirations;
+    while (!atomic_load(&timer_done))
+        if (poll(&ready, 1, FILE_CALL_WAIT_MILLISECONDS) > 0 && read(timer_fd, &expirations, sizeof(expirations)) < 0 && errno != EAGAIN) {
+            file_call_fail("timerfd read");
+            break;
+        }
+    return NULL;
+}
+
+static int timer_settings_intact(void) {
+    int failures = atomic_load(&file_call_failures);
+    timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    if (timer_fd < 0) return 0;
+    pthread_t setters[2], reader;
+    pthread_create(&reader, NULL, timer_reader, NULL);
+    for (int index = 0; index < 2; index++) pthread_create(&setters[index], NULL, timer_setter, NULL);
+    for (int index = 0; index < 2; index++) pthread_join(setters[index], NULL);
+    atomic_store(&timer_done, 1);
+    pthread_join(reader, NULL);
+    struct itimerspec disarm = { 0 }, current;
+    int disarmed = timerfd_settime(timer_fd, 0, &disarm, NULL) == 0 && timerfd_gettime(timer_fd, &current) == 0 &&
+                   !current.it_value.tv_sec && !current.it_value.tv_nsec;
+    close(timer_fd);
+    return disarmed && atomic_load(&file_call_failures) == failures;
+}
+
+/* The descriptor and path calls of KLOCK-1's file stage run without the kernel lock: their own locks keep them consistent. */
+static void test_file_call_races(void) {
+    char original[FILE_CALL_PATH_LENGTH];
+    if (!getcwd(original, sizeof(original)) || (mkdir(FILE_CALL_DIRECTORY, 0755) < 0 && errno != EEXIST)) {
+        report("FILE-CALL-RACES", 0, "cannot create " FILE_CALL_DIRECTORY);
+        return;
+    }
+    int names = namespace_calls_intact(), listing = shared_listing_intact(), locks = flock_exclusive();
+    int watches = inotify_watches_intact(), epoll = epoll_control_intact(), timers = timer_settings_intact();
+    if (chdir(original) < 0 || rmdir(FILE_CALL_DIRECTORY) < 0) names = 0;
+    char detail[400];
+    snprintf(detail, sizeof(detail), "%d threads mkdir, rename, ftruncate, fchmod, truncate and rmdir while getdents64 lists and fchdir flips %s, "
+             "two readers of one directory descriptor get each entry once %s, flock never overlaps %s, inotify watches race changes %s, "
+             "epoll_ctl races epoll_wait and close %s, timerfd_settime from 2 threads %s, first failure %s (errno %d)",
+             WORKER_COUNT, names ? "ok" : "wrong", listing ? "yes" : "no", locks ? "yes" : "no", watches ? "ok" : "wrong",
+             epoll ? "ok" : "wrong", timers ? "ok" : "wrong", file_call_first_failure, file_call_first_errno);
+    report("FILE-CALL-RACES", names && listing && locks && watches && epoll && timers, detail);
+}
+
+/* ── mmap, mprotect, mremap, madvise and munmap run without the kernel lock: each space has its own lock ── */
+
+#define MEMORY_ROUNDS       200
+#define MEMORY_PAGES        16
+#define MEMORY_SEAL_ROUNDS  2000
+#define MAPS_CAPACITY       16384
+
+static atomic_int memory_failures;
+static atomic_int memory_workers_done;
+static const char *memory_first_failure = "none";
+static int memory_first_errno;
+
+static void memory_fail(const char *step) {
+    if (atomic_fetch_add(&memory_failures, 1) == 0) { memory_first_failure = step; memory_first_errno = errno; }
+}
+
+static int pages_hold(const uint8_t *pages, size_t length, uint8_t seed) {
+    for (size_t index = 0; index < length; index += 64)
+        if (pages[index] != (uint8_t)(seed + index / 64)) return 0;
+    return 1;
+}
+
+static int pages_zero(const uint8_t *pages, size_t length) {
+    for (size_t index = 0; index < length; index += 64)
+        if (pages[index]) return 0;
+    return 1;
+}
+
+/* One round: fill, make read-only, grow with mremap (the data moves along), drop with madvise, unmap. */
+static const char *memory_round_trip(uint8_t seed) {
+    size_t length = MEMORY_PAGES * PAGE_BYTES;
+    uint8_t *pages = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return "mmap";
+    for (size_t index = 0; index < length; index += 64) pages[index] = (uint8_t)(seed + index / 64);
+    if (mprotect(pages, length, PROT_READ) < 0) return "mprotect";
+    if (!pages_hold(pages, length, seed)) return "data after mprotect";
+    uint8_t *grown = mremap(pages, length, 2 * length, MREMAP_MAYMOVE);
+    if (grown == MAP_FAILED) return "mremap";
+    if (!pages_hold(grown, length, seed)) return "data after mremap";
+    if (madvise(grown, 2 * length, MADV_DONTNEED) < 0) return "madvise";
+    if (!pages_zero(grown, 2 * length)) return "zeros after madvise";
+    return munmap(grown, 2 * length) < 0 ? "munmap" : NULL;
+}
+
+static void *memory_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    for (int round = 0; round < MEMORY_ROUNDS; round++) {
+        const char *failed = memory_round_trip((uint8_t)(seed * MEMORY_ROUNDS + round));
+        if (failed) { memory_fail(failed); break; }
+    }
+    atomic_fetch_add(&memory_workers_done, 1);
+    return NULL;
+}
+
+/* /proc/self/maps walks the regions while the workers change them. */
+static void *memory_maps_reader(void *argument) {
+    (void)argument;
+    static char text[MAPS_CAPACITY];
+    while (atomic_load(&memory_workers_done) < WORKER_COUNT) {
+        int fd = open("/proc/self/maps", O_RDONLY);
+        if (fd < 0) { memory_fail("open maps"); break; }
+        ssize_t length = read(fd, text, sizeof(text));
+        close(fd);
+        if (length <= 0 || !memchr(text, '\n', (size_t)length)) { memory_fail("read maps"); break; }
+    }
+    return NULL;
+}
+
+static int memory_seal_fd = -1;
+static atomic_int memory_sealed;
+
+/* A writable shared mapping and F_SEAL_WRITE never exist together (Linux mapping_map_writable). */
+static void *memory_seal_mapper(void *argument) {
+    (void)argument;
+    for (int round = 0; round < MEMORY_SEAL_ROUNDS && !atomic_load(&memory_sealed); round++) {
+        void *page = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, memory_seal_fd, 0);
+        if (page == MAP_FAILED) {
+            if (errno != EPERM) memory_fail("shared mmap");
+            continue;
+        }
+        if (fcntl(memory_seal_fd, F_GET_SEALS) & F_SEAL_WRITE) memory_fail("seal next to a writable mapping");
+        munmap(page, PAGE_BYTES);
+    }
+    return NULL;
+}
+
+static void *memory_sealer(void *argument) {
+    (void)argument;
+    for (int round = 0; round < MEMORY_SEAL_ROUNDS; round++) {
+        if (fcntl(memory_seal_fd, F_ADD_SEALS, F_SEAL_WRITE) == 0) { atomic_store(&memory_sealed, 1); break; }
+        if (errno != EBUSY) { memory_fail("add seal"); break; }
+    }
+    return NULL;
+}
+
+static int memory_seal_race_intact(void) {
+    memory_seal_fd = memfd_create("seal-race", MFD_ALLOW_SEALING);
+    if (memory_seal_fd < 0 || ftruncate(memory_seal_fd, PAGE_BYTES) < 0) return 0;
+    pthread_t mapper, sealer;
+    pthread_create(&mapper, NULL, memory_seal_mapper, NULL);
+    pthread_create(&sealer, NULL, memory_sealer, NULL);
+    pthread_join(mapper, NULL);
+    pthread_join(sealer, NULL);
+    int refused = !atomic_load(&memory_sealed) ||
+                  mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, memory_seal_fd, 0) == MAP_FAILED;
+    close(memory_seal_fd);
+    return refused;
+}
+
+static void test_memory_races(void) {
+    pthread_t workers[WORKER_COUNT], reader;
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&workers[index], NULL, memory_worker, (void *)(intptr_t)index);
+    pthread_create(&reader, NULL, memory_maps_reader, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(workers[index], NULL);
+    pthread_join(reader, NULL);
+    int mappings_intact = !atomic_load(&memory_failures);
+    int seals = memory_seal_race_intact();
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads mmap, mprotect, mremap, madvise and munmap with their data intact %s "
+             "(/proc/self/maps read meanwhile), F_SEAL_WRITE never next to a writable mapping %s, first failure %s (errno %d)",
+             WORKER_COUNT, mappings_intact ? "yes" : "no", seals ? "yes" : "no", memory_first_failure, memory_first_errno);
+    report("MEMORY-RACES", mappings_intact && seals && !atomic_load(&memory_failures), detail);
+}
+
+/* ── kill, tgkill, sigqueue and sigaction run without the kernel lock: the process lock covers signal state ── */
+
+#define SIGNAL_ROUNDS            2000
+#define STOP_CONTINUE_CHILDREN   40
+#define STOP_CONTINUE_REPORTS    4    /* stopped, continued, killed, and one spare */
+#define AUTOREAP_CHILDREN        32
+#define SIGNAL_DRAIN_STEPS       500
+#define SIGNAL_DRAIN_NANOSECONDS 2000000L
+
+static atomic_long signals_sent;
+static atomic_long signals_handled;
+static atomic_long signal_send_failures;
+static atomic_int  signal_senders_done;
+static atomic_int  signal_receiver_ready;
+static pid_t       signal_receiver_tid;
+
+static void count_signal(int signal) { (void)signal; atomic_fetch_add(&signals_handled, 1); }
+static void ignore_quietly(int signal) { (void)signal; }
+
+static void signal_set_change(int how) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN);
+    sigaddset(&set, SIGUSR2);
+    pthread_sigmask(how, &set, NULL);
+}
+
+/* The only thread that takes the test signals; it runs until every queued one has reached its handler or time is up. */
+static void *signal_receiver_run(void *argument) {
+    (void)argument;
+    signal_receiver_tid = (pid_t)syscall(SYS_gettid);
+    signal_set_change(SIG_UNBLOCK);
+    atomic_store(&signal_receiver_ready, 1);
+    while (atomic_load(&signal_senders_done) < WORKER_COUNT) sleep_nanoseconds(SIGNAL_DRAIN_NANOSECONDS);
+    for (int step = 0; step < SIGNAL_DRAIN_STEPS && atomic_load(&signals_handled) < atomic_load(&signals_sent); step++)
+        sleep_nanoseconds(SIGNAL_DRAIN_NANOSECONDS);
+    signal_set_change(SIG_BLOCK);
+    return NULL;
+}
+
+/* Real-time signals queue every instance, so each one sent must be handled once; a full queue is retried. */
+static int realtime_signal_send(int index, int round) {
+    if (index % 2) return (int)syscall(SYS_tgkill, getpid(), signal_receiver_tid, SIGRTMIN);
+    union sigval value = { .sival_int = round };
+    return sigqueue(getpid(), SIGRTMIN, value);
+}
+
+static void *signal_sender_run(void *argument) {
+    int index = (int)(intptr_t)argument;
+    for (int round = 0; round < SIGNAL_ROUNDS; round++) {
+        int result;
+        while ((result = realtime_signal_send(index, round)) < 0 && errno == EAGAIN) sched_yield();
+        atomic_fetch_add(result < 0 ? &signal_send_failures : &signals_sent, 1);
+        kill(getpid(), SIGUSR2);
+    }
+    atomic_fetch_add(&signal_senders_done, 1);
+    return NULL;
+}
+
+/* SIGUSR2 flips between ignored and handled, never the default action, which would end the test. */
+static void *signal_action_toggler(void *argument) {
+    (void)argument;
+    struct sigaction handled = { .sa_handler = ignore_quietly }, ignored = { .sa_handler = SIG_IGN };
+    for (int round = 0; atomic_load(&signal_senders_done) < WORKER_COUNT; round++)
+        sigaction(SIGUSR2, round % 2 ? &handled : &ignored, NULL);
+    sigaction(SIGUSR2, &ignored, NULL);
+    return NULL;
+}
+
+static void *child_signaller(void *argument) {
+    pid_t child = (pid_t)(intptr_t)argument;
+    kill(child, SIGSTOP);
+    kill(child, SIGCONT);
+    kill(child, SIGKILL);
+    return NULL;
+}
+
+/* Another thread stops, continues and kills the child while this one collects each change with waitpid. */
+static int stop_continue_child_reaped(void) {
+    pid_t child = fork();
+    if (child == 0) for (;;) pause();
+    if (child < 0) return 0;
+    pthread_t signaller;
+    pthread_create(&signaller, NULL, child_signaller, (void *)(intptr_t)child);
+    int status = 0, reaped = 0;
+    for (int report_index = 0; report_index < STOP_CONTINUE_REPORTS && !reaped; report_index++) {
+        if (waitpid(child, &status, WUNTRACED | WCONTINUED) != child) break;
+        reaped = WIFSIGNALED(status) || WIFEXITED(status);
+    }
+    pthread_join(signaller, NULL);
+    return reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+}
+
+/* With SIGCHLD ignored, exited children are reaped at once and wait fails with ECHILD once none is left (POSIX). */
+static int autoreap_intact(void) {
+    pid_t parent = fork();
+    if (parent == 0) {
+        signal(SIGCHLD, SIG_IGN);
+        for (int index = 0; index < AUTOREAP_CHILDREN; index++) if (fork() == 0) _exit(0);
+        _exit(wait(NULL) == -1 && errno == ECHILD ? 0 : 1);
+    }
+    int status;
+    return parent > 0 && waitpid(parent, &status, 0) == parent && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void test_signal_races(void) {
+    struct sigaction counted = { .sa_handler = count_signal }, ignored = { .sa_handler = SIG_IGN };
+    sigaction(SIGRTMIN, &counted, NULL);
+    sigaction(SIGUSR2, &ignored, NULL);
+    signal_set_change(SIG_BLOCK);
+    pthread_t receiver, toggler, senders[WORKER_COUNT];
+    pthread_create(&receiver, NULL, signal_receiver_run, NULL);
+    while (!atomic_load(&signal_receiver_ready)) sched_yield();
+    pthread_create(&toggler, NULL, signal_action_toggler, NULL);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_create(&senders[index], NULL, signal_sender_run, (void *)(intptr_t)index);
+    for (int index = 0; index < WORKER_COUNT; index++) pthread_join(senders[index], NULL);
+    pthread_join(toggler, NULL);
+    pthread_join(receiver, NULL);
+    int stops_reaped = 0;
+    for (int child = 0; child < STOP_CONTINUE_CHILDREN; child++) stops_reaped += stop_continue_child_reaped();
+    int autoreaped = autoreap_intact();
+    long sent = atomic_load(&signals_sent), handled = atomic_load(&signals_handled);
+    char detail[320];
+    snprintf(detail, sizeof(detail), "%d threads sent %ld real-time signals with tgkill and sigqueue, %ld handled, while sigaction "
+             "flipped SIGUSR2; %d of %d children stopped, continued and killed from another thread were reaped; "
+             "SIGCHLD ignored reaps %s", WORKER_COUNT, sent, handled, stops_reaped, STOP_CONTINUE_CHILDREN, autoreaped ? "yes" : "no");
+    report("SIGNAL-RACES", sent == handled && stops_reaped == STOP_CONTINUE_CHILDREN && autoreaped && !atomic_load(&signal_send_failures), detail);
+}
+
+/* ── uname, sethostname and setns run without the kernel lock: the process lock covers namespace pointers and names ── */
+
+#define UTS_ROUNDS 5000
+
+static atomic_int uts_writer_done;
+static atomic_int uts_torn_reads;
+
+/* Every name a reader sees is one of the two the writer sets, never a mix of both. */
+static void *uts_reader(void *argument) {
+    (void)argument;
+    while (!atomic_load(&uts_writer_done)) {
+        struct utsname names;
+        if (uname(&names) < 0 || (strcmp(names.nodename, "ocarina-first") && strcmp(names.nodename, "ocarina-second-name")))
+            atomic_fetch_add(&uts_torn_reads, 1);
+    }
+    return NULL;
+}
+
+static void *uts_writer(void *argument) {
+    (void)argument;
+    for (int round = 0; round < UTS_ROUNDS; round++) {
+        const char *name = round % 2 ? "ocarina-second-name" : "ocarina-first";
+        if (sethostname(name, strlen(name)) < 0) atomic_fetch_add(&uts_torn_reads, 1);
+    }
+    atomic_store(&uts_writer_done, 1);
+    return NULL;
+}
+
+/* The test process gets its own UTS namespace first, so the system's host name stays as it was. */
+static void test_uts_races(void) {
+    if (unshare(CLONE_NEWUTS) < 0 || sethostname("ocarina-first", strlen("ocarina-first")) < 0) {
+        report("UTS-RACES", errno == EPERM, "no CAP_SYS_ADMIN: skipped");
+        return;
+    }
+    pthread_t readers[WORKER_COUNT - 1], writer;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&readers[index], NULL, uts_reader, NULL);
+    pthread_create(&writer, NULL, uts_writer, NULL);
+    pthread_join(writer, NULL);
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_join(readers[index], NULL);
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%d threads read uname while one sets the host name %d times in its own UTS namespace, "
+             "%d torn or failed", WORKER_COUNT - 1, UTS_ROUNDS, atomic_load(&uts_torn_reads));
+    report("UTS-RACES", !atomic_load(&uts_torn_reads), detail);
+}
+
+/* ── clone(CLONE_THREAD) and thread exit run without the kernel lock: the cgroup lock covers membership and task counts ── */
+
+#define CGROUP_RACE_ROOT        "/sys/fs/cgroup"
+#define CGROUP_RACE_FIRST       CGROUP_RACE_ROOT "/ocarina-race-first"
+#define CGROUP_RACE_SECOND      CGROUP_RACE_ROOT "/ocarina-race-second"
+#define CGROUP_RACE_SPAWNS      300
+#define CGROUP_RACE_MOVES       1000
+
+static atomic_int cgroup_race_done;
+static atomic_int cgroup_race_failures;
+
+static void *cgroup_race_idle(void *argument) { return argument; }
+
+/* Threads start and end while the process moves, so every clone and exit charges whichever cgroup holds it then. */
+static void *cgroup_race_spawner(void *argument) {
+    (void)argument;
+    for (int round = 0; round < CGROUP_RACE_SPAWNS; round++) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, cgroup_race_idle, NULL) != 0) { atomic_fetch_add(&cgroup_race_failures, 1); continue; }
+        pthread_join(thread, NULL);
+    }
+    return NULL;
+}
+
+static void *cgroup_race_mover(void *argument) {
+    char pid[16];
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    for (int round = 0; round < CGROUP_RACE_MOVES && !atomic_load(&cgroup_race_done); round++)
+        if (!write_text(round % 2 ? CGROUP_RACE_SECOND "/cgroup.procs" : CGROUP_RACE_FIRST "/cgroup.procs", pid))
+            atomic_fetch_add(&cgroup_race_failures, 1);
+    return argument;
+}
+
+static void *cgroup_race_reader(void *argument) {
+    char text[4096];
+    while (!atomic_load(&cgroup_race_done)) {
+        read_text(CGROUP_RACE_FIRST "/cgroup.threads", text, sizeof(text));
+        read_text(CGROUP_RACE_SECOND "/pids.current", text, sizeof(text));
+        read_text("/proc/self/cgroup", text, sizeof(text));
+    }
+    return argument;
+}
+
+/* After the race both cgroups must count no task and hold no process, or the rmdir fails. */
+static int cgroup_race_settled(const char *home) {
+    char procs[PATH_MAX], pid[16], current[32];
+    snprintf(procs, sizeof(procs), "%s%s/cgroup.procs", CGROUP_RACE_ROOT, home);
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    if (!write_text(procs, pid)) return 0;
+    int counted = 0;
+    if (read_text(CGROUP_RACE_FIRST "/pids.current", current, sizeof(current))) counted |= atoi(current);
+    if (read_text(CGROUP_RACE_SECOND "/pids.current", current, sizeof(current))) counted |= atoi(current);
+    int removed = rmdir(CGROUP_RACE_FIRST) == 0;
+    removed &= rmdir(CGROUP_RACE_SECOND) == 0;
+    return !counted && removed;
+}
+
+static void test_cgroup_races(void) {
+    char home[PATH_MAX];
+    if (!read_text("/proc/self/cgroup", home, sizeof(home)) || strncmp(home, "0::", 3)) {
+        report("CGROUP-RACES", 1, "no cgroup2 hierarchy: skipped");
+        return;
+    }
+    home[strcspn(home, "\n")] = '\0';
+    memmove(home, home + 3, strlen(home + 3) + 1);
+    if (strcmp(home, "/") == 0) home[0] = '\0';
+    write_text(CGROUP_RACE_ROOT "/cgroup.subtree_control", "+pids");
+    if (mkdir(CGROUP_RACE_FIRST, 0755) < 0 || mkdir(CGROUP_RACE_SECOND, 0755) < 0) {
+        int reason = errno;
+        rmdir(CGROUP_RACE_FIRST);
+        report("CGROUP-RACES", reason == EACCES || reason == EPERM || reason == EROFS, "cgroup directories not writable: skipped");
+        return;
+    }
+    pthread_t spawners[WORKER_COUNT - 2], mover, reader;
+    pthread_create(&reader, NULL, cgroup_race_reader, NULL);
+    pthread_create(&mover, NULL, cgroup_race_mover, NULL);
+    for (int index = 0; index < WORKER_COUNT - 2; index++) pthread_create(&spawners[index], NULL, cgroup_race_spawner, NULL);
+    for (int index = 0; index < WORKER_COUNT - 2; index++) pthread_join(spawners[index], NULL);
+    atomic_store(&cgroup_race_done, 1);
+    pthread_join(mover, NULL);
+    pthread_join(reader, NULL);
+    int settled = cgroup_race_settled(home);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d threads each start and join %d threads while the process moves between two cgroups "
+             "up to %d times; %d failures, counts settled and both removed: %s", WORKER_COUNT - 2, CGROUP_RACE_SPAWNS,
+             CGROUP_RACE_MOVES, atomic_load(&cgroup_race_failures), settled ? "yes" : "no");
+    report("CGROUP-RACES", !atomic_load(&cgroup_race_failures) && settled, detail);
+}
+
+/* ── Priority-inheritance futexes under the PI lock: owners exit holding a robust PI mutex while others lock it ── */
+
+#define PI_RACE_OWNERS 300
+
+static pthread_mutex_t pi_race_mutex;
+static atomic_int pi_race_done, pi_race_failures, pi_race_owner_deaths;
+static long pi_race_counter;
+
+/* A mutex whose owner died comes back with EOWNERDEAD once; the new owner makes it consistent. */
+static int pi_race_lock(void) {
+    int result = pthread_mutex_lock(&pi_race_mutex);
+    if (result != EOWNERDEAD) return result;
+    atomic_fetch_add(&pi_race_owner_deaths, 1);
+    return pthread_mutex_consistent(&pi_race_mutex);
+}
+
+static void *pi_race_locker(void *argument) {
+    long *locked = argument;
+    while (!atomic_load(&pi_race_done)) {
+        if (pi_race_lock() != 0) { atomic_fetch_add(&pi_race_failures, 1); return NULL; }
+        pi_race_counter++;
+        (*locked)++;
+        pthread_mutex_unlock(&pi_race_mutex);
+    }
+    return NULL;
+}
+
+/* Exits holding the mutex: the exit hand-over passes it to a waiter, with FUTEX_OWNER_DIED from the robust list. */
+static void *pi_race_dying_owner(void *argument) {
+    if (pi_race_lock() != 0) atomic_fetch_add(&pi_race_failures, 1);
+    return argument;
+}
+
+static void test_pi_races(void) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&pi_race_mutex, &attributes);
+    pthread_t lockers[WORKER_COUNT - 1];
+    long locked[WORKER_COUNT - 1] = { 0 };
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&lockers[index], NULL, pi_race_locker, &locked[index]);
+    for (int round = 0; round < PI_RACE_OWNERS; round++) {
+        pthread_t owner;
+        if (pthread_create(&owner, NULL, pi_race_dying_owner, NULL) != 0) { atomic_fetch_add(&pi_race_failures, 1); continue; }
+        pthread_join(owner, NULL);
+    }
+    atomic_store(&pi_race_done, 1);
+    long total = 0;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) { pthread_join(lockers[index], NULL); total += locked[index]; }
+    if (pi_race_lock() != 0 || pthread_mutex_unlock(&pi_race_mutex) != 0) atomic_fetch_add(&pi_race_failures, 1);
+    int deaths = atomic_load(&pi_race_owner_deaths);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d owners exit holding a robust PI mutex while %d threads lock it %ld times; "
+             "%d owner deaths seen, %d failures, counter intact: %s", PI_RACE_OWNERS, WORKER_COUNT - 1, total, deaths,
+             atomic_load(&pi_race_failures), pi_race_counter == total ? "yes" : "no");
+    report("PI-RACES", !atomic_load(&pi_race_failures) && deaths == PI_RACE_OWNERS && pi_race_counter == total, detail);
+}
+
+/* ── fork, exec, wait, exit and the small process calls run without the kernel lock ── */
+
+#define PROCESS_RACE_ROUNDS      60
+#define PROCESS_RACE_EXEC_EVERY  5
+#define PROCESS_RACE_VFORK_EVERY 3
+#define PROCESS_RACE_POOL        48
+#define PROCESS_RACE_REAPERS     2
+#define EXIT_STATUS_MASK         0x7F
+
+static atomic_int process_race_failures;
+static atomic_int process_race_forkers_done;
+static atomic_int process_race_collected[PROCESS_RACE_POOL];
+
+static int self_path_known(void) {
+    return self_path[0] || readlink("/proc/self/exe", self_path, sizeof(self_path) - 1) > 0;
+}
+
+/* Every few rounds the child execs this program (status EXEC_CHILD_STATUS), else it exits with its own status. */
+static pid_t process_race_child(int status, int use_vfork) {
+    pid_t child = use_vfork ? vfork() : fork();
+    if (child != 0) return child;
+    if (status == EXEC_CHILD_STATUS) {
+        char *arguments[] = { self_path, "exec-child", NULL };
+        execv(self_path, arguments);
+        _exit(1);
+    }
+    _exit(status);
+}
+
+/* Each forker collects exactly its own children by PID while the others fork, exec and wait too. */
+static void *process_race_forker(void *argument) {
+    int index = (int)(intptr_t)argument;
+    for (int round = 0; round < PROCESS_RACE_ROUNDS; round++) {
+        int status = round % PROCESS_RACE_EXEC_EVERY == 0 ? EXEC_CHILD_STATUS : (index * PROCESS_RACE_ROUNDS + round + 1) & EXIT_STATUS_MASK;
+        pid_t child = process_race_child(status, round % PROCESS_RACE_VFORK_EVERY == 1);
+        int collected = 0;
+        if (child < 0 || waitpid(child, &collected, 0) != child || !WIFEXITED(collected) || WEXITSTATUS(collected) != status)
+            atomic_fetch_add(&process_race_failures, 1);
+    }
+    atomic_fetch_add(&process_race_forkers_done, 1);
+    return NULL;
+}
+
+/* Process groups, sessions, limits, names and credentials read and set by the caller while its siblings fork. */
+static void *process_race_caller(void *argument) {
+    pid_t parent = getppid(), group = getpgid(0), session = getsid(0);
+    struct rlimit limit;
+    char name[16] = "";
+    prctl(PR_GET_NAME, name);
+    for (int round = 0; atomic_load(&process_race_forkers_done) < WORKER_COUNT - 1; round++) {
+        if (getppid() != parent || getpgid(0) != group || getsid(0) != session || getrlimit(RLIMIT_NOFILE, &limit) < 0)
+            atomic_fetch_add(&process_race_failures, 1);
+        else if (setrlimit(RLIMIT_NOFILE, &limit) < 0 || prctl(PR_SET_NAME, round % 2 ? "race-odd" : "race-even") < 0)
+            atomic_fetch_add(&process_race_failures, 1);
+        else if (setresgid(-1, -1, -1) < 0 || setresuid(-1, -1, -1) < 0)
+            atomic_fetch_add(&process_race_failures, 1);
+    }
+    prctl(PR_SET_NAME, name);
+    return argument;
+}
+
+static void *process_race_reaper(void *argument) {
+    int status;
+    pid_t child;
+    while ((child = waitpid(-1, &status, 0)) > 0) {
+        int index = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (index < 0 || index >= PROCESS_RACE_POOL) atomic_fetch_add(&process_race_failures, 1);
+        else atomic_fetch_add(&process_race_collected[index], 1);
+    }
+    if (errno != ECHILD) atomic_fetch_add(&process_race_failures, 1);
+    return argument;
+}
+
+/* Two threads wait for any child of one pool: each child must be reaped by exactly one of them. */
+static int process_pool_reaped_once(void) {
+    for (int index = 0; index < PROCESS_RACE_POOL; index++) {
+        pid_t child = fork();
+        if (child == 0) _exit(index);
+        if (child < 0) return 0;
+    }
+    pthread_t reapers[PROCESS_RACE_REAPERS];
+    for (int index = 0; index < PROCESS_RACE_REAPERS; index++) pthread_create(&reapers[index], NULL, process_race_reaper, NULL);
+    for (int index = 0; index < PROCESS_RACE_REAPERS; index++) pthread_join(reapers[index], NULL);
+    int once = 1;
+    for (int index = 0; index < PROCESS_RACE_POOL; index++) once &= atomic_load(&process_race_collected[index]) == 1;
+    return once;
+}
+
+static void test_process_races(void) {
+    if (!self_path_known()) { report("PROCESS-RACES", 0, "readlink /proc/self/exe"); return; }
+    pthread_t forkers[WORKER_COUNT - 1], caller;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&forkers[index], NULL, process_race_forker, (void *)(intptr_t)index);
+    pthread_create(&caller, NULL, process_race_caller, NULL);
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_join(forkers[index], NULL);
+    pthread_join(caller, NULL);
+    int reaped_once = process_pool_reaped_once();
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads fork, vfork, exec and wait %d children each while one reads and sets groups, "
+             "limits, names and credentials; %d failures; %d children of one pool reaped once by %d waiting threads: %s",
+             WORKER_COUNT - 1, PROCESS_RACE_ROUNDS, atomic_load(&process_race_failures), PROCESS_RACE_POOL,
+             PROCESS_RACE_REAPERS, reaped_once ? "yes" : "no");
+    report("PROCESS-RACES", !atomic_load(&process_race_failures) && reaped_once, detail);
+}
+
+/* ── pseudoterminals: one lock per terminal; job control signals go through the process lock ── */
+
+#define TERMINAL_RACE_WRITERS    2
+#define TERMINAL_RACE_ROUNDS     400
+#define TERMINAL_RACE_CHUNK      64
+#define TERMINAL_RACE_SESSIONS   12
+#define TERMINAL_WINDOW_ROWS     24
+#define TERMINAL_WINDOW_COLUMNS  80
+
+static int terminal_master = -1;
+static char terminal_slave_path[64];
+static atomic_int terminal_race_failures;
+static atomic_int terminal_sessions_done;
+
+static void *terminal_race_writer(void *argument) {
+    char chunk[TERMINAL_RACE_CHUNK];
+    memset(chunk, 'a' + (int)(intptr_t)argument, sizeof(chunk));
+    for (int round = 0; round < TERMINAL_RACE_ROUNDS; round++)
+        for (size_t written = 0; written < sizeof(chunk); ) {
+            ssize_t result = write(terminal_master, chunk + written, sizeof(chunk) - written);
+            if (result <= 0) { atomic_fetch_add(&terminal_race_failures, 1); return NULL; }
+            written += (size_t)result;
+        }
+    return NULL;
+}
+
+/* Raw mode: every byte the writers put into the master arrives once at the slave. */
+static void *terminal_race_reader(void *argument) {
+    int slave = (int)(intptr_t)argument;
+    long expected = (long)TERMINAL_RACE_WRITERS * TERMINAL_RACE_ROUNDS * TERMINAL_RACE_CHUNK, received = 0;
+    char buffer[256];
+    while (received < expected) {
+        ssize_t result = read(slave, buffer, sizeof(buffer));
+        if (result <= 0) { atomic_fetch_add(&terminal_race_failures, 1); break; }
+        received += result;
+    }
+    return NULL;
+}
+
+/* The window size flips while sessions come and go: SIGWINCH reaches whatever foreground group the terminal has. */
+static void *terminal_window_flipper(void *argument) {
+    for (int round = 0; atomic_load(&terminal_sessions_done) < TERMINAL_RACE_SESSIONS; round++) {
+        struct winsize size = { .ws_row = (unsigned short)(TERMINAL_WINDOW_ROWS + round % 2), .ws_col = TERMINAL_WINDOW_COLUMNS };
+        if (ioctl(terminal_master, TIOCSWINSZ, &size) < 0) atomic_fetch_add(&terminal_race_failures, 1);
+    }
+    return argument;
+}
+
+/* In the session leader: a background group's write with TOSTOP gets SIGTTOU and stops; the leader then kills it. */
+static int background_write_stopped(void) {
+    pid_t background = fork();
+    if (background == 0) {
+        sigset_t stop;
+        sigemptyset(&stop);
+        sigaddset(&stop, SIGTTOU);
+        sigprocmask(SIG_UNBLOCK, &stop, NULL);
+        signal(SIGTTOU, SIG_DFL);
+        setpgid(0, 0);
+        int slave = open(terminal_slave_path, O_RDWR | O_NOCTTY);
+        _exit(write(slave, "x", 1) == 1 ? 1 : 2);
+    }
+    setpgid(background, background);
+    int status = 0;
+    int stopped = waitpid(background, &status, WUNTRACED) == background && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU;
+    kill(background, SIGKILL);
+    waitpid(background, &status, 0);
+    return stopped;
+}
+
+/* A new session takes the slave as its controlling terminal, checks job control and hangs it up by exiting. */
+static int terminal_session_run(void) {
+    if (setsid() < 0) return 1;
+    int slave = open(terminal_slave_path, O_RDWR);
+    pid_t session = 0, foreground = 0;
+    if (slave < 0 || ioctl(slave, TIOCGSID, &session) < 0 || ioctl(slave, TIOCGPGRP, &foreground) < 0) return 2;
+    if (session != getpid() || foreground != getpid()) return 3;
+    return background_write_stopped() ? 0 : 4;
+}
+
+static void *terminal_session_starter(void *argument) {
+    for (int round = 0; round < TERMINAL_RACE_SESSIONS; round++) {
+        pid_t child = fork();
+        if (child == 0) _exit(terminal_session_run());
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            atomic_fetch_add(&terminal_race_failures, 1);
+        atomic_fetch_add(&terminal_sessions_done, 1);
+    }
+    return argument;
+}
+
+static int terminal_open_raw(int *slave) {
+    terminal_master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (terminal_master < 0 || grantpt(terminal_master) < 0 || unlockpt(terminal_master) < 0) return 0;
+    if (ptsname_r(terminal_master, terminal_slave_path, sizeof(terminal_slave_path)) != 0) return 0;
+    *slave = open(terminal_slave_path, O_RDWR | O_NOCTTY);
+    struct termios attributes;
+    if (*slave < 0 || tcgetattr(*slave, &attributes) < 0) return 0;
+    cfmakeraw(&attributes);
+    attributes.c_lflag |= TOSTOP;
+    return tcsetattr(*slave, TCSANOW, &attributes) == 0;
+}
+
+static void test_terminal_races(void) {
+    int slave = -1;
+    if (!terminal_open_raw(&slave)) { report("TERMINAL-RACES", 0, "pseudoterminal setup failed"); return; }
+    pthread_t writers[TERMINAL_RACE_WRITERS], reader, flipper, starter;
+    pthread_create(&reader, NULL, terminal_race_reader, (void *)(intptr_t)slave);
+    for (int index = 0; index < TERMINAL_RACE_WRITERS; index++) pthread_create(&writers[index], NULL, terminal_race_writer, (void *)(intptr_t)index);
+    pthread_create(&starter, NULL, terminal_session_starter, NULL);
+    pthread_create(&flipper, NULL, terminal_window_flipper, NULL);
+    for (int index = 0; index < TERMINAL_RACE_WRITERS; index++) pthread_join(writers[index], NULL);
+    pthread_join(reader, NULL);
+    pthread_join(starter, NULL);
+    pthread_join(flipper, NULL);
+    close(slave);
+    close(terminal_master);
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads write %d bytes each into one master while a reader takes them from the slave, "
+             "%d sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips; "
+             "%d failures", TERMINAL_RACE_WRITERS, TERMINAL_RACE_ROUNDS * TERMINAL_RACE_CHUNK, TERMINAL_RACE_SESSIONS,
+             atomic_load(&terminal_race_failures));
+    report("TERMINAL-RACES", !atomic_load(&terminal_race_failures), detail);
+}
+
+/* ── io_uring requests pending while every thread of the process exits at once ── */
+
+#define IO_URING_RACE_CHILDREN   16
+#define IO_URING_RACE_ENTRIES    8
+#define IO_URING_RACE_POLLS      4
+
+/* One ring per thread, with polls on a pipe nobody writes: exit_group must cancel them all. */
+static int io_uring_polls_pending(int pipe_read_end) {
+    struct io_uring_params parameters = { 0 };
+    int ring = (int)syscall(__NR_io_uring_setup, IO_URING_RACE_ENTRIES, &parameters);
+    if (ring < 0) return 0;
+    size_t submission_size = parameters.sq_off.array + parameters.sq_entries * sizeof(uint32_t);
+    uint8_t *shared = mmap(NULL, submission_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQ_RING);
+    struct io_uring_sqe *entries = mmap(NULL, parameters.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQES);
+    if (shared == MAP_FAILED || entries == MAP_FAILED) return 0;
+    uint32_t *tail = (uint32_t *)(shared + parameters.sq_off.tail), *array = (uint32_t *)(shared + parameters.sq_off.array);
+    uint32_t mask = *(uint32_t *)(shared + parameters.sq_off.ring_mask);
+    for (int index = 0; index < IO_URING_RACE_POLLS; index++) {
+        uint32_t slot = (*tail + (uint32_t)index) & mask;
+        entries[slot] = (struct io_uring_sqe){ .opcode = IORING_OP_POLL_ADD, .fd = pipe_read_end, .poll32_events = POLLIN,
+                                               .user_data = (uint64_t)index };
+        array[slot] = slot;
+    }
+    __atomic_store_n(tail, *tail + IO_URING_RACE_POLLS, __ATOMIC_RELEASE);
+    return syscall(__NR_io_uring_enter, ring, IO_URING_RACE_POLLS, 0, 0, NULL, 0) == IO_URING_RACE_POLLS;
+}
+
+static int io_uring_race_pipe[2];
+static atomic_int io_uring_race_armed, io_uring_race_tried;
+
+static void *io_uring_race_thread(void *argument) {
+    if (io_uring_polls_pending(io_uring_race_pipe[0])) atomic_fetch_add(&io_uring_race_armed, 1);
+    atomic_fetch_add(&io_uring_race_tried, 1);
+    for (;;) pause();
+    return argument;
+}
+
+/* The child's main thread calls exit_group once every thread has its polls queued. */
+static int io_uring_exit_child(void) {
+    if (pipe(io_uring_race_pipe) < 0) return 1;
+    pthread_t threads[WORKER_COUNT - 1];
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&threads[index], NULL, io_uring_race_thread, NULL);
+    int armed = io_uring_polls_pending(io_uring_race_pipe[0]);
+    while (atomic_load(&io_uring_race_tried) < WORKER_COUNT - 1) sched_yield();
+    return armed && atomic_load(&io_uring_race_armed) == WORKER_COUNT - 1 ? 0 : 2;
+}
+
+static void test_io_uring_exit_races(void) {
+    int clean = 0;
+    for (int child_index = 0; child_index < IO_URING_RACE_CHILDREN; child_index++) {
+        pid_t child = fork();
+        if (child == 0) _exit(io_uring_exit_child());
+        int status = 0;
+        clean += child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d children with %d threads each queue %d polls per thread on their own ring and exit; "
+             "%d exited cleanly", IO_URING_RACE_CHILDREN, WORKER_COUNT, IO_URING_RACE_POLLS, clean);
+    report("IOURING-EXIT-RACES", clean == IO_URING_RACE_CHILDREN, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1250,6 +2530,16 @@ int main(int argc, char **argv) {
     test_vdso();
     test_file_races();
     test_inet_races();
+    test_vfs_races();
+    test_file_call_races();
+    test_memory_races();
+    test_signal_races();
+    test_uts_races();
+    test_cgroup_races();
+    test_pi_races();
+    test_process_races();
+    test_terminal_races();
+    test_io_uring_exit_races();
     test_affinity();
     test_nice();
     test_sleep();

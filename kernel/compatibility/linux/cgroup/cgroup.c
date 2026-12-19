@@ -3,11 +3,21 @@
 #include "vfs/notify.h"
 #include "mm/heap/heap.h"
 #include "compatibility/linux/process/credentials/credentials.h"
+#include "compatibility/linux/process/process_lock.h"
+#include "lib/locks/recursive_lock.h"
 
 #define ALL_CONTROLLERS ((1u << CGROUP_CONTROLLER_COUNT) - 1)
 
 const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COUNT] = { &cgroup_cpuset_controller, &cgroup_cpu_controller, &cgroup_io_controller, &cgroup_memory_controller, &cgroup_pids_controller };
 
+/* An IN_MODIFY raised under the cgroup lock, sent after it: inotify takes the VFS lock, which ranks before it. */
+typedef struct cgroup_notice {
+    vnode_t              *vnode;   /* referenced */
+    struct cgroup_notice *next;
+} cgroup_notice_t;
+
+static recursive_lock_t cgroup_mutex = RECURSIVE_LOCK_INITIALIZER;
+static cgroup_notice_t *notices_first;
 static cgroup_t root_cgroup;
 static linux_thread_t *power_freezer_owner;
 static wait_queue_t power_freezer_waiters = WAIT_QUEUE_INITIALIZER;
@@ -18,6 +28,26 @@ static int power_freezer_ready(void *unused) {
 }
 
 cgroup_t *cgroup_root(void) { return &root_cgroup; }
+
+/* ── The cgroup lock (docs/kernel/scheduler.md, "Cgroup lock") ────────── */
+
+void cgroup_lock_acquire(void) { recursive_lock_acquire(&cgroup_mutex); }
+
+void cgroup_lock_release(void) {
+    cgroup_notice_t *notice = NULL;
+    if (cgroup_mutex.depth == 1) {
+        notice = notices_first;
+        notices_first = NULL;
+    }
+    recursive_lock_release(&cgroup_mutex);
+    while (notice) {
+        cgroup_notice_t *next = notice->next;
+        vfs_notify_vnode(notice->vnode, VFS_NOTIFY_MODIFY);
+        vnode_release(notice->vnode);
+        kfree(notice);
+        notice = next;
+    }
+}
 
 int cgroup_name_compare(const char *left, const char *right) {
     while (*left && *left == *right) { left++; right++; }
@@ -53,7 +83,11 @@ cgroup_t *cgroup_descendant_next(cgroup_t *position, const cgroup_t *subtree) {
 
 /* ── Lifetime ────────────────────────────────────────────────────────── */
 
-void cgroup_get(cgroup_t *cgroup) { cgroup->reference_count++; }
+void cgroup_get(cgroup_t *cgroup) {
+    cgroup_lock_acquire();
+    cgroup->reference_count++;
+    cgroup_lock_release();
+}
 
 static void cgroup_free(cgroup_t *cgroup) {
     cgroup_t *parent = cgroup->parent;
@@ -67,8 +101,11 @@ static void cgroup_free(cgroup_t *cgroup) {
     cgroup_put(parent);
 }
 
+/* The directory vnode lives inside the cgroup, so its release and the last put decide under one lock who frees it. */
 void cgroup_put(cgroup_t *cgroup) {
+    cgroup_lock_acquire();
     if (--cgroup->reference_count == 0 && cgroup != &root_cgroup && !vnode_in_use(&cgroup->directory)) cgroup_free(cgroup);
+    cgroup_lock_release();
 }
 
 void cgroup_directory_released(cgroup_t *cgroup) {
@@ -182,10 +219,20 @@ int cgroup_process_within(const linux_process_t *process, const cgroup_t *group)
 
 /* ── Membership and task charges ─────────────────────────────────────── */
 
+/* Without the notice (no memory) the pollers still see the change; only the inotify event is lost. */
 void cgroup_notify(cgroup_t *cgroup, cgroup_notify_slot_t slot) {
-    cgroup->notify_generation[slot]++;
+    __atomic_add_fetch(&cgroup->notify_generation[slot], 1, __ATOMIC_RELEASE);
     linux_wait_queue_wake_deferred(&cgroup->event_waiters, POLLPRI);
-    if (cgroup->notify_vnode[slot]) vfs_notify_vnode(cgroup->notify_vnode[slot], VFS_NOTIFY_MODIFY);
+    cgroup_lock_acquire();
+    vnode_t *vnode = cgroup->notify_vnode[slot];
+    cgroup_notice_t *notice = vnode ? kmalloc(sizeof(cgroup_notice_t)) : NULL;
+    if (notice) {
+        vnode_retain(vnode);
+        notice->vnode = vnode;
+        notice->next = notices_first;
+        notices_first = notice;
+    }
+    cgroup_lock_release();
 }
 
 /* cgroup.events "populated" changes where a count leaves or reaches zero. */
@@ -266,8 +313,10 @@ static void process_move(linux_process_t *process, cgroup_t *destination) {
     process->cgroup = destination;
     member_link(process, destination);
     tasks_adjust(destination, process->cgroup_tasks);
+    process_lock_acquire();
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
         if (thread->state != THREAD_DEAD) sched_set_group(thread, &destination->cpu);
+    process_lock_release();
     cgroup_cpuset_apply_process(process);
     if (source->parked_count) linux_wait_queue_wake_all(&source->freeze_waiters);   /* parked threads re-check their new cgroup */
     cgroup_put(source);
@@ -279,93 +328,122 @@ static void faults_resume(address_space_t *space) {
     address_space_release(space);
 }
 
-/* Takes the address space of process exclusively. That may sleep, and the process may exit or execve meanwhile, so the
-   space is pinned and the process found again by pid: NULL once it is gone. */
-static linux_process_t *faults_stop(linux_process_t *process, address_space_t **space) {
-    int32_t pid = linux_pid(process);
+/* Takes the address space of process exclusively; execve may replace it while that sleeps, so it is checked again. */
+static address_space_t *faults_stop(linux_process_t *process) {
     for (;;) {
-        *space = process->address_space;
-        if (!*space) return process;
-        (*space)->reference_count++;
-        address_space_exclusive_acquire(*space);
-        linux_process_t *found = linux_process_find(pid);
-        if (found && found->address_space == *space) return found;
-        faults_resume(*space);
-        *space = NULL;
-        if (!found) return NULL;
-        process = found;
+        address_space_t *space = process->address_space;
+        if (!space) return NULL;
+        space->reference_count++;
+        address_space_exclusive_acquire(space);
+        if (process->address_space == space) return space;
+        faults_resume(space);
     }
 }
 
-/* Page faults charge process->cgroup without the kernel lock, so the move holds the address space. The checks run
-   after taking it, because the process or the destination may change while it is taken. */
+/* Page faults charge process->cgroup without the cgroup lock, so the move holds the address space, taken before the
+   cgroup lock (lock order). The caller holds a reference to process; the checks run once both locks are held. */
 static int process_migrate(linux_process_t *process, cgroup_t *destination) {
-    address_space_t *space;
-    process = faults_stop(process, &space);
-    int result = !process || process->zombie ? -ESRCH : destination_vet(destination);
+    address_space_t *space = faults_stop(process);
+    cgroup_lock_acquire();
+    int result = process->zombie ? -ESRCH : destination_vet(destination);
     if (result == 0) result = cgroup_migration_permitted(process, destination);
     if (result == 0) process_move(process, destination);
+    cgroup_lock_release();
     faults_resume(space);
     return result;
 }
 
 void cgroup_process_create(linux_process_t *process, linux_process_t *parent) {
+    cgroup_lock_acquire();
     cgroup_t *cgroup = parent ? parent->cgroup : &root_cgroup;
     cgroup_get(cgroup);
     process->cgroup = cgroup;
     process->cgroup_namespace = parent ? parent->cgroup_namespace : NULL;
     if (process->cgroup_namespace) cgroup_get(process->cgroup_namespace);
     member_link(process, cgroup);
+    cgroup_lock_release();
 }
 
 int cgroup_process_clone_into(linux_process_t *process, int descriptor, int same_process) {
     cgroup_t *destination = cgroup_from_descriptor(descriptor);
     if (!destination) return -EBADF;
-    if (same_process) return destination == process->cgroup ? 0 : -EOPNOTSUPP;   /* no threaded cgroups */
-    return process_migrate(process, destination);
+    int result;
+    if (same_process) {
+        cgroup_lock_acquire();
+        result = destination == process->cgroup ? 0 : -EOPNOTSUPP;   /* no threaded cgroups */
+        cgroup_lock_release();
+    } else {
+        linux_process_hold(process);
+        result = process_migrate(process, destination);
+        linux_process_put(process);
+    }
+    cgroup_put(destination);
+    return result;
 }
 
 void cgroup_process_exit(linux_process_t *process) {
+    cgroup_lock_acquire();
     if (process->cgroup_member) member_unlink(process);
     zombie_tasks_adjust(process->cgroup, process->cgroup_tasks);
+    cgroup_lock_release();
 }
 
 void cgroup_process_reap(linux_process_t *process) {
-    if (!process->cgroup || !process->cgroup_tasks) return;
-    if (process->zombie) zombie_tasks_adjust(process->cgroup, -(int64_t)process->cgroup_tasks);
-    tasks_adjust(process->cgroup, -(int64_t)process->cgroup_tasks);
-    process->cgroup_tasks = 0;
+    cgroup_lock_acquire();
+    if (process->cgroup && process->cgroup_tasks) {
+        if (process->zombie) zombie_tasks_adjust(process->cgroup, -(int64_t)process->cgroup_tasks);
+        tasks_adjust(process->cgroup, -(int64_t)process->cgroup_tasks);
+        process->cgroup_tasks = 0;
+    }
+    cgroup_lock_release();
 }
 
 void cgroup_process_release(linux_process_t *process) {
-    if (!process->cgroup) return;
-    if (process->cgroup_member) member_unlink(process);
-    if (process->cgroup_namespace) cgroup_put(process->cgroup_namespace);
-    process->cgroup_namespace = NULL;
-    cgroup_put(process->cgroup);
-    process->cgroup = NULL;
+    cgroup_lock_acquire();
+    if (process->cgroup) {
+        if (process->cgroup_member) member_unlink(process);
+        if (process->cgroup_namespace) cgroup_put(process->cgroup_namespace);
+        process->cgroup_namespace = NULL;
+        cgroup_put(process->cgroup);
+        process->cgroup = NULL;
+    }
+    cgroup_lock_release();
 }
 
-int cgroup_task_charge(linux_process_t *process) {
+static int task_charge_allowed(const linux_process_t *process) {
     for (cgroup_t *cgroup = process->cgroup; cgroup; cgroup = cgroup->parent)
         for (uint32_t index = 0; index < CGROUP_CONTROLLER_COUNT; index++) {
             if (!(cgroup->controllers & (1u << index)) || !cgroup_controllers[index]->can_fork) continue;
             int allowed = cgroup_controllers[index]->can_fork(cgroup);
             if (allowed < 0) return allowed;
         }
-    tasks_adjust(process->cgroup, 1);
-    process->cgroup_tasks++;
     return 0;
 }
 
-void cgroup_task_uncharge(linux_process_t *process) {
-    tasks_adjust(process->cgroup, -1);
-    process->cgroup_tasks--;
+int cgroup_task_charge(linux_process_t *process) {
+    cgroup_lock_acquire();
+    int result = task_charge_allowed(process);
+    if (result == 0) {
+        tasks_adjust(process->cgroup, 1);
+        process->cgroup_tasks++;
+    }
+    cgroup_lock_release();
+    return result;
 }
 
+void cgroup_task_uncharge(linux_process_t *process) {
+    cgroup_lock_acquire();
+    tasks_adjust(process->cgroup, -1);
+    process->cgroup_tasks--;
+    cgroup_lock_release();
+}
+
+/* Under the cgroup lock, so a migration either sees the new thread in the list or has moved process->cgroup already. */
 void cgroup_thread_attach(linux_process_t *process, thread_t *thread) {
+    cgroup_lock_acquire();
     sched_set_group(thread, &process->cgroup->cpu);
     sched_set_cpuset(thread, process->cgroup->cpuset.effective_cpus);
+    cgroup_lock_release();
 }
 
 /* ── cgroup.freeze ───────────────────────────────────────────────────── */
@@ -375,32 +453,43 @@ int cgroup_freeze_pending(const linux_thread_t *thread) {
     return thread->process->cgroup->freezing || (owner && owner != thread);
 }
 
+static int freeze_lifted(void *thread) { return !cgroup_freeze_pending(thread); }
+
 void cgroup_freeze_park(linux_thread_t *thread) {
     linux_process_t *process = thread->process;
     while (cgroup_freeze_pending(thread) && !signal_fatal_pending(thread)) {
+        cgroup_lock_acquire();
         cgroup_t *cgroup = process->cgroup;
         cgroup_get(cgroup);
         parked_adjust(cgroup, 1);
-        linux_wait_queue_sleep_killable(&cgroup->freeze_waiters);
+        cgroup_lock_release();
+        linux_wait_queue_sleep_killable(&cgroup->freeze_waiters, freeze_lifted, thread);
+        cgroup_lock_acquire();
         parked_adjust(cgroup, -1);
         cgroup_put(cgroup);
+        cgroup_lock_release();
     }
 }
 
 /* Sleeping threads end their call early and running ones are interrupted, so every thread reaches its park. */
 static void freeze_kick(const cgroup_t *cgroup) {
+    process_lock_acquire();
     for (const linux_process_t *process = cgroup->processes; process; process = process->cgroup_next)
         for (thread_t *thread = process->process->threads; thread; thread = thread->process_next)
             if (thread->state != THREAD_DEAD && thread->linux_thread) linux_thread_kick(thread);
+    process_lock_release();
 }
 
 /* PM uses the same return-to-user barrier without changing any cgroup.freeze request. */
 int cgroup_power_freeze(uint64_t deadline_tick) {
     linux_thread_t *owner = linux_current_thread();
-    if (!owner || power_freezer_owner) return -EBUSY;
-    __atomic_store_n(&power_freezer_owner, owner, __ATOMIC_RELEASE);
+    if (!owner) return -EBUSY;
+    linux_thread_t *expected = NULL;
+    if (!__atomic_compare_exchange_n(&power_freezer_owner, &expected, owner, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -EBUSY;
+    cgroup_lock_acquire();
     for (cgroup_t *group = &root_cgroup; group; group = cgroup_descendant_next(group, &root_cgroup))
         freeze_kick(group);
+    cgroup_lock_release();
     if (wait_queue_wait_timeout(&power_freezer_waiters, power_freezer_ready, NULL, deadline_tick)) return 0;
     cgroup_power_thaw();
     return -EBUSY;
@@ -408,8 +497,10 @@ int cgroup_power_freeze(uint64_t deadline_tick) {
 
 void cgroup_power_thaw(void) {
     __atomic_store_n(&power_freezer_owner, NULL, __ATOMIC_RELEASE);
+    cgroup_lock_acquire();
     for (cgroup_t *group = &root_cgroup; group; group = cgroup_descendant_next(group, &root_cgroup))
         linux_wait_queue_wake_all(&group->freeze_waiters);
+    cgroup_lock_release();
 }
 
 /* delta +1 freezes the subtree (a frozen ancestor counts too), -1 thaws it; the walk is pre-order over the subtree only. */
@@ -425,10 +516,15 @@ static void freeze_subtree(cgroup_t *subtree, int delta) {
 
 /* ── Delegation and namespaces ───────────────────────────────────────── */
 
-static const credentials_t *process_credentials(const linux_process_t *process) {
+/* The owner is read under the process lock: a thread may replace its credentials and free the old ones meanwhile. */
+static int process_owned_by(const linux_process_t *process, uint32_t euid) {
+    process_lock_acquire();
+    const credentials_t *owner = current_credentials();
     for (const thread_t *thread = process->process->threads; thread; thread = thread->process_next)
-        if (thread->state != THREAD_DEAD && thread->linux_thread) return thread->linux_thread->credentials;
-    return current_credentials();
+        if (thread->state != THREAD_DEAD && thread->linux_thread) { owner = thread->linux_thread->credentials; break; }
+    int owned = euid == owner->uid || euid == owner->suid;
+    process_lock_release();
+    return owned;
 }
 
 const cgroup_t *cgroup_common_ancestor(const cgroup_t *first, const cgroup_t *second) {
@@ -440,8 +536,8 @@ const cgroup_t *cgroup_common_ancestor(const cgroup_t *first, const cgroup_t *se
 
 /* Linux cgroup_procs_write_permission: root or the owner of the process, and write access to the common ancestor's cgroup.procs. */
 int cgroup_migration_permitted(const linux_process_t *process, const cgroup_t *destination) {
-    const credentials_t *caller = current_credentials(), *owner = process_credentials(process);
-    if (caller->euid != 0 && caller->euid != owner->uid && caller->euid != owner->suid) return -EACCES;
+    uint32_t caller = current_credentials()->euid;
+    if (caller != 0 && !process_owned_by(process, caller)) return -EACCES;
     const cgroup_t *ancestor = cgroup_common_ancestor(process->cgroup, destination);
     return vfs_permission(&ancestor->directory, VFS_MAY_WRITE) < 0 ? -EACCES : 0;
 }
@@ -450,9 +546,11 @@ cgroup_t *cgroup_namespace_root(const linux_process_t *process) { return process
 
 int cgroup_namespace_unshare(linux_process_t *process) {
     if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    cgroup_lock_acquire();
     cgroup_get(process->cgroup);
     if (process->cgroup_namespace) cgroup_put(process->cgroup_namespace);
     process->cgroup_namespace = process->cgroup;
+    cgroup_lock_release();
     return 0;
 }
 
@@ -465,7 +563,7 @@ static void procs_show(cgroup_t *cgroup, cgroup_text_t *text) {
     }
 }
 
-/* A pid names its thread group; a thread id is accepted too, as in Linux; 0 is the writer. */
+/* A pid names its thread group; a thread id is accepted too, as in Linux; 0 is the writer. Under the process lock. */
 static linux_process_t *process_named(uint64_t pid) {
     if (pid == 0) return linux_current_process();
     if (pid > INT32_MAX) return NULL;
@@ -475,30 +573,41 @@ static linux_process_t *process_named(uint64_t pid) {
     return thread ? thread->process : NULL;
 }
 
+/* Runs without the cgroup lock (CGROUP_FILE_LOCKS_ITSELF): the migration takes the address-space lock first. */
 static int procs_write(cgroup_t *cgroup, char *command) {
     uint64_t pid;
     if (cgroup_parse_decimal(command, &pid) < 0) return -EINVAL;
+    process_lock_acquire();
     linux_process_t *process = process_named(pid);
-    if (!process || process->zombie) return -ESRCH;
-    return process_migrate(process, cgroup);
+    if (process && !process->zombie) linux_process_hold(process);
+    else process = NULL;
+    process_lock_release();
+    if (!process) return -ESRCH;
+    int result = process_migrate(process, cgroup);
+    linux_process_put(process);
+    return result;
 }
 
 static void threads_show(cgroup_t *cgroup, cgroup_text_t *text) {
+    process_lock_acquire();
     for (linux_process_t *process = cgroup->processes; process; process = process->cgroup_next)
         for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
             if (thread->state == THREAD_DEAD) continue;
             cgroup_text_append_decimal(text, thread->tid);
             cgroup_text_append(text, "\n");
         }
+    process_lock_release();
 }
 
 /* Domain cgroups only: a thread may not leave its process's cgroup (Linux EOPNOTSUPP without threaded mode). */
 static int threads_write(cgroup_t *cgroup, char *command) {
     uint64_t tid;
     if (cgroup_parse_decimal(command, &tid) < 0) return -EINVAL;
+    process_lock_acquire();
     linux_thread_t *thread = tid ? (tid <= INT32_MAX ? linux_thread_find((int32_t)tid) : NULL) : linux_current_thread();
-    if (!thread) return -ESRCH;
-    return thread->process->cgroup == cgroup ? 0 : -EOPNOTSUPP;
+    int result = !thread ? -ESRCH : thread->process->cgroup == cgroup ? 0 : -EOPNOTSUPP;
+    process_lock_release();
+    return result;
 }
 
 /* ── cgroup.controllers and cgroup.subtree_control ───────────────────── */
@@ -643,7 +752,7 @@ static int kill_write(cgroup_t *cgroup, char *command) {
 /* Linux cgroup_base_files order, then the pressure files (cgroup_psi_files). */
 const cgroup_file_t cgroup_core_files[] = {
     { "cgroup.type",             CGROUP_FILE_NOT_ON_ROOT, type_show,                type_write },
-    { "cgroup.procs",            CGROUP_FILE_DELEGATED,   procs_show,               procs_write },
+    { "cgroup.procs",            CGROUP_FILE_DELEGATED | CGROUP_FILE_LOCKS_ITSELF, procs_show, procs_write },
     { "cgroup.threads",          CGROUP_FILE_DELEGATED,   threads_show,             threads_write },
     { "cgroup.controllers",      0,                       controllers_show,         NULL },
     { "cgroup.subtree_control",  CGROUP_FILE_DELEGATED,   subtree_control_show,     subtree_control_write },

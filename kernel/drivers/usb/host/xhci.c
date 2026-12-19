@@ -7,6 +7,7 @@
 #include "mm/physical/dma.h"
 #include "mm/heap/heap.h"
 #include "sched/sched.h"
+#include "lib/locks/sleep_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
@@ -238,6 +239,11 @@ static volatile int interrupt_pending;     /* set by xhci_interrupt, cleared by 
 static volatile int events_handled;        /* events were processed: the USB thread runs class-driver deferred work */
 static int polling_needed;                 /* a controller has no interrupt, so waiters re-check every tick */
 
+/* The xHCI lock: every controller, slot, ring and callback; recursive, and dropped while its holder sleeps (docs/drivers/usb.md "Locking"). */
+static sleep_lock_t xhci_sleep_lock = SLEEP_LOCK_INITIALIZER;
+static thread_t *xhci_lock_owner;
+static uint32_t xhci_lock_depth;
+
 /* ── Small helpers ────────────────────────────────────────────────────────── */
 
 static inline uint32_t register_read32(volatile uint8_t *base, uint32_t offset) {
@@ -270,8 +276,51 @@ void *xhci_dma_allocate(const xhci_controller_t *controller, uint64_t page_count
     return buffer.virtual_address;
 }
 
+/* ── The xHCI lock ────────────────────────────────────────────────────────── */
+
+void xhci_lock_acquire(void) {
+    thread_t *current = sched_current();
+    if (__atomic_load_n(&xhci_lock_owner, __ATOMIC_RELAXED) == current) {
+        xhci_lock_depth++;
+        return;
+    }
+    sleep_lock_acquire(&xhci_sleep_lock);
+    __atomic_store_n(&xhci_lock_owner, current, __ATOMIC_RELAXED);
+    xhci_lock_depth = 1;
+}
+
+void xhci_lock_release(void) {
+    if (--xhci_lock_depth) return;
+    __atomic_store_n(&xhci_lock_owner, NULL, __ATOMIC_RELAXED);
+    sleep_lock_release(&xhci_sleep_lock);
+}
+
+/* Before a sleep: lets other threads in, like the kernel lock across schedule(); returns the depth to take back. */
+static uint32_t lock_drop(void) {
+    if (__atomic_load_n(&xhci_lock_owner, __ATOMIC_RELAXED) != sched_current()) return 0;
+    uint32_t depth = xhci_lock_depth;
+    xhci_lock_depth = 1;
+    xhci_lock_release();
+    return depth;
+}
+
+static void lock_restore(uint32_t depth) {
+    if (!depth) return;
+    xhci_lock_acquire();
+    xhci_lock_depth = depth;
+}
+
+static int wait_unlocked(int (*condition)(void *context), void *context, uint64_t deadline_tick) {
+    uint32_t depth = lock_drop();
+    int result = wait_queue_wait_timeout(&event_wait_queue, condition, context, deadline_tick);
+    lock_restore(depth);
+    return result;
+}
+
 void xhci_sleep_ticks(uint64_t ticks) {
+    uint32_t depth = lock_drop();
     sched_sleep_until(tick_count + ticks);
+    lock_restore(depth);
 }
 
 /* Controller state changes raise no event, so this re-checks once per tick. */
@@ -279,7 +328,7 @@ static int wait_for_register(volatile uint8_t *base, uint32_t offset, uint32_t m
     uint64_t start = tick_count;
     while ((register_read32(base, offset) & mask) != expected) {
         if (tick_count - start >= XHCI_TIMEOUT_RESET_TICKS) return -1;
-        sched_sleep_until(tick_count + 1);
+        xhci_sleep_ticks(1);
     }
     return 0;
 }
@@ -425,7 +474,9 @@ static uint64_t next_check_tick(uint64_t deadline) {
 }
 
 void xhci_process_all_events(void) {
+    xhci_lock_acquire();
     for (int index = 0; index < controllers_ready; index++) process_events(&controllers[index]);
+    xhci_lock_release();
 }
 
 static int flag_or_interrupt(void *context) {
@@ -434,13 +485,15 @@ static int flag_or_interrupt(void *context) {
 
 int xhci_wait_for_flag(volatile int *flag, uint64_t timeout_ticks) {
     uint64_t deadline = tick_count + timeout_ticks;
+    xhci_lock_acquire();
     for (;;) {
         interrupt_pending = 0;
         xhci_process_all_events();
-        if (*flag) return 0;
-        if (tick_count >= deadline) return -1;
-        wait_queue_wait_timeout(&event_wait_queue, flag_or_interrupt, (void *)flag, next_check_tick(deadline));
+        if (*flag || tick_count >= deadline) break;
+        wait_unlocked(flag_or_interrupt, (void *)flag, next_check_tick(deadline));
     }
+    xhci_lock_release();
+    return *flag ? 0 : -1;
 }
 
 static int work_pending(void *context) {
@@ -449,7 +502,7 @@ static int work_pending(void *context) {
 }
 
 void xhci_wait_for_work(void) {
-    wait_queue_wait_timeout(&event_wait_queue, work_pending, NULL, next_check_tick(0));
+    wait_unlocked(work_pending, NULL, next_check_tick(0));
     interrupt_pending = 0;
     events_handled = 0;
 }
@@ -477,7 +530,7 @@ static void command_ring_abort(xhci_controller_t *controller) {
 static uint8_t command_run(xhci_controller_t *controller, uint64_t parameter, uint32_t control) {
     uint64_t deadline = tick_count + XHCI_TIMEOUT_COMMAND_TICKS;
     while (controller->command_busy)
-        if (!wait_queue_wait_timeout(&event_wait_queue, command_ring_free, controller, deadline)) return 0;
+        if (!wait_unlocked(command_ring_free, controller, deadline)) return 0;
     controller->command_busy = 1;
     controller->command_done = 0;
     controller->command_trb_physical = ring_enqueue(&controller->command_ring, parameter, 0, control);
@@ -695,7 +748,7 @@ static int controller_start(xhci_controller_t *controller, const pci_device_t *d
     return 0;
 }
 
-static int xhci_probe(device_t *device) {
+static int controller_probe(device_t *device) {
     if (controllers_ready >= XHCI_MAXIMUM_CONTROLLERS) return -ENODEV;
     xhci_controller_t *controller = &controllers[controllers_ready];
     memory_zero(controller, sizeof(*controller));
@@ -704,6 +757,13 @@ static int xhci_probe(device_t *device) {
     device->driver_data = controller;
     controllers_ready++;
     return 0;
+}
+
+static int xhci_probe(device_t *device) {
+    xhci_lock_acquire();
+    int result = controller_probe(device);
+    xhci_lock_release();
+    return result;
 }
 
 /* Linux xhci_shutdown: halt and reset the controller so it stops using the rings. */
@@ -735,7 +795,7 @@ xhci_controller_t *xhci_controller_at(int index) {
 
 /* ── Root hub ports ───────────────────────────────────────────────────────── */
 
-int xhci_next_port_change(xhci_controller_t *controller) {
+static int port_change_next(xhci_controller_t *controller) {
     for (uint8_t port = 1; port <= controller->port_count; port++) {
         uint32_t bit = 1u << (port % 32);
         if (!(controller->port_changes[port / 32] & bit)) continue;
@@ -746,6 +806,13 @@ int xhci_next_port_change(xhci_controller_t *controller) {
         return port;
     }
     return 0;
+}
+
+int xhci_next_port_change(xhci_controller_t *controller) {
+    xhci_lock_acquire();
+    int result = port_change_next(controller);
+    xhci_lock_release();
+    return result;
 }
 
 int xhci_port_connected(xhci_controller_t *controller, uint8_t port) {
@@ -766,7 +833,7 @@ int xhci_port_reset(xhci_controller_t *controller, uint8_t port) {
     uint64_t start = tick_count;
     while (!(register_read32(operational, port_register(port)) & XHCI_PORTSC_RESET_CHANGE)) {
         if (tick_count - start >= XHCI_TIMEOUT_PORT_RESET_TICKS) return -1;
-        sched_sleep_until(tick_count + 1);
+        xhci_sleep_ticks(1);
     }
     status = register_read32(operational, port_register(port));
     register_write32(operational, port_register(port), port_status_neutral(status) | XHCI_PORTSC_RESET_CHANGE);
@@ -816,7 +883,7 @@ static void slot_free(xhci_controller_t *controller, uint8_t slot_id, int stoppe
     kfree(slot);
 }
 
-uint8_t xhci_device_create(xhci_controller_t *controller, const xhci_device_location_t *location, uint16_t max_packet_size) {
+static uint8_t device_create(xhci_controller_t *controller, const xhci_device_location_t *location, uint16_t max_packet_size) {
     uint8_t slot_id = 0;
     if (command_execute(controller, 0, TRB_TYPE(TRB_ENABLE_SLOT), &slot_id) != 0 || !slot_id || slot_id > controller->slot_count) return 0;
 
@@ -856,7 +923,14 @@ uint8_t xhci_device_create(xhci_controller_t *controller, const xhci_device_loca
     return slot_id;
 }
 
-void xhci_device_destroy(xhci_controller_t *controller, uint8_t slot_id) {
+uint8_t xhci_device_create(xhci_controller_t *controller, const xhci_device_location_t *location, uint16_t max_packet_size) {
+    xhci_lock_acquire();
+    uint8_t result = device_create(controller, location, max_packet_size);
+    xhci_lock_release();
+    return result;
+}
+
+static void device_destroy(xhci_controller_t *controller, uint8_t slot_id) {
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot) return;
     slot->disabling = 1;
@@ -864,12 +938,21 @@ void xhci_device_destroy(xhci_controller_t *controller, uint8_t slot_id) {
     slot_free(controller, slot_id, stopped);
 }
 
+void xhci_device_destroy(xhci_controller_t *controller, uint8_t slot_id) {
+    xhci_lock_acquire();
+    device_destroy(controller, slot_id);
+    xhci_lock_release();
+}
+
 /* ── Power (xHCI 1.2 section 4.23.2) ──────────────────────────────────────── */
 
 int xhci_controller_suspend(xhci_controller_t *controller) {
     volatile uint8_t *operational = controller->operational_registers;
+    xhci_lock_acquire();
     register_write32(operational, XHCI_OPERATIONAL_USBCMD, register_read32(operational, XHCI_OPERATIONAL_USBCMD) & ~XHCI_USBCMD_RUN);
-    return wait_for_register(operational, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_HALTED, XHCI_USBSTS_HALTED);
+    int result = wait_for_register(operational, XHCI_OPERATIONAL_USBSTS, XHCI_USBSTS_HALTED, XHCI_USBSTS_HALTED);
+    xhci_lock_release();
+    return result;
 }
 
 /* A reset controller no longer reads the old contexts and rings, so the slots are freed without commands. */
@@ -888,7 +971,7 @@ static int controller_reinitialize(xhci_controller_t *controller) {
     return 1;
 }
 
-int xhci_controller_resume(xhci_controller_t *controller) {
+static int controller_resume(xhci_controller_t *controller) {
     volatile uint8_t *operational = controller->operational_registers;
     uint32_t status = register_read32(operational, XHCI_OPERATIONAL_USBSTS);
     int state_kept = !(status & (XHCI_USBSTS_NOT_READY | XHCI_USBSTS_HOST_ERROR))
@@ -898,7 +981,14 @@ int xhci_controller_resume(xhci_controller_t *controller) {
     return controller_reinitialize(controller);
 }
 
-int xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id, uint16_t max_packet_size) {
+int xhci_controller_resume(xhci_controller_t *controller) {
+    xhci_lock_acquire();
+    int result = controller_resume(controller);
+    xhci_lock_release();
+    return result;
+}
+
+static int control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id, uint16_t max_packet_size) {
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot) return -1;
     input_context_reset(controller, slot, 1u << 1);
@@ -908,8 +998,22 @@ int xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id,
     return command_execute(controller, slot->input_context_physical, TRB_TYPE(TRB_EVALUATE_CONTEXT) | TRB_SLOT(slot_id), NULL);
 }
 
-int xhci_device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t port_count,
-                         uint8_t multiple_transaction_translators, uint8_t think_time) {
+int xhci_control_endpoint_update(xhci_controller_t *controller, uint8_t slot_id, uint16_t max_packet_size) {
+    xhci_lock_acquire();
+    int result = control_endpoint_update(controller, slot_id, max_packet_size);
+    xhci_lock_release();
+    return result;
+}
+
+typedef struct {
+    uint8_t port_count;
+    uint8_t multiple_transaction_translators;
+    uint8_t think_time;
+} hub_parameters_t;
+
+static int device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, const hub_parameters_t *hub) {
+    uint8_t port_count = hub->port_count, multiple_transaction_translators = hub->multiple_transaction_translators;
+    uint8_t think_time = hub->think_time;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot) return -1;
     input_context_reset(controller, slot, 1u << 0);
@@ -918,6 +1022,15 @@ int xhci_device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t
     slot_context[1] = (slot_context[1] & 0x00FFFFFFu) | ((uint32_t)port_count << SLOT_CONTEXT_PORT_COUNT_SHIFT);
     slot_context[2] |= (uint32_t)think_time << SLOT_CONTEXT_THINK_TIME_SHIFT;
     return command_execute(controller, slot->input_context_physical, TRB_TYPE(TRB_CONFIGURE_ENDPOINT) | TRB_SLOT(slot_id), NULL);
+}
+
+int xhci_device_mark_hub(xhci_controller_t *controller, uint8_t slot_id, uint8_t port_count,
+                         uint8_t multiple_transaction_translators, uint8_t think_time) {
+    xhci_lock_acquire();
+    hub_parameters_t hub = { port_count, multiple_transaction_translators, think_time };
+    int result = device_mark_hub(controller, slot_id, &hub);
+    xhci_lock_release();
+    return result;
 }
 
 /* Converts bInterval to the xHCI exponent: 2^interval × 125 µs (Linux xhci_get_endpoint_interval). */
@@ -956,7 +1069,7 @@ static int slot_still_present(xhci_controller_t *controller, uint8_t slot_id, co
     return slot_lookup(controller, slot_id) == slot;
 }
 
-int xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, const xhci_endpoint_configuration_t *configuration) {
+static int endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, const xhci_endpoint_configuration_t *configuration) {
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     uint8_t endpoint_index = endpoint_index_of(configuration->endpoint_address);
     if (!slot || endpoint_index < 2) return -1;
@@ -985,6 +1098,13 @@ int xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, cons
     return -1;
 }
 
+int xhci_endpoint_configure(xhci_controller_t *controller, uint8_t slot_id, const xhci_endpoint_configuration_t *configuration) {
+    xhci_lock_acquire();
+    int result = endpoint_configure(controller, slot_id, configuration);
+    xhci_lock_release();
+    return result;
+}
+
 static xhci_endpoint_t *endpoint_lookup(const xhci_endpoint_reference_t *reference) {
     xhci_slot_t *slot = slot_lookup(reference->controller, reference->slot_id);
     uint8_t endpoint_index = endpoint_index_of(reference->endpoint_address);
@@ -998,7 +1118,7 @@ static uint8_t highest_endpoint_without(const xhci_slot_t *slot, uint8_t dropped
     return 1;
 }
 
-int xhci_endpoint_drop(const xhci_endpoint_reference_t *reference) {
+static int endpoint_drop(const xhci_endpoint_reference_t *reference) {
     xhci_controller_t *controller = reference->controller;
     xhci_slot_t *slot = slot_lookup(controller, reference->slot_id);
     uint8_t endpoint_index = endpoint_index_of(reference->endpoint_address);
@@ -1019,12 +1139,19 @@ int xhci_endpoint_drop(const xhci_endpoint_reference_t *reference) {
     return 0;
 }
 
+int xhci_endpoint_drop(const xhci_endpoint_reference_t *reference) {
+    xhci_lock_acquire();
+    int result = endpoint_drop(reference);
+    xhci_lock_release();
+    return result;
+}
+
 static uint32_t endpoint_state(xhci_controller_t *controller, const xhci_slot_t *slot, uint8_t endpoint_index) {
     volatile uint32_t *context = (volatile uint32_t *)(slot->device_context + endpoint_index * controller->context_size);
     return context[0] & ENDPOINT_CONTEXT_STATE_MASK;
 }
 
-int xhci_endpoint_stop(const xhci_endpoint_reference_t *reference) {
+static int endpoint_stop(const xhci_endpoint_reference_t *reference) {
     xhci_controller_t *controller = reference->controller;
     uint8_t slot_id = reference->slot_id;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
@@ -1043,6 +1170,13 @@ int xhci_endpoint_stop(const xhci_endpoint_reference_t *reference) {
         if (!slot_still_present(controller, slot_id, slot)) return -1;
     }
     return endpoint_dequeue_skip(controller, slot_id, endpoint_index) == 0 ? 0 : -1;
+}
+
+int xhci_endpoint_stop(const xhci_endpoint_reference_t *reference) {
+    xhci_lock_acquire();
+    int result = endpoint_stop(reference);
+    xhci_lock_release();
+    return result;
 }
 
 /* ── Transfers ────────────────────────────────────────────────────────────── */
@@ -1077,8 +1211,19 @@ static int completion_wait(xhci_controller_t *controller, uint8_t slot_id, uint8
     return (int)completion->transferred_length;
 }
 
-int xhci_control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_t request_type, uint8_t request,
-                          uint16_t value, uint16_t index, uint64_t buffer_physical, uint16_t length) {
+typedef struct {
+    uint8_t  request_type;
+    uint8_t  request;
+    uint16_t value;
+    uint16_t index;
+    uint16_t length;
+    uint64_t buffer_physical;
+} control_setup_t;
+
+static int control_transfer(xhci_controller_t *controller, uint8_t slot_id, const control_setup_t *setup) {
+    uint8_t request_type = setup->request_type, request = setup->request;
+    uint16_t value = setup->value, index = setup->index, length = setup->length;
+    uint64_t buffer_physical = setup->buffer_physical;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot || slot->endpoints[1].callback) return -1;
     xhci_endpoint_t *endpoint = &slot->endpoints[1];
@@ -1105,15 +1250,33 @@ int xhci_control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_
     return completion_wait(controller, slot_id, 1, &completion);
 }
 
-int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
-                         uint64_t buffer_physical, uint32_t length, xhci_transfer_callback_t callback, void *context) {
+int xhci_control_transfer(xhci_controller_t *controller, uint8_t slot_id, uint8_t request_type, uint8_t request,
+                          uint16_t value, uint16_t index, uint64_t buffer_physical, uint16_t length) {
+    xhci_lock_acquire();
+    control_setup_t setup = { request_type, request, value, index, length, buffer_physical };
+    int result = control_transfer(controller, slot_id, &setup);
+    xhci_lock_release();
+    return result;
+}
+
+typedef struct {
+    uint8_t  endpoint_address;
+    uint64_t buffer_physical;
+    uint32_t length;
+    xhci_transfer_callback_t callback;
+    void    *context;
+} transfer_t;
+
+static int transfer_submit(xhci_controller_t *controller, uint8_t slot_id, const transfer_t *transfer) {
+    uint64_t buffer_physical = transfer->buffer_physical;
+    uint32_t length = transfer->length;
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
-    uint8_t endpoint_index = endpoint_index_of(endpoint_address);
+    uint8_t endpoint_index = endpoint_index_of(transfer->endpoint_address);
     if (!slot || endpoint_index >= XHCI_ENDPOINT_COUNT) return -1;
     xhci_endpoint_t *endpoint = &slot->endpoints[endpoint_index];
     if (!endpoint->ring.trbs || endpoint->callback) return -1;
-    endpoint->callback = callback;
-    endpoint->callback_context = context;
+    endpoint->callback = transfer->callback;
+    endpoint->callback_context = transfer->context;
     endpoint->pending_length = length;
     endpoint->data_stage_trb_physical = 0;
     endpoint->data_stage_residual = 0;
@@ -1123,29 +1286,72 @@ int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t
     return 0;
 }
 
+int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
+                         uint64_t buffer_physical, uint32_t length, xhci_transfer_callback_t callback, void *context) {
+    xhci_lock_acquire();
+    transfer_t transfer = { endpoint_address, buffer_physical, length, callback, context };
+    int result = transfer_submit(controller, slot_id, &transfer);
+    xhci_lock_release();
+    return result;
+}
+
 int xhci_transfer_wait(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
                        uint64_t buffer_physical, uint32_t length) {
     xhci_synchronous_completion_t completion = { 0, 0, 0 };
-    if (xhci_transfer_submit(controller, slot_id, endpoint_address, buffer_physical, length,
-                             synchronous_completion_callback, &completion) != 0) return -1;
-    return completion_wait(controller, slot_id, endpoint_index_of(endpoint_address), &completion);
+    xhci_lock_acquire();
+    transfer_t transfer = { endpoint_address, buffer_physical, length, synchronous_completion_callback, &completion };
+    int result = transfer_submit(controller, slot_id, &transfer);
+    if (result == 0) result = completion_wait(controller, slot_id, endpoint_index_of(endpoint_address), &completion);
+    xhci_lock_release();
+    return result;
 }
 
-int xhci_endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address) {
+/* The callback is cleared even when the stop failed: the caller then must never reuse the buffer. */
+static int transfer_cancel(const xhci_endpoint_reference_t *reference) {
+    xhci_endpoint_t *endpoint = endpoint_lookup(reference);
+    if (!endpoint || !endpoint->callback) return 0;
+    int cancelled = endpoint_cancel(reference->controller, reference->slot_id, endpoint_index_of(reference->endpoint_address)) == 0;
+    endpoint = endpoint_lookup(reference);
+    if (endpoint) endpoint->callback = NULL;
+    return cancelled || !endpoint ? 0 : XHCI_TRANSFER_STUCK;
+}
+
+int xhci_transfer_cancel(const xhci_endpoint_reference_t *reference) {
+    xhci_lock_acquire();
+    int result = transfer_cancel(reference);
+    xhci_lock_release();
+    return result;
+}
+
+static int endpoint_recover_by_address(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address) {
     uint8_t endpoint_index = endpoint_index_of(endpoint_address);
     xhci_slot_t *slot = slot_lookup(controller, slot_id);
     if (!slot || endpoint_index >= XHCI_ENDPOINT_COUNT || !slot->endpoints[endpoint_index].ring.trbs) return -1;
     return endpoint_recover(controller, slot_id, endpoint_index);
 }
 
+int xhci_endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address) {
+    xhci_lock_acquire();
+    int result = endpoint_recover_by_address(controller, slot_id, endpoint_address);
+    xhci_lock_release();
+    return result;
+}
+
 /* ── Isochronous transfers ────────────────────────────────────────────────── */
 
-int xhci_isochronous_attach(const xhci_endpoint_reference_t *reference, xhci_isochronous_handler_t handler, void *context) {
+static int isochronous_attach(const xhci_endpoint_reference_t *reference, xhci_isochronous_handler_t handler, void *context) {
     xhci_endpoint_t *endpoint = endpoint_lookup(reference);
     if (!endpoint || endpoint->callback || endpoint->isochronous_handler) return -1;
     endpoint->isochronous_handler = handler;
     endpoint->isochronous_context = context;
     return 0;
+}
+
+int xhci_isochronous_attach(const xhci_endpoint_reference_t *reference, xhci_isochronous_handler_t handler, void *context) {
+    xhci_lock_acquire();
+    int result = isochronous_attach(reference, handler, context);
+    xhci_lock_release();
+    return result;
 }
 
 /* xHCI 1.2 section 4.11.2.3: Transfer Burst Count and Transfer Last Burst Packet Count of a one-interval TD. */
@@ -1162,7 +1368,7 @@ static uint32_t isochronous_burst_fields(uint8_t speed, const xhci_endpoint_t *e
     return (burst_count << TRB_BURST_COUNT_SHIFT) | (last_burst_packets << TRB_LAST_BURST_PACKET_SHIFT);
 }
 
-uint64_t xhci_isochronous_queue(const xhci_endpoint_reference_t *reference, uint64_t buffer_physical, uint32_t length, int interrupt) {
+static uint64_t isochronous_queue(const xhci_endpoint_reference_t *reference, uint64_t buffer_physical, uint32_t length, int interrupt) {
     xhci_slot_t *slot = slot_lookup(reference->controller, reference->slot_id);
     xhci_endpoint_t *endpoint = endpoint_lookup(reference);
     if (!endpoint || slot->disabling || !endpoint->isochronous_handler) return 0;
@@ -1173,4 +1379,11 @@ uint64_t xhci_isochronous_queue(const xhci_endpoint_reference_t *reference, uint
     uint64_t trb_physical = ring_enqueue(&endpoint->ring, buffer_physical, length, control);
     doorbell_ring(reference->controller, reference->slot_id, endpoint_index_of(reference->endpoint_address));
     return trb_physical;
+}
+
+uint64_t xhci_isochronous_queue(const xhci_endpoint_reference_t *reference, uint64_t buffer_physical, uint32_t length, int interrupt) {
+    xhci_lock_acquire();
+    uint64_t result = isochronous_queue(reference, buffer_physical, length, interrupt);
+    xhci_lock_release();
+    return result;
 }

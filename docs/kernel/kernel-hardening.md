@@ -103,6 +103,25 @@ The NT personality only runs small PE tools (Windows games use Wine on the Linux
   must lie inside the file, and the entry point must be a user address, so an image can never map pages into the
   kernel half of its page map.
 
+### Locking
+NT and Mach calls run without the kernel lock (KLOCK-1 stage 11a, [scheduler.md](scheduler.md#removing-the-kernel-lock-klock-1)),
+on every CPU at once. They own no shared state of their own, so they need no new lock:
+- **Per-process state**: the handle table, the PID and the thread are touched only by the process's one thread, and
+  the release hook runs after that thread is gone (the reaper). Nothing shares a handle table: there is no
+  `NtDuplicateObject` and no handle inheritance yet.
+- **No named objects**: there is no object directory, section, event, mutex or Mach port yet. Each one gets its own
+  lock when it is added (a spinlock for a name table without sleeping, a `sleep_lock_t` when it may sleep).
+- **Shared state reached through other subsystems** keeps those locks: `NtCreateFile` walks the path and opens the
+  file under the VFS lock; `NtReadFile` reads a ramfs file under the VFS lock and takes the kernel lock itself only
+  for a file whose operations are not `lock_free` (a disk filesystem, filesystems.md "Locking"); the last reference
+  of an open file is dropped under the kernel lock (`open_file_release`, scheduler.md "Files without the kernel
+  lock"). The console has the serial ring's spinlock and the screen's sleep lock.
+- **Exit** (`process_exit_current`) marks the thread dead and switches away; it never needed the kernel lock. A bad
+  register state on return (SEC-1) still ends the process there.
+
+`OCARINA-NT-RACES-OK` checks it on 4 CPUs: both `wintest` processes open their image file, read 8 bytes and close it 2000
+times at once, check every read against the mapped image, and check that each open reuses the same free slot.
+
 ## Kernel page tables (SEC-3)
 - **Limine base revision 3** (`kernel/hal/platform/limine/limine_requests.c`; `kmain` stops if the bootloader does not honour it):
   no lower-half identity map, and the HHDM covers only usable RAM, bootloader-reclaimable memory, the kernel and
@@ -305,6 +324,7 @@ The VFS asks a policy hook (`vfs_access_control_t` in `kernel/vfs/vfs.h`); the L
   `OCARINA-MACH-SECURITY-OK` (`mactest`): a write from a kernel pointer gets `EFAULT` with the carry flag, BSD call 500
   `ENOSYS`, Mach trap -100 `KERN_INVALID_ARGUMENT`. `OCARINA-FOREIGN-TEARDOWN-OK`: after the last NT or Mach process
   is freed, no page and no heap byte is charged to `MEMORY_TAG_WINDOWS` or `MEMORY_TAG_MACOS`.
+  `OCARINA-NT-RACES-OK` (step 4, 4 CPUs, from both processes): the race loop of [Locking](#locking).
 - `OCARINA-WX-OK` (steps 2 and 3): the page-table self-test above. `OCARINA-RANDOM-KAT-OK` (step 2): the
   ChaCha20/BLAKE2s known-answer test.
 - `OCARINA-ABI-RANDOM-OK` (step 6): 64 KiB from `/dev/urandom` pass a chi-square test (255 degrees of freedom, limit

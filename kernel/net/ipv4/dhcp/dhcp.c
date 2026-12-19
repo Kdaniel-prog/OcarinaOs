@@ -6,7 +6,6 @@
 #include "net/udp/udp.h"
 #include "hal/platform/serial.h"
 #include "vfs/vfs.h"
-#include "sched/kernel_lock.h"
 #include "net/dns/resolver.h"
 #include "net/ip/ip.h"
 #include "mm/heap/heap.h"
@@ -146,11 +145,9 @@ static void write_system_configuration(network_interface_t *interface, const dhc
         used = append_text(text, used, sizeof(text), address);
     }
     used = append_text(text, used, sizeof(text), "\n");
-    kernel_lock_acquire();   // the VFS still needs it (KLOCK-1 stage 6)
     vfs_create("/run/systemd", VFS_TYPE_DIR | 0755, NULL);
     vfs_create(NTP_DIRECTORY, VFS_TYPE_DIR | 0755, NULL);
     network_write_file_atomically(NTP_CONFIGURATION, NTP_CONFIGURATION ".tmp", text, used);
-    kernel_lock_release();
 }
 
 static void cancel_lease_timers(dhcp_client_t *client) {

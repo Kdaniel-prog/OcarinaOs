@@ -41,7 +41,7 @@ static int64_t sys_statfs(uint64_t path_address, uint64_t buffer_address) {
 
 /* Descriptors without a volume (pipes, sockets, eventfd) report the anonymous inode filesystem, as Linux does. */
 static int64_t sys_fstatfs(int64_t fd, uint64_t buffer_address) {
-    open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_current_reference((int)fd);
     if (!file) return -EBADF;
     int64_t reply;
     if (file->vnode) {
@@ -57,7 +57,7 @@ static int64_t sys_fstatfs(int64_t fd, uint64_t buffer_address) {
 
 /* A writable regular file for the calls that change or advise one (Linux fdget plus the S_ISREG test). */
 static open_file_t *regular_file_reference(int64_t fd, int writable, int64_t *error) {
-    open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_current_reference((int)fd);
     *error = 0;
     if (!file) { *error = -EBADF; return NULL; }
     int denied = (file->status_flags & O_PATH) || (writable && (file->status_flags & O_ACCMODE) == O_RDONLY);
@@ -113,7 +113,7 @@ static int64_t sys_fallocate(int64_t fd, uint64_t mode, int64_t offset, int64_t 
 
 /* Advice about caching has no effect here: the page cache is not tuned per file (docs/kernel/memory.md). */
 static int64_t sys_fadvise64(int64_t fd, int64_t offset, int64_t length, uint64_t advice) {
-    open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_current_reference((int)fd);
     if (!file) return -EBADF;
     int result = 0;
     if (file->type == VFS_TYPE_FIFO || !file->vnode) result = -ESPIPE;
@@ -124,7 +124,7 @@ static int64_t sys_fadvise64(int64_t fd, int64_t offset, int64_t length, uint64_
 
 static int64_t sys_readahead(int64_t fd, int64_t offset, uint64_t count) {
     (void)count;
-    open_file_t *file = fd_get_reference(linux_current_process()->files, (int)fd);
+    open_file_t *file = fd_get_current_reference((int)fd);
     if (!file) return -EBADF;
     int result = 0;
     if ((file->status_flags & O_ACCMODE) == O_WRONLY || (file->status_flags & O_PATH)) result = -EBADF;

@@ -108,6 +108,7 @@ static thread_t *foreign_thread_create(process_t *process, const foreign_persona
     if (vmm_map_zeroed_pages(process->pagemap, &stack) < 0) return NULL;
     thread_t *thread = thread_create(process, foreign_userspace_trampoline);
     if (!thread) return NULL;
+    thread->starts_without_kernel_lock = 1;
     thread->user_rip = entry;
     thread->user_rsp = USER_STACK_TOP - FOREIGN_STACK_START_OFFSET;
     return thread;

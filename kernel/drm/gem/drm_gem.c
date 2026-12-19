@@ -227,9 +227,10 @@ int64_t drm_prime_fd_to_handle(drm_file_t *file, void *data) {
     struct drm_prime_handle *arguments = data;
     vnode_t *vnode = drm_file_descriptor_vnode(arguments->fd);
     if (!vnode) return -EBADF;
-    if (vnode->ops != &dma_buf_operations) return -EINVAL;
+    if (vnode->ops != &dma_buf_operations) { vnode_release(vnode); return -EINVAL; }
     gem_object_t *object = (gem_object_t *)vnode->private;
-    gem_object_reference(object);   /* the fd may be closed while the context attach sleeps */
+    gem_object_reference(object);
+    vnode_release(vnode);   /* the fd may be closed while the context attach sleeps */
     int64_t result = drm_handle_create(file, object, &arguments->handle);
     gem_object_release(object);
     return result;

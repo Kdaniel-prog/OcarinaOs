@@ -45,7 +45,7 @@ typedef struct signal_pending {
 } signal_pending_t;
 
 typedef struct signal_handlers {
-    int                     reference_count;
+    int                     reference_count;   /* atomic: CLONE_SIGHAND sharers drop it outside the process lock */
     struct kernel_sigaction actions[LINUX_SIGNAL_COUNT];
 } signal_handlers_t;
 
@@ -60,6 +60,9 @@ typedef struct linux_process {
     int32_t                 process_group;
     int32_t                 session;
     int                     zombie;
+    int                     exit_notified;     /* the zombie's parent was notified: wait4 may collect it (its teardown is over) */
+    int                     reap_pending;      /* claimed by a wait4, or nobody waits and its exiting thread reaps it: wait4 skips it */
+    struct linux_process   *reap_next;         /* on the exiting thread's list of zombies to reap */
     int32_t                 wait_status;       /* encoded like the status word of wait4 */
     int                     exit_signal;       /* sent to the parent on exit, 0 = none */
     int                     group_exiting;
@@ -154,6 +157,7 @@ typedef struct linux_thread {
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
     struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
+    int                   pi_states_closed;        /* handed over at exit: no new PI state names it as owner (Linux FUTEX_STATE_DEAD) */
 } linux_thread_t;
 
 linux_thread_t  *linux_current_thread(void);
@@ -162,6 +166,9 @@ trap_frame_t    *linux_current_frame(void);
 linux_process_t *linux_process_find(int32_t pid);
 /* The same including zombies, which /proc still lists until their parent reaps them. */
 linux_process_t *linux_process_find_any(int32_t pid);
+/* A reference that keeps the process struct past its reap; take it under the process lock while the pointer is valid. */
+void             linux_process_hold(linux_process_t *process);
+void             linux_process_put(linux_process_t *process);
 /* The process with the smallest PID above pid, zombies included; NULL at the end (readdir of /proc). */
 linux_process_t *linux_process_after(int32_t pid);
 linux_thread_t  *linux_thread_find(int32_t tid);
@@ -173,15 +180,23 @@ void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);
 /* PID 1, the reaper of orphans; NULL before it starts. */
 linux_process_t *linux_init_process(void);
-/* Credentials of the thread group leader, or of any live thread; NULL for a zombie (Linux __task_cred). */
+/* Credentials of the thread group leader, or of any live thread; NULL for a zombie (Linux __task_cred). Process lock. */
 const credentials_t *linux_process_credentials(linux_process_t *process);
+/* Installs credentials in thread under the process lock and returns the old pointer, whose reference the caller drops. */
+credentials_t   *linux_thread_credentials_swap(linux_thread_t *thread, credentials_t *credentials);
 /* Linux kill_ok_by_cred: same real or saved UID as the sender, or CAP_KILL. */
 int              linux_may_signal(linux_process_t *target);
 
 /* Process creation and teardown (task.c) */
+/* A new process that inherits from parent (the creator); NULL parent makes the first process. */
 linux_process_t *linux_process_create(linux_process_t *parent);
-/* The thread takes its own reference to credentials. */
-linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials);
+/* Makes a set-up process visible under the process lock; share_parent (CLONE_PARENT) links it to its creator's parent. */
+void             linux_process_publish(linux_process_t *process, int share_parent);
+/* Frees a process nobody can find any more; process_lock_release calls it outside the lock. */
+void             linux_process_destroy(linux_process_t *process);
+/* Takes a credentials reference and the creator's signal mask; NULL also when the creator's process exits or execs. */
+linux_thread_t  *linux_thread_create(linux_process_t *process, const trap_frame_t *frame, credentials_t *credentials,
+                                     const linux_thread_t *creator);
 /* Installs credentials (a new reference) in the calling thread and drops the old ones (Linux commit_creds). */
 void             linux_credentials_commit(credentials_t *credentials);
 /* Drops the reaped reference (wait4, a failed fork); the memory goes once the last thread is freed too. */
@@ -208,8 +223,10 @@ int              signal_fatal_pending(linux_thread_t *thread);
 /* 0, or -EAGAIN when a sigqueue-style real-time signal finds the queue full. */
 int              signal_send_thread(linux_thread_t *thread, int signal, const signal_information_t *information);
 int              signal_send_process(linux_process_t *process, int signal, const signal_information_t *information);
-/* Frees the queued real-time instances (thread or process teardown). */
+/* Frees the queued real-time instances (thread or process teardown, under the process lock or once nobody can reach it). */
 void             signal_pending_clear(signal_pending_t *pending);
+/* Sets the blocked mask of the calling thread; process-wide signals it now blocks go to a thread that takes them. */
+void             signal_mask_set(linux_thread_t *thread, uint64_t mask);
 /* Takes the next pending signal in allowed: the thread's own first, then the process's; 0 when none. */
 int              signal_dequeue(linux_thread_t *thread, uint64_t allowed, signal_information_t *information);
 /* Shutdown fallback: sends signal to every live process, as from the kernel (SI_KERNEL). */
@@ -218,7 +235,7 @@ void             signal_send_all_processes(int signal);
 void             signal_send_group(int32_t group, int signal);
 /* POSIX orphaned process group: no member has a parent in another group of the same session. */
 int              signal_group_orphaned(int32_t group, int32_t session);
-/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session). */
+/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session); process lock. */
 int              linux_process_group_in_session(int32_t group, int32_t session);
 /* CLOSE_RANGE_UNSHARE and unshare(CLONE_FILES): a descriptor table shared with another process becomes a private copy. */
 int              linux_files_unshare(void);
@@ -248,9 +265,9 @@ void             linux_signal_initialize(void);   /* installs the exception hook
 /* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
 void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
-/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list). */
-void             futex_release_pi_states(linux_thread_t *thread);
-void             linux_thread_release_user_memory(linux_thread_t *thread);
+/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list); at exit for good. */
+void             futex_release_pi_states(linux_thread_t *thread, int thread_exits);
+void             linux_thread_release_user_memory(linux_thread_t *thread, int thread_exits);
 
 /* RLIMIT_* defaults of the first process; later ones inherit their parent's (system_syscalls.c). */
 void             linux_resource_limits_default(struct rlimit *limits);

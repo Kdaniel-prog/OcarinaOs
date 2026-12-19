@@ -4,6 +4,8 @@
 #include "mm/heap/heap.h"
 #include "vfs/cache/page_cache.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "vfs/vfs_lock.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define SYMLINK_FOLLOW_MAX      40
@@ -37,6 +39,22 @@ static int string_length(const char *text) {
     return length;
 }
 
+/* ── Operation locks ─────────────────────────────────────────────────── */
+
+int vfs_operation_begin(const vnode_t *vnode) {
+    if (vnode->ops && vnode->ops->lock_free) {
+        vfs_lock_acquire();
+        return 0;
+    }
+    kernel_lock_acquire();
+    return 1;
+}
+
+void vfs_operation_end(int kernel_lock_taken) {
+    if (kernel_lock_taken) kernel_lock_release();
+    else vfs_lock_release();
+}
+
 /* ── Vnode references ────────────────────────────────────────────────── */
 
 void vnode_retain(vnode_t *vnode) { __atomic_add_fetch(&vnode->reference_count, 1, __ATOMIC_RELAXED); }
@@ -44,10 +62,29 @@ void vnode_retain(vnode_t *vnode) { __atomic_add_fetch(&vnode->reference_count, 
 /* A release operation may sleep on its volume lock; the pending flag keeps a second one from starting meanwhile. */
 void vnode_release(vnode_t *vnode) {
     if (!vnode || __atomic_sub_fetch(&vnode->reference_count, 1, __ATOMIC_ACQ_REL)) return;
-    if (!vnode->ops || !vnode->ops->release || (vnode->flags & VNODE_FLAG_RELEASE_PENDING)) return;
-    vnode->flags |= VNODE_FLAG_RELEASE_PENDING;
-    if (vnode->ops->page == page_cache_shared_page) page_cache_write_back(vnode);
-    vnode->ops->release(vnode);
+    if (!vnode->ops || !vnode->ops->release) return;
+    int kernel = vfs_operation_begin(vnode);
+    if (!(vnode->flags & VNODE_FLAG_RELEASE_PENDING)) {
+        vnode->flags |= VNODE_FLAG_RELEASE_PENDING;
+        if (vnode->ops->page == page_cache_shared_page) page_cache_write_back(vnode);
+        vnode->ops->release(vnode);
+    }
+    vfs_operation_end(kernel);
+}
+
+int vnode_writable_mapping_claim(vnode_t *vnode) {
+    int32_t count = __atomic_load_n(&vnode->writable_mappings, __ATOMIC_RELAXED);
+    do {
+        if (count < 0) return 0;
+    } while (!__atomic_compare_exchange_n(&vnode->writable_mappings, &count, count + 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    return 1;
+}
+
+void vnode_writable_mapping_release(vnode_t *vnode) { __atomic_sub_fetch(&vnode->writable_mappings, 1, __ATOMIC_RELEASE); }
+
+int vnode_writable_mappings_deny(vnode_t *vnode) {
+    int32_t none = 0;
+    return __atomic_compare_exchange_n(&vnode->writable_mappings, &none, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 int vnode_release_finish(vnode_t *vnode) {
@@ -83,12 +120,19 @@ static int attributes_settable(const vnode_t *vnode) {
 }
 
 static int attributes_apply(vnode_t *vnode, const vfs_attributes_t *attributes) {
-    if (vnode->ops && vnode->ops->set_attributes) return vnode->ops->set_attributes(vnode, attributes);
+    if (vnode->ops && vnode->ops->set_attributes) {
+        int kernel = vfs_operation_begin(vnode);
+        int result = vnode->ops->set_attributes(vnode, attributes);
+        vfs_operation_end(kernel);
+        return result;
+    }
     if (!attributes_settable(vnode)) return VFS_ERROR_NOT_PERMITTED;
+    vfs_lock_acquire();
     vnode->permissions = (uint16_t)(attributes->permissions & VFS_PERMISSION_BITS);
     vnode->flags |= VNODE_FLAG_MODE_SET;
     vnode->uid = attributes->uid;
     vnode->gid = attributes->gid;
+    vfs_lock_release();
     return 0;
 }
 
@@ -122,7 +166,9 @@ static int lookup_child(dentry_t *parent, const char *name, dentry_t **out) {
         vnode_t *directory = parent->vnode;
         uint32_t generation = dentry_generation();
         vnode_t *vnode = NULL;
+        int kernel = vfs_operation_begin(directory);
         int result = directory->ops->lookup(directory, name, &vnode);
+        vfs_operation_end(kernel);
         if (result < 0 && (result != VFS_ERROR_NOT_FOUND || (directory->flags & (VNODE_FLAG_CASE_INSENSITIVE | VNODE_FLAG_UNCACHED_NAMES)))) return result;
         child = dentry_cache_find(parent, name);
         if (child) {
@@ -157,8 +203,15 @@ static dentry_t *cross_mounts(dentry_t *dentry) {
     return dentry;
 }
 
-/* Walks an absolute path; a non-NULL last_name stops before the last component and copies it there. */
-static int walk(const char *path, int follow_final, dentry_t **out, char *last_name) {
+static int follow(vnode_t *link, dentry_t **target) {
+    int kernel = vfs_operation_begin(link);
+    int result = link->ops->follow(link, target);
+    vfs_operation_end(kernel);
+    return result;
+}
+
+/* Walks an absolute path under the VFS lock; a non-NULL last_name stops before the last component and copies it there. */
+static int walk_locked(const char *path, int follow_final, dentry_t **out, char *last_name) {
     int parent_mode = last_name != NULL;
     if (!root_dentry) return VFS_ERROR_NOT_FOUND;
     if (path[0] != '/') return VFS_ERROR_INVALID;
@@ -213,7 +266,7 @@ static int walk(const char *path, int follow_final, dentry_t **out, char *last_n
 
         if (child->vnode->type == VFS_TYPE_LNK && (!is_last || follow_final) && child->vnode->ops && child->vnode->ops->follow) {
             dentry_t *target_dentry = NULL;
-            result = ++links_followed > SYMLINK_FOLLOW_MAX ? VFS_ERROR_LOOP : child->vnode->ops->follow(child->vnode, &target_dentry);
+            result = ++links_followed > SYMLINK_FOLLOW_MAX ? VFS_ERROR_LOOP : follow(child->vnode, &target_dentry);
             dentry_release(child);
             if (result == 0 && !is_last) { dentry_release(target_dentry); result = VFS_ERROR_NOT_DIRECTORY; }
             if (result < 0) break;
@@ -253,16 +306,26 @@ static int walk(const char *path, int follow_final, dentry_t **out, char *last_n
     return result;
 }
 
+static int walk(const char *path, int follow_final, dentry_t **out, char *last_name) {
+    vfs_lock_acquire();
+    int result = walk_locked(path, follow_final, out, last_name);
+    vfs_lock_release();
+    return result;
+}
+
 int vfs_lookup_dentry(const char *path, int follow_final, dentry_t **out) { return walk(path, follow_final, out, NULL); }
 
 static int lookup_vnode(const char *path, int follow_final, vnode_t **out) {
     dentry_t *dentry;
-    int result = walk(path, follow_final, &dentry, NULL);
-    if (result < 0) return result;
-    vnode_retain(dentry->vnode);
-    *out = dentry->vnode;
-    dentry_release(dentry);
-    return 0;
+    vfs_lock_acquire();
+    int result = walk_locked(path, follow_final, &dentry, NULL);
+    if (result == 0) {
+        vnode_retain(dentry->vnode);
+        *out = dentry->vnode;
+        dentry_release(dentry);
+    }
+    vfs_lock_release();
+    return result;
 }
 
 int vfs_lookup(const char *path, vnode_t **out)           { return lookup_vnode(path, 1, out); }
@@ -274,12 +337,12 @@ static int mount_slot_free(void) {
     return mount_count < VFS_MOUNT_MAX ? mount_count : -1;
 }
 
-int vfs_mount(const char *path, vnode_t *root) {
+static int mount_locked(const char *path, vnode_t *root) {
     int slot = mount_slot_free();
     if (slot < 0) return VFS_ERROR_NO_SPACE;
     dentry_t *covered = NULL;
     if (!(path[0] == '/' && path[1] == '\0')) {
-        int result = walk(path, 1, &covered, NULL);
+        int result = walk_locked(path, 1, &covered, NULL);
         if (result < 0) return result;
         if (covered->vnode->type != VFS_TYPE_DIR) { dentry_release(covered); return VFS_ERROR_NOT_DIRECTORY; }
     }
@@ -301,9 +364,18 @@ int vfs_mount(const char *path, vnode_t *root) {
     return 0;
 }
 
+int vfs_mount(const char *path, vnode_t *root) {
+    vfs_lock_acquire();
+    int result = mount_locked(path, root);
+    vfs_lock_release();
+    return result;
+}
+
 void vfs_mount_describe(vnode_t *root, const char *type, uint32_t magic) {
+    vfs_lock_acquire();
     root->mount->filesystem_type  = type;
     root->mount->filesystem_magic = magic;
+    vfs_lock_release();
 }
 
 static int mount_has_submounts(const mount_t *mount) {
@@ -318,7 +390,9 @@ static int mount_has_submounts(const mount_t *mount) {
 static int mount_remove(mount_t *mount, struct block_device **device) {
     vnode_t *root = mount->root->vnode;
     mount->detached = 1;
+    int kernel = vfs_operation_begin(root);
     int result = root->ops->unmount(root);
+    vfs_operation_end(kernel);
     mount->detached = 0;
     if (result < 0) return result;
     *device = mount->device;
@@ -332,9 +406,9 @@ static int mount_remove(mount_t *mount, struct block_device **device) {
     return 0;
 }
 
-int vfs_unmount(const char *path, struct block_device **device) {
+static int unmount_locked(const char *path, struct block_device **device) {
     dentry_t *dentry;
-    int result = walk(path, 1, &dentry, NULL);
+    int result = walk_locked(path, 1, &dentry, NULL);
     if (result < 0) return result;
     mount_t *mount = dentry->vnode ? dentry->vnode->mount : NULL;
     dentry_release(dentry);
@@ -343,6 +417,13 @@ int vfs_unmount(const char *path, struct block_device **device) {
     dentry_prune_subtree(mount->root);
     if (mount->root->reference_count != 1 || mount_has_submounts(mount)) return VFS_ERROR_BUSY;
     return mount_remove(mount, device);
+}
+
+int vfs_unmount(const char *path, struct block_device **device) {
+    vfs_lock_acquire();
+    int result = unmount_locked(path, device);
+    vfs_lock_release();
+    return result;
 }
 
 int vfs_mount_count(void) { return mount_count; }
@@ -356,25 +437,32 @@ uint32_t vfs_device_number(const vnode_t *vn) {
 int64_t vfs_read(vnode_t *vn, void *buffer, uint64_t offset, uint64_t length) {
     if (vn->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vn->ops || !vn->ops->read) return VFS_ERROR_BAD_FILE;
+    int kernel = vfs_operation_begin(vn);
     int64_t done = vn->ops->read(vn, buffer, offset, length);
     if (done > 0 && vn->ops->page == page_cache_shared_page) page_cache_read_shared(vn, offset, buffer, (uint64_t)done);
+    vfs_operation_end(kernel);
     return done;
 }
 
 int64_t vfs_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
     if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vnode->ops || !vnode->ops->write) return VFS_ERROR_BAD_FILE;
-    if (vnode->seals & (VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE)) return VFS_ERROR_NOT_PERMITTED;
-    if ((vnode->seals & VNODE_SEAL_GROW) && offset + length > vnode->size) return VFS_ERROR_NOT_PERMITTED;
-    int64_t written = vnode->ops->write(vnode, buffer, offset, length);
+    int kernel = vfs_operation_begin(vnode);
+    int64_t written = VFS_ERROR_NOT_PERMITTED;
+    if (!(vnode->seals & (VNODE_SEAL_WRITE | VNODE_SEAL_FUTURE_WRITE)) && (!(vnode->seals & VNODE_SEAL_GROW) || offset + length <= vnode->size))
+        written = vnode->ops->write(vnode, buffer, offset, length);
     if (written > 0 && vnode->ops->read_page == page_cache_read_page) page_cache_write_through(vnode, offset, buffer, (uint64_t)written);
+    vfs_operation_end(kernel);
     return written;
 }
 
 int vfs_readdir(vnode_t *dir, uint64_t *cursor, vfs_directory_entry_t *entry) {
     if (dir->type != VFS_TYPE_DIR) return VFS_ERROR_NOT_DIRECTORY;
     if (!dir->ops || !dir->ops->readdir) return 0;
-    return dir->ops->readdir(dir, cursor, entry);
+    int kernel = vfs_operation_begin(dir);
+    int result = dir->ops->readdir(dir, cursor, entry);
+    vfs_operation_end(kernel);
+    return result;
 }
 
 typedef enum { PARENT_FOR_CREATE, PARENT_FOR_UNLINK, PARENT_FOR_RMDIR, PARENT_FOR_RENAME } parent_purpose_t;
@@ -388,7 +476,7 @@ static const int special_name_errors[][3] = {
 };
 
 static int walk_parent(const char *path, dentry_t **directory, char *name, parent_purpose_t purpose) {
-    int result = walk(path, 1, directory, name);
+    int result = walk_locked(path, 1, directory, name);
     if (result == VFS_ERROR_EXISTS) return special_name_errors[purpose][2];
     if (result < 0) return result;
     int dots = name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])) ? (name[1] ? 2 : 1) : 0;
@@ -445,7 +533,7 @@ static int create_permitted(dentry_t *directory, const char *name) {
     return vfs_permission(parent, VFS_MAY_WRITE | VFS_MAY_EXEC);
 }
 
-int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
+static int create_locked(const char *path, uint32_t mode, dentry_t **out) {
     dentry_t *directory, *child = NULL;
     char name[VFS_NAME_MAX + 1];
     int result = walk_parent(path, &directory, name, PARENT_FOR_CREATE);
@@ -454,7 +542,11 @@ int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
     vnode_t *created = NULL;
     vfs_attributes_t owner = new_node_owner(parent, mode);
     result = create_permitted(directory, name);
-    if (result == 0) result = parent->ops->create(parent, name, (mode & VFS_TYPE_MASK) | owner.permissions, &created);
+    if (result == 0) {
+        int kernel = vfs_operation_begin(parent);
+        result = parent->ops->create(parent, name, (mode & VFS_TYPE_MASK) | owner.permissions, &created);
+        vfs_operation_end(kernel);
+    }
     if (result == 0) {
         drop_cached_child(directory, name);
         child = dentry_allocate(directory, name, created);
@@ -469,7 +561,21 @@ int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
     return result;
 }
 
-int vfs_unlink(const char *path, int remove_directory) {
+int vfs_create(const char *path, uint32_t mode, dentry_t **out) {
+    vfs_lock_acquire();
+    int result = create_locked(path, mode, out);
+    vfs_lock_release();
+    return result;
+}
+
+static int unlink_child(vnode_t *parent, const char *name, int remove_directory) {
+    int kernel = vfs_operation_begin(parent);
+    int result = parent->ops->unlink(parent, name, remove_directory);
+    vfs_operation_end(kernel);
+    return result;
+}
+
+static int unlink_locked(const char *path, int remove_directory) {
     dentry_t *directory, *child;
     char name[VFS_NAME_MAX + 1];
     int result = walk_parent(path, &directory, name, remove_directory ? PARENT_FOR_RMDIR : PARENT_FOR_UNLINK);
@@ -479,7 +585,7 @@ int vfs_unlink(const char *path, int remove_directory) {
     else if ((result = lookup_child(directory, name, &child)) == 0) {
         uint32_t link_count_before = child->vnode->link_count;
         result = may_delete(parent, child->vnode);
-        if (result == 0) result = mount_covering(child->vnode) ? VFS_ERROR_BUSY : parent->ops->unlink(parent, name, remove_directory);
+        if (result == 0) result = mount_covering(child->vnode) ? VFS_ERROR_BUSY : unlink_child(parent, name, remove_directory);
         if (result == 0) {
             dentry_generation_advance();
             if (remove_directory) dentry_prune_children(child);
@@ -493,6 +599,13 @@ int vfs_unlink(const char *path, int remove_directory) {
     return result;
 }
 
+int vfs_unlink(const char *path, int remove_directory) {
+    vfs_lock_acquire();
+    int result = unlink_locked(path, remove_directory);
+    vfs_lock_release();
+    return result;
+}
+
 /* names[0] left old_directory and names[1] appeared in new_directory: the two events share a cookie. */
 static void rename_notify(const vnode_t *moved, vnode_t *old_directory, vnode_t *new_directory, const char *const names[2]) {
     uint32_t cookie = vfs_notify_cookie(), type = vfs_notify_type_flag(moved);
@@ -500,7 +613,14 @@ static void rename_notify(const vnode_t *moved, vnode_t *old_directory, vnode_t 
     vfs_notify_entry(new_directory, VFS_NOTIFY_MOVED_TO | type, names[1], cookie);
 }
 
-int vfs_rename(const char *old_path, const char *new_path) {
+static int rename_entry(vnode_t *old_directory, const char *old_name, vnode_t *new_directory, const char *new_name) {
+    int kernel = vfs_operation_begin(old_directory);
+    int result = old_directory->ops->rename(old_directory, old_name, new_directory, new_name);
+    vfs_operation_end(kernel);
+    return result;
+}
+
+static int rename_locked(const char *old_path, const char *new_path) {
     dentry_t *old_directory, *new_directory = NULL, *source = NULL, *target = NULL;
     char old_name[VFS_NAME_MAX + 1], new_name[VFS_NAME_MAX + 1];
     int result = walk_parent(old_path, &old_directory, old_name, PARENT_FOR_RENAME);
@@ -516,7 +636,7 @@ int vfs_rename(const char *old_path, const char *new_path) {
         if (result == 0) result = rename_directory_permitted(old_directory, source, new_directory);
         if (result == 0 && (mount_covering(source->vnode) || (target && mount_covering(target->vnode)))) result = VFS_ERROR_BUSY;
         uint32_t target_link_count = target ? target->vnode->link_count : 0;
-        if (result == 0) result = old_directory->vnode->ops->rename(old_directory->vnode, old_name, new_directory->vnode, new_name);
+        if (result == 0) result = rename_entry(old_directory->vnode, old_name, new_directory->vnode, new_name);
         if (result == 0) {
             dentry_generation_advance();
             if (target && target->vnode != source->vnode) {
@@ -538,7 +658,22 @@ int vfs_rename(const char *old_path, const char *new_path) {
     return result;
 }
 
-int vfs_symlink(const char *target, const char *path) {
+int vfs_rename(const char *old_path, const char *new_path) {
+    vfs_lock_acquire();
+    int result = rename_locked(old_path, new_path);
+    vfs_lock_release();
+    return result;
+}
+
+static int symlink_entry(vnode_t *parent, const char *name, const char *target) {
+    if (!parent->ops->symlink) return VFS_ERROR_NOT_PERMITTED;
+    int kernel = vfs_operation_begin(parent);
+    int result = parent->ops->symlink(parent, name, target);
+    vfs_operation_end(kernel);
+    return result;
+}
+
+static int symlink_locked(const char *target, const char *path) {
     dentry_t *directory, *link = NULL;
     char name[VFS_NAME_MAX + 1];
     int result = walk_parent(path, &directory, name, PARENT_FOR_CREATE);
@@ -546,7 +681,7 @@ int vfs_symlink(const char *target, const char *path) {
     vnode_t *parent = directory->vnode;
     vfs_attributes_t owner = new_node_owner(parent, VFS_TYPE_LNK | DEFAULT_LINK_PERMISSIONS);
     result = create_permitted(directory, name);
-    if (result == 0) result = parent->ops->symlink ? parent->ops->symlink(parent, name, target) : VFS_ERROR_NOT_PERMITTED;
+    if (result == 0) result = symlink_entry(parent, name, target);
     if (result == 0) {
         drop_cached_child(directory, name);
         if (lookup_child(directory, name, &link) == 0) result = owner_apply(link->vnode, &owner);
@@ -557,44 +692,63 @@ int vfs_symlink(const char *target, const char *path) {
     return result;
 }
 
+int vfs_symlink(const char *target, const char *path) {
+    vfs_lock_acquire();
+    int result = symlink_locked(target, path);
+    vfs_lock_release();
+    return result;
+}
+
 int64_t vfs_readlink(vnode_t *vn, char *buffer, uint64_t size) {
     if (vn->type != VFS_TYPE_LNK) return VFS_ERROR_INVALID;
     if (!vn->ops || !vn->ops->readlink) return VFS_ERROR_INVALID;
-    return vn->ops->readlink(vn, buffer, size);
+    int kernel = vfs_operation_begin(vn);
+    int64_t result = vn->ops->readlink(vn, buffer, size);
+    vfs_operation_end(kernel);
+    return result;
 }
 
 int vfs_truncate(vnode_t *vnode, uint64_t size) {
     if (vnode->type == VFS_TYPE_DIR) return VFS_ERROR_IS_DIRECTORY;
     if (!vnode->ops || !vnode->ops->truncate) return VFS_ERROR_INVALID;
+    int kernel = vfs_operation_begin(vnode);
     uint64_t old_size = vnode->size;
-    if ((size < old_size && (vnode->seals & VNODE_SEAL_SHRINK)) || (size > old_size && (vnode->seals & VNODE_SEAL_GROW)))
-        return VFS_ERROR_NOT_PERMITTED;
-    int result = vnode->ops->truncate(vnode, size);
+    int result = VFS_ERROR_NOT_PERMITTED;
+    if (!(size < old_size && (vnode->seals & VNODE_SEAL_SHRINK)) && !(size > old_size && (vnode->seals & VNODE_SEAL_GROW)))
+        result = vnode->ops->truncate(vnode, size);
     if (result == 0 && size < old_size && vnode->ops->read_page == page_cache_read_page)
         page_cache_invalidate(vnode, size, old_size - size);
+    vfs_operation_end(kernel);
     if (result == 0) vfs_notify_vnode(vnode, VFS_NOTIFY_MODIFY);
     return result;
 }
 
 int vfs_statistics(vnode_t *vnode, vfs_statistics_t *out) {
-    if (vnode->ops && vnode->ops->statistics) return vnode->ops->statistics(vnode, out);
-    return vnode->mount ? VFS_ERROR_NOT_SUPPORTED : ramfs_statistics(vnode, out);
+    if (!vnode->ops || !vnode->ops->statistics) return vnode->mount ? VFS_ERROR_NOT_SUPPORTED : ramfs_statistics(vnode, out);
+    int kernel = vfs_operation_begin(vnode);
+    int result = vnode->ops->statistics(vnode, out);
+    vfs_operation_end(kernel);
+    return result;
 }
 
 int vfs_sync(vnode_t *vn) {
     if (!vn->ops) return 0;
+    int kernel = vfs_operation_begin(vn);
     int result = vn->ops->page == page_cache_shared_page ? page_cache_write_back(vn) : 0;
     int sync_result = vn->ops->sync ? vn->ops->sync(vn) : 0;
+    vfs_operation_end(kernel);
     return result < 0 ? result : sync_result;
 }
 
 int vfs_sync_all(void) {
     int result = page_cache_write_back(NULL);
+    vfs_lock_acquire();
     for (int index = 0; index < mount_count; index++) {
         if (!mount_live(&mount_table[index])) continue;
         int mount_result = vfs_sync(mount_table[index].root->vnode);
         if (mount_result < 0) result = mount_result;
     }
+    vfs_lock_release();
     return result;
 }
 

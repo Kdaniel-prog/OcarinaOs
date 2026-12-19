@@ -65,6 +65,7 @@ uefi_checks=(
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
     "[ACPI] MADT: 4 CPUs|ACPI: MADT lists 4 CPUs"
+    "OCARINA-NT-RACES-OK|NT: two wintest processes open, read and close one file 2000 times at once, without the kernel lock"
     "[APIC] IOAPIC routing active|IOAPIC replaces the 8259 PIC"
     "[TIMER] tickless: no periodic tick on idle CPUs|one-shot LAPIC timer, no periodic tick when idle"
     "[IDLE] states: C1 (ACPI HLT)|idle driver: ACPI C-states, HLT when there is no _CST"
@@ -249,8 +250,20 @@ scheduler_checks=(
     "OCARINA-SCHED-EPOLL-SCALING-OK|epoll_wait without the kernel lock: 4 threads make at least 2.5 times the calls of one"
     "OCARINA-SCHED-UNIX-SCALING-OK|AF_UNIX without the kernel lock: 4 threads make at least 2.5 times the send and recv pairs of one"
     "OCARINA-SCHED-DUP-SCALING-OK|dup and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (Linux: 2)"
+    "OCARINA-SCHED-SIGMASK-SCALING-OK|rt_sigprocmask without the kernel lock: 4 threads make at least 2.5 times the calls of one"
+    "OCARINA-SCHED-CREATE-SCALING-OK|eventfd2 and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (one table lock, as for dup)"
     "OCARINA-SCHED-FILE-RACES-OK|lock-free files: pipe writes of at most PIPE_BUF stay whole, reads race close safely, epoll_wait wakes, AF_UNIX streams, hangups and SCM_RIGHTS work, concurrent dup never shares a descriptor"
     "OCARINA-SCHED-INET-RACES-OK|AF_INET under the network lock: 4 threads keep loopback TCP streams and UDP datagrams intact, a TCP hangup wakes a blocked receiver"
+    "OCARINA-SCHED-VFS-RACES-OK|path calls and ramfs files under the VFS lock: 4 threads create, rename, link and remove files while the cwd flips, two readers of one descriptor get each record once"
+    "OCARINA-SCHED-FILE-CALL-RACES-OK|file and filesystem calls without the kernel lock: 4 threads mkdir, rename, ftruncate, fchmod and rmdir while getdents64 lists and fchdir flips, two readers of one directory descriptor get each entry once, flock never overlaps, inotify watches race file changes, epoll_ctl races epoll_wait and close, timerfd_settime races itself"
+    "OCARINA-SCHED-MEMORY-RACES-OK|memory calls under the address-space lock: 4 threads mmap, mprotect, mremap, madvise and munmap with their data intact while /proc/self/maps is read, F_SEAL_WRITE never next to a writable mapping"
+    "OCARINA-SCHED-SIGNAL-RACES-OK|kill, tgkill, sigqueue and sigaction under the process lock: 4 threads send 8000 real-time signals that are all handled while SIGUSR2 flips between ignored and handled, children stopped, continued and killed from another thread are reaped, ignored SIGCHLD reaps at once"
+    "OCARINA-SCHED-UTS-RACES-OK|uname and sethostname under the process lock: 3 threads never see a torn host name while one thread changes it in its own UTS namespace"
+    "OCARINA-SCHED-CGROUP-RACES-OK|clone(CLONE_THREAD) and thread exit under the cgroup lock: 2 threads start and join 300 threads each while the process moves between two cgroups; the pids counts settle at 0 and both cgroups are removed"
+    "OCARINA-SCHED-PI-RACES-OK|priority-inheritance futexes under the PI lock: 300 threads exit holding a robust PI mutex while 3 threads lock it; every owner death is seen once and the counter stays intact"
+    "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
+    "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
+    "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
@@ -900,6 +913,8 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
 bash tools/test/hardware/system_sleep.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sleep.report" 2>&1 &
+bash tools/test/hardware/usb/usb_audio.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/usb_audio.report" 2>&1 &
+bash tools/test/hardware/usb/webcam.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/webcam.report" 2>&1 &
 if [ "$uefi_variables_available" -eq 1 ]; then
     OCARINA_TEST_SLOT_HELD=1 bash tools/test/system/setup_install_test.sh "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/setup_install.report" 2>&1 &
 fi
@@ -916,6 +931,7 @@ expect_no_crash "$work_directory/uefi.log" "no CPU exception (UEFI)"
 
 echo "== 4. Hardware boot (q35, 4 CPUs, USB, NVMe, AHCI, virtio-blk, virtio-net, RTL8139, e1000e, HD Audio)"
 report_checks "$work_directory/hardware.log" "${hardware_checks[@]}"
+expect_line_count "$work_directory/hardware.log" "OCARINA-NT-RACES-OK" 2 "NT: both wintest processes passed the race loop (4 CPUs)"
 expect_no_crash "$work_directory/hardware.log" "no CPU exception (q35)"
 
 echo "== 5. 3D graphics (virgl on virtio-vga-gl)"
@@ -1158,8 +1174,15 @@ fi
 echo "== 30. System sleep (q35, 4 CPUs: S3 and s2idle woken by the RTC alarm, QMP, a USB key and the power button)"
 cat "$work_directory/sleep.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/sleep.report")))
+echo "== 31. USB audio (QEMU usb-audio UAC1 multi=on, usb-redir UAC2 headset and UAC1 microphone, unplug while streaming)"
+cat "$work_directory/usb_audio.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/usb_audio.report")))
 
-echo "== 31. Setup wizard end to end (every page by keyboard, install onto an empty disk, boot it with the answers; docs/desktop/setup-wizard.md#end-to-end-test)"
+echo "== 32. USB webcams (usb-redir UVC cameras: isochronous, bulk, malformed; V4L2 streaming, unplug while streaming)"
+cat "$work_directory/webcam.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/webcam.report")))
+
+echo "== 33. Setup wizard end to end (every page by keyboard, install onto an empty disk, boot it with the answers; docs/desktop/setup-wizard.md#end-to-end-test)"
 if [ "$uefi_variables_available" -ne 1 ]; then
     echo "  SKIP setup wizard: no $UEFI_CODE or $UEFI_VARIABLES_TEMPLATE"
 else

@@ -72,18 +72,27 @@ static int thread_wake(linux_wait_entry_t *entry) {
     return 1;
 }
 
-/* Entries that need the kernel lock are left to the services thread when the waker does not hold it. */
-void linux_wait_queue_wake(linux_wait_queue_t *queue, int events) {
-    int locked = kernel_lock_held(), deferred = 0;
+typedef enum { WAKE_ALL_ENTRIES, WAKE_UNLOCKED_ENTRIES, WAKE_LOCKED_ENTRIES } wake_selection_t;
+
+/* Wakes the selected entries; returns 1 when WAKE_UNLOCKED_ENTRIES skipped an entry that needs the kernel lock. */
+static int queue_wake(linux_wait_queue_t *queue, int events, wake_selection_t selection) {
+    int skipped = 0;
     uint64_t flags = spinlock_acquire_save(&queue->lock);
     for (linux_wait_entry_t *entry = queue->head, *next; entry; entry = next) {
         next = entry->next;
-        if (entry->needs_kernel_lock && !locked) { deferred = 1; continue; }
+        if (selection == WAKE_UNLOCKED_ENTRIES && entry->needs_kernel_lock) { skipped = 1; continue; }
+        if (selection == WAKE_LOCKED_ENTRIES && !entry->needs_kernel_lock) continue;
         int woke = entry->wake ? entry->wake(entry, events) : thread_wake(entry);
         if (woke && entry->exclusive) break;
     }
     spinlock_release_restore(&queue->lock, flags);
-    if (deferred) linux_wait_queue_wake_deferred(queue, events);
+    return skipped;
+}
+
+/* Entries that need the kernel lock are left to the services thread when the waker does not hold it. */
+void linux_wait_queue_wake(linux_wait_queue_t *queue, int events) {
+    if (kernel_lock_held()) queue_wake(queue, events, WAKE_ALL_ENTRIES);
+    else if (queue_wake(queue, events, WAKE_UNLOCKED_ENTRIES)) linux_wait_queue_wake_deferred(queue, events);
 }
 
 void linux_wait_queue_wake_all(linux_wait_queue_t *queue) { linux_wait_queue_wake(queue, LINUX_WAKE_ALL); }
@@ -110,18 +119,20 @@ int linux_wait_queue_sleep_unless(linux_wait_queue_t *queue, uint64_t deadline_t
     return entry->woken ? WAIT_WOKEN : result;
 }
 
-int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue) {
+int linux_wait_queue_sleep_killable(linux_wait_queue_t *queue, int (*ready)(void *context), void *context) {
     linux_thread_t *self = linux_current_thread();
     linux_wait_entry_t *entry = queue_current_thread(queue);
     __atomic_store_n(&self->sleeping, 1, __ATOMIC_SEQ_CST);
-    if (!signal_fatal_pending(self)) sched_block_current(0);
+    if (!signal_fatal_pending(self) && !ready(context)) sched_block_current(0);
     __atomic_store_n(&self->sleeping, 0, __ATOMIC_RELEASE);
     linux_wait_queue_remove(queue, entry);
     return signal_fatal_pending(self) ? WAIT_INTERRUPTED : WAIT_WOKEN;
 }
 
 static linux_wait_queue_t *deferred_first;
+static linux_wait_queue_t *deferred_running;   /* the queue the services thread wakes now, outside deferred_lock */
 static spinlock_t          deferred_lock = SPINLOCK_INITIALIZER;
+static wait_queue_t        deferred_done = WAIT_QUEUE_INITIALIZER;   /* destroyers of deferred_running */
 
 static void deferred_unlink(linux_wait_queue_t *queue) {
     if (queue->deferred_previous) queue->deferred_previous->deferred_next = queue->deferred_next;
@@ -143,21 +154,38 @@ void linux_wait_queue_wake_deferred(linux_wait_queue_t *queue, int events) {
     kernel_services_request(KERNEL_SERVICE_IO_NOTIFY);
 }
 
+static int deferred_wake_finished(void *queue) { return __atomic_load_n(&deferred_running, __ATOMIC_ACQUIRE) != queue; }
+
+/* A queue the services thread is waking right now is freed only after that wake. */
 void linux_wait_queue_destroy(linux_wait_queue_t *queue) {
+    if (!__atomic_load_n(&queue->deferred_events, __ATOMIC_ACQUIRE) && deferred_wake_finished(queue)) return;   /* no shared lock for the common case */
     uint64_t flags = spinlock_acquire_save(&deferred_lock);
     if (queue->deferred_events) deferred_unlink(queue);
     queue->deferred_events = 0;
     spinlock_release_restore(&deferred_lock, flags);
+    if (!deferred_wake_finished(queue)) wait_queue_wait(&deferred_done, deferred_wake_finished, queue);
 }
 
+static linux_wait_queue_t *deferred_take(int *events) {
+    uint64_t flags = spinlock_acquire_save(&deferred_lock);
+    linux_wait_queue_t *queue = deferred_first;
+    *events = queue ? queue->deferred_events : 0;
+    if (queue) { deferred_unlink(queue); queue->deferred_events = 0; }
+    __atomic_store_n(&deferred_running, queue, __ATOMIC_RELEASE);
+    spinlock_release_restore(&deferred_lock, flags);
+    return queue;
+}
+
+/* Runs without the kernel lock; entries that need it (io_uring poll hooks) are woken in a second pass under it. */
 void linux_wait_run_deferred(void) {
-    for (;;) {
-        uint64_t flags = spinlock_acquire_save(&deferred_lock);
-        linux_wait_queue_t *queue = deferred_first;
-        int events = queue ? queue->deferred_events : 0;
-        if (queue) { deferred_unlink(queue); queue->deferred_events = 0; }
-        spinlock_release_restore(&deferred_lock, flags);
-        if (!queue) return;
-        linux_wait_queue_wake(queue, events);
+    int events;
+    for (linux_wait_queue_t *queue; (queue = deferred_take(&events)); ) {
+        if (queue_wake(queue, events, WAKE_UNLOCKED_ENTRIES)) {
+            kernel_lock_acquire();
+            queue_wake(queue, events, WAKE_LOCKED_ENTRIES);
+            kernel_lock_release();
+        }
+        __atomic_store_n(&deferred_running, NULL, __ATOMIC_RELEASE);
+        wait_queue_wake_all(&deferred_done);
     }
 }

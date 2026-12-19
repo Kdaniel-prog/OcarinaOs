@@ -135,7 +135,7 @@ move; popups are dismissed at once). `distribution/userspace/wayland_test/` is t
 libwayland-client window that must get a configure, a frame callback, keyboard focus and the keymap.
 
 Setup wizard ([setup-wizard.md](setup-wizard.md)): all 14 pages, every answer saved and applied, the install through
-`ocarina-install`; `make test` step 2 checks the first page change and step 31 walks every page, installs and boots the
+`ocarina-install`; `make test` step 2 checks the first page change and step 33 walks every page, installs and boots the
 result ([backlog.md](../backlog.md), UI-1).
 
 The kernel has `signalfd` (libwayland's `wl_event_loop_add_signal`) and memfd seals, which the keymap memfd uses

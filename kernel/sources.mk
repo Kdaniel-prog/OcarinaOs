@@ -23,6 +23,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/input/ps2/mouse.c \
             kernel/drivers/usb/host/xhci.c \
             kernel/drivers/usb/usb.c \
+            kernel/drivers/usb/usb_descriptors.c \
             kernel/drivers/usb/usb_bus.c \
             kernel/drivers/usb/hid/usb_hid.c \
             kernel/drivers/usb/usb_hub.c \
@@ -70,11 +71,17 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/bluetooth/bluetooth.c \
             kernel/drivers/network/network_driver.c \
             kernel/drivers/audio/alsa/sound_card.c \
+            kernel/drivers/audio/alsa/sound_format.c \
             kernel/drivers/audio/alsa/sound_pcm.c \
             kernel/drivers/audio/alsa/sound_control.c \
             kernel/drivers/audio/alsa/sound_timer.c \
             kernel/drivers/audio/virtio/virtio_sound.c \
             kernel/drivers/audio/hda/hda.c kernel/drivers/audio/hda/hda_route.c \
+            kernel/drivers/audio/usb/usb_audio.c kernel/drivers/audio/usb/usb_audio_descriptors.c \
+            kernel/drivers/audio/usb/usb_audio_mixer.c kernel/drivers/audio/usb/usb_audio_stream.c \
+            kernel/drivers/camera/uvc/uvc.c kernel/drivers/camera/uvc/uvc_descriptors.c \
+            kernel/drivers/camera/uvc/uvc_format.c kernel/drivers/camera/uvc/uvc_stream.c \
+            kernel/drivers/camera/video4linux/video_device.c kernel/drivers/camera/video4linux/video_queue.c \
             kernel/drivers/storage/ata/ata.c \
             kernel/drivers/storage/ahci/ahci.c \
             kernel/drivers/storage/nvme/nvme.c \
@@ -83,6 +90,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
             kernel/lib/checksum/crc32.c \
+            kernel/lib/locks/recursive_lock.c \
             kernel/lib/text/format.c \
             kernel/lib/data_structures/id_table.c \
             kernel/lib/data_structures/range_allocator.c \
@@ -159,6 +167,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/linux/system/log/kmsg.c \
             kernel/compatibility/linux/system/reboot/reboot_syscalls.c \
             kernel/compatibility/linux/process/task.c \
+            kernel/compatibility/linux/process/process_lock.c \
             kernel/compatibility/linux/system/time/time.c \
             kernel/compatibility/linux/vdso/vdso.c \
             kernel/compatibility/linux/process/scheduler_syscalls.c \
@@ -168,6 +177,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/windows/handle.c \
             kernel/compatibility/windows/nt_syscall.c \
             kernel/vfs/vfs.c \
+            kernel/vfs/vfs_lock.c \
             kernel/vfs/cache/dentry.c \
             kernel/vfs/notify.c \
             kernel/vfs/pseudo_filesystems/ramfs/ramfs.c \
