@@ -122,9 +122,16 @@ void          linux_compatibility_descriptor_install(int descriptor, void *linux
 void         *linux_compatibility_descriptor_file(int descriptor);
 /* A Linux wait queue a file polls on woke: events (EPOLL*) reach the pollers of its descriptors. */
 void          linux_compatibility_poll_wake(void *wrapper, unsigned int events);
-/* devtmpfs: a /dev node ("dri/card0") of a Linux character device; 0 or a negative errno. */
-int           linux_compatibility_device_node_create(const char *name, unsigned int major, unsigned int minor);
-void          linux_compatibility_device_node_remove(const char *name);
+/* devtmpfs and sysfs for one Linux character device (docs: "Files and device nodes"). */
+typedef struct {
+    const char  *path;         /* below /dev: "dri/card0" */
+    const char  *class_name;   /* its Linux class ("drm") for /sys/class and /sys/dev/char, NULL = none */
+    unsigned int major, minor;
+    int          pci_index;    /* the PCI function it sits on, its sysfs parent; -1 = none */
+} linux_compatibility_device_node_t;
+/* The node's handle for linux_compatibility_device_node_remove, NULL when /dev/<path> could not be made. */
+void         *linux_compatibility_device_node_create(const linux_compatibility_device_node_t *node);
+void          linux_compatibility_device_node_remove(void *handle);
 /* Implemented by the shim (file.c, mapping.c), called by the bridge; files are struct file pointers. */
 int           linux_compatibility_character_open(unsigned int major, unsigned int minor, unsigned int flags, void **opened);
 unsigned int  linux_compatibility_file_poll(void *file);

@@ -60,7 +60,9 @@ Linux DRM is reached through files, so the shim implements the part of the Linux
 OcarinaOs objects (`kernel_bridge_files.c`):
 - **Character devices.** `register_chrdev` regions live in an xarray by major (dynamic majors as in
   `fs/char_dev.c`). `device_add` of a device with a `devt` creates its node through the bridge, named by the class's
-  or type's `devnode` (`dri/card0`), as devtmpfs does. Opening the node opens a Linux `struct file` with the region's
+  or type's `devnode` (`dri/card0`), as devtmpfs does. A device with a class also becomes a class device of the
+  OcarinaOs driver model below the PCI function it sits on (`/sys/class/drm/card0`, `/sys/dev/char/226:0`), so
+  libdrm's `drmGetDevices2` finds Linux's cards the way it finds `kernel/drm`'s. Opening the node opens a Linux `struct file` with the region's
   operations (`chrdev_open`), and the bridge wraps it in a vnode.
 - **Pseudo files.** `kern_mount`, `alloc_file_pseudo`, `anon_inode_getfile` (one shared inode) and `dentry_open`
   build `struct file`s with Linux's own reference counting (`file_ref`); the last `fput` runs the driver's `release`,
@@ -566,5 +568,5 @@ framebuffer.
 - Linux code runs on one CPU at a time (the Linux lock; SHIM-SMP lifts it), even on an SMP machine.
 - `unmap_mapping_range` forgets recorded frames, but PTEs already in a process stay until it unmaps them.
 - The direct map stays write-back under write-combined or uncached pages (see "Write-combining").
-- sysfs attributes and class files are accepted and dropped, so libdrm finds no `/sys/class/drm` entry of Linux's card.
+- sysfs attributes and class files are accepted and dropped; only class devices with a device number appear in `/sys`.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

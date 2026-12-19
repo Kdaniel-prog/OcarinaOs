@@ -10,10 +10,14 @@
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/process/credentials/credentials.h"
 #include "compatibility/linux/linux_uapi.h"
+#include "device/device.h"
+#include "hal/bus/pci.h"
+#include "hal/platform/serial.h"
 
 #define DRM_MAJOR         226
 #define DRM_RENDER_MINOR  128
 #define DEVICE_PATH_MAX   64
+#define CLASS_NAME_LENGTH 16
 #define MAPPING_PAGE_BYTES 4096ULL
 
 /* Implemented by the shim (file.c, mapping.c); weak, because the default kernel links the bridge without the shim. */
@@ -276,24 +280,85 @@ static void node_access_set(vnode_t *node, uint32_t major, uint32_t minor) {
     else if (major == DRM_MAJOR) ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);
 }
 
-int linux_compatibility_device_node_create(const char *name, unsigned int major, unsigned int minor) {
-    vnode_t *device_directory;
-    if (vfs_lookup("/dev", &device_directory) != 0) return -ENOENT;
-    const char *leaf = name;
-    vnode_t *directory = node_directory(device_directory, name, &leaf, 1);
-    vnode_t *node = directory ? ramfs_create_node(directory, leaf, VFS_TYPE_CHR, &character_node_operations, NULL) : NULL;
-    vnode_release(device_directory);
-    if (!node) return -ENOMEM;
-    node->represented_device = vfs_device_encode(major, minor);
-    node_access_set(node, major, minor);
-    return 0;
+/* A Linux class as the driver model sees it; few exist (drm, sound...), so a list is enough. */
+typedef struct linux_device_class {
+    device_class_t             class;
+    struct linux_device_class *next;
+    char                       name[CLASS_NAME_LENGTH];
+    char                       node_directory[CLASS_NAME_LENGTH];
+} linux_device_class_t;
+
+/* One Linux device node: its /dev path and, with a class, its sysfs device (libdrm walks /sys/dev/char to the PCI device). */
+typedef struct {
+    device_t device;
+    char     path[DEVICE_PATH_MAX];
+} linux_device_node_t;
+
+static linux_device_class_t *device_classes;
+
+static void text_copy(char *destination, const char *source, uint64_t length, uint64_t size) {
+    length = length < size - 1 ? length : size - 1;
+    memory_copy(destination, source, length);
+    destination[length] = 0;
 }
 
-void linux_compatibility_device_node_remove(const char *name) {
+/* Called from Linux device_add, which the Linux lock serializes, so the list needs no lock of its own. */
+static const device_class_t *device_class_find(const char *name, const char *path, const char *leaf) {
+    for (linux_device_class_t *class = device_classes; class; class = class->next)
+        if (text_equal(class->name, name)) return &class->class;
+    linux_device_class_t *class = heap_allocate(sizeof(*class), MEMORY_TAG_LINUX_COMPATIBILITY);
+    if (!class) return NULL;
+    memory_set(class, 0, sizeof(*class));
+    text_copy(class->name, name, string_length(name), sizeof(class->name));
+    class->class.name = class->name;
+    if (leaf != path) {
+        text_copy(class->node_directory, path, (uint64_t)(leaf - path - 1), sizeof(class->node_directory));
+        class->class.node_directory = class->node_directory;
+    }
+    class->next = device_classes;
+    device_classes = class;
+    return &class->class;
+}
+
+static void device_node_release(device_t *device) { kfree(device); }
+
+static void sysfs_device_add(linux_device_node_t *node, const linux_compatibility_device_node_t *description, const char *leaf) {
+    const pci_device_t *pci = description->pci_index >= 0 ? pci_device_at(description->pci_index) : NULL;
+    node->device.class = description->class_name ? device_class_find(description->class_name, description->path, leaf) : NULL;
+    if (!node->device.class) return;
+    text_copy(node->device.name, leaf, string_length(leaf), sizeof(node->device.name));
+    node->device.parent = pci ? pci->driver_model_device : NULL;
+    node->device.device_number = vfs_device_encode(description->major, description->minor);
+    node->device.release = device_node_release;
+    if (!device_add(&node->device)) serial_puts("[linux] a device node has no sysfs entry\n");
+}
+
+void *linux_compatibility_device_node_create(const linux_compatibility_device_node_t *description) {
     vnode_t *device_directory;
-    if (vfs_lookup("/dev", &device_directory) != 0) return;
-    const char *leaf = name;
-    vnode_t *directory = node_directory(device_directory, name, &leaf, 0);
-    if (directory) ramfs_remove(directory, leaf);
+    linux_device_node_t *node = heap_allocate(sizeof(*node), MEMORY_TAG_LINUX_COMPATIBILITY);
+    if (!node || vfs_lookup("/dev", &device_directory) != 0) { kfree(node); return NULL; }
+    memory_set(node, 0, sizeof(*node));
+    text_copy(node->path, description->path, string_length(description->path), sizeof(node->path));
+    const char *leaf = node->path;
+    vnode_t *directory = node_directory(device_directory, node->path, &leaf, 1);
+    vnode_t *file = directory ? ramfs_create_node(directory, leaf, VFS_TYPE_CHR, &character_node_operations, NULL) : NULL;
     vnode_release(device_directory);
+    if (!file) { kfree(node); return NULL; }
+    file->represented_device = vfs_device_encode(description->major, description->minor);
+    node_access_set(file, description->major, description->minor);
+    sysfs_device_add(node, description, leaf);
+    return node;
+}
+
+void linux_compatibility_device_node_remove(void *handle) {
+    linux_device_node_t *node = handle;
+    vnode_t *device_directory;
+    if (vfs_lookup("/dev", &device_directory) == 0) {
+        const char *leaf = node->path;
+        vnode_t *directory = node_directory(device_directory, node->path, &leaf, 0);
+        if (directory) ramfs_remove(directory, leaf);
+        vnode_release(device_directory);
+    }
+    if (node->device.registered) device_remove(&node->device);
+    else kfree(node);
 }

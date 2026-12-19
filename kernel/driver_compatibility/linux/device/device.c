@@ -13,6 +13,7 @@
 #include <linux/kdev_t.h>
 #include <linux/component.h>
 #include <linux/fwnode.h>
+#include <linux/pci.h>
 
 struct bus_private {
     const struct bus_type *bus;
@@ -25,6 +26,7 @@ struct bus_private {
 struct device_private {
     struct list_head bus_entry;
     struct device   *device;
+    void            *node;        /* its /dev node and sysfs entry (linux_compatibility_device_node_create) */
 };
 
 struct driver_private {
@@ -147,21 +149,36 @@ static char *device_node_name(const struct device *dev)
     return name;
 }
 
-/* devtmpfs: a device with a device number gets its node in /dev. */
+/* The PCI function below which dev sits (its sysfs parent), -1 for none. */
+static int device_pci_index(const struct device *dev)
+{
+    for (const struct device *ancestor = dev->parent; ancestor; ancestor = ancestor->parent)
+        if (dev_is_pci(ancestor))
+            return linux_compatibility_pci_device_index(to_pci_dev(ancestor));
+    return -1;
+}
+
+/* devtmpfs: a device with a device number gets its node in /dev, and its class entry in sysfs. */
 static void device_node_create(struct device *dev)
 {
     char *name = MAJOR(dev->devt) ? device_node_name(dev) : NULL;
-    if (name && linux_compatibility_device_node_create(name, MAJOR(dev->devt), MINOR(dev->devt)))
+    if (!name)
+        return;
+    const linux_compatibility_device_node_t node = {
+        .path = name, .class_name = dev->class ? dev->class->name : NULL,
+        .major = MAJOR(dev->devt), .minor = MINOR(dev->devt), .pci_index = device_pci_index(dev),
+    };
+    dev->p->node = linux_compatibility_device_node_create(&node);
+    if (!dev->p->node)
         printk(KERN_WARNING "%s: no /dev/%s node\n", dev_name(dev), name);
     kfree(name);
 }
 
 static void device_node_remove(struct device *dev)
 {
-    char *name = MAJOR(dev->devt) ? device_node_name(dev) : NULL;
-    if (name)
-        linux_compatibility_device_node_remove(name);
-    kfree(name);
+    if (dev->p->node)
+        linux_compatibility_device_node_remove(dev->p->node);
+    dev->p->node = NULL;
 }
 
 int device_add(struct device *dev)
