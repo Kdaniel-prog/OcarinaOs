@@ -24,6 +24,7 @@ typedef struct file_operations {
 
 typedef struct open_file {
     int                      reference_count;
+    int                      locks_owned;    /* atomic: set before its first flock or OFD lock; its last release drops them */
     const file_operations_t *operations;
     uint32_t                 status_flags;   /* O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH ... */
     uint32_t                 type;           /* VFS_TYPE_* reported by fstat */

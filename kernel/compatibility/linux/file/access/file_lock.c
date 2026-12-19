@@ -42,7 +42,6 @@ typedef struct posix_waiter {
 /* Guards the table, every context and the wait-for graph (docs/kernel/scheduler.md, "Lock order"); never held across a user copy. */
 static sleep_lock_t    lock_table_lock = SLEEP_LOCK_INITIALIZER;
 static lock_context_t *lock_table[LOCK_TABLE_BUCKETS];
-static uint32_t        context_count;   /* atomic: a last close skips the table lock while no file has locks */
 static posix_waiter_t *posix_waiters;
 
 /* Pipes and sockets have no vnode: the object both ends share stands in for the inode. */
@@ -71,7 +70,6 @@ static lock_context_t *context_find_or_create(const void *inode) {
     lock_context_t **bucket = bucket_of(inode);
     context->next = *bucket;
     *bucket = context;
-    __atomic_add_fetch(&context_count, 1, __ATOMIC_RELEASE);
     return context;
 }
 
@@ -81,7 +79,6 @@ static void context_release_if_unused(lock_context_t *context) {
     while (*link != context) link = &(*link)->next;
     *link = context->next;
     kfree(context);
-    __atomic_sub_fetch(&context_count, 1, __ATOMIC_RELEASE);
 }
 
 static void context_wake(lock_context_t *context) {
@@ -350,6 +347,7 @@ static int64_t record_lock_control(open_file_t *file, fd_table_t *table, const r
     }
     if (!access_allows(file, request.type)) return -EBADF;
     if (!description_lock) __atomic_store_n(&table->posix_locks_used, 1, __ATOMIC_SEQ_CST);
+    else if (request.type != F_UNLCK) __atomic_store_n(&file->locks_owned, 1, __ATOMIC_RELAXED);
     result = range_lock_set(inode_of(file), &request, command == F_SETLKW || command == F_OFD_SETLKW,
                             !description_lock);
     /* A close() during the wait dropped the process's locks; as on Linux, this one goes too. */
@@ -420,6 +418,7 @@ int64_t file_lock_flock(open_file_t *file, int operation) {
     file_lock_t request = {
         .owner = file, .pid = linux_pid(linux_current_process()), .type = type, .start = 0, .end = OFFSET_MAX,
     };
+    if (type != F_UNLCK) __atomic_store_n(&file->locks_owned, 1, __ATOMIC_RELAXED);
     return flock_set(inode_of(file), &request, !(operation & LOCK_NB));
 }
 
@@ -433,9 +432,9 @@ void file_lock_release_process_locks(open_file_t *file, fd_table_t *table) {
     sleep_lock_release(&lock_table_lock);
 }
 
-/* A file's own locks were placed while it was referenced, so they happen before its last release reads the count. */
+/* A file's own locks were placed while it was referenced, so they happen before its last release reads the flag. */
 void file_lock_release_description_locks(open_file_t *file) {
-    if (!__atomic_load_n(&context_count, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&file->locks_owned, __ATOMIC_RELAXED)) return;
     sleep_lock_acquire(&lock_table_lock);
     lock_context_t *context = context_find(inode_of(file));
     int removed = context && remove_owner_locks(&context->range_locks, file);

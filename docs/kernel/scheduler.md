@@ -133,7 +133,9 @@ Rules for a lock-free call:
   and files on a `lock_free` filesystem or driver (ramfs, memfd, `/dev/shm`, evdev; the driver's `close` runs under its
   operation lock). Every other file drops its last reference under the kernel lock (Linux `refcount_dec_and_lock`) and
   is torn down there. The teardown's record locks (the file-lock table lock) and epoll interests (each instance's mutex
-  and the interest-list spinlock) have their own locks. A descriptor table's last reference is still dropped under the
+  and the interest-list spinlock) have their own locks; the table lock is taken only for a description that ever
+  held a flock or OFD lock (`locks_owned`), so a lock file held elsewhere does not serialize every last close.
+  A descriptor table's last reference is still dropped under the
   kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
   sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection).

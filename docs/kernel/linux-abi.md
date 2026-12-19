@@ -547,7 +547,7 @@ Code: `kernel/compatibility/linux/file/access/file_lock.c`. `fcntl` record locks
   runs without the kernel lock ([scheduler.md](scheduler.md#lock-order)). No user memory is copied under it.
 - **Owners:** POSIX locks belong to the process's fd table (Linux `current->files`) and are dropped by any close of a
   descriptor on that inode and at exit. OFD and flock locks belong to the open file description and are dropped at
-  its last close. Ranges merge and split; records are allocated before anything changes, so a failure (`ENOLCK`)
+  its last close, which looks at the table only if the description ever took one (`locks_owned`). Ranges merge and split; records are allocated before anything changes, so a failure (`ENOLCK`)
   leaves the old locks intact.
 - **Waiting:** `F_SETLKW`, `F_OFD_SETLKW` and blocking `flock` sleep on the inode's queue and are woken by unlock,
   close or exit (no polling). A sleeper drops the table lock while it sleeps: it counts itself in the context, which
