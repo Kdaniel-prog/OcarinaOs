@@ -50,6 +50,23 @@ void linux_compatibility_vmemmap_reserve(void) {
     vmm_get_pte(kernel_pagemap, VMEMMAP_BASE, 1);
 }
 
+static wait_queue_t drivers_ready_queue = WAIT_QUEUE_INITIALIZER;
+static uint32_t drivers_ready;
+
+static int drivers_ready_condition(void *context) {
+    (void)context;
+    return (int)__atomic_load_n(&drivers_ready, __ATOMIC_ACQUIRE);
+}
+
+void linux_compatibility_drivers_ready(void) {
+    __atomic_store_n(&drivers_ready, 1, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&drivers_ready_queue);
+}
+
+void linux_compatibility_wait_for_drivers(void) {
+    wait_queue_wait(&drivers_ready_queue, drivers_ready_condition, NULL);
+}
+
 unsigned long linux_compatibility_vmemmap_backing_pages(void) {
     return vmemmap_backing_pages;
 }

@@ -56,9 +56,10 @@ write-combined, uncached and DMA-coherent pools, evicted and swapped them`). Wha
 - `shmem_writeout` fails: shim shmem pages have no swap device, so TTM's backup copies stay in RAM (they do leave the
   GPU's pool, which is what `ttm_bo_shrink` needs). Swapping them out to zram is open.
 
-What is still open for GPU-1: Mesa virgl and Venus on Linux's driver (virgl, blob resources, `/sys` nodes of the
-card for libdrm's device discovery, syncobj and fence file descriptors under load), the driver-generic overlay and
-cursor checks in `drm_test`, then the default switch and the deletion of `kernel/drm` ([backlog](../backlog.md)).
+Unmodified Mesa renders on Linux's `virtio_gpu` (smoke step 13 on the graphics ISO): libdrm finds the card through
+its `/sys` class devices, virgl draws the OpenGL ES triangle, and Venus draws the Vulkan one with blob resources
+mapped from the host-visible region. What is still open for GPU-1 is the default switch
+and the deletion of `kernel/drm` ([backlog](../backlog.md)).
 
 ### Files and device nodes
 Linux DRM is reached through files, so the shim implements the part of the Linux VFS it needs
@@ -213,9 +214,11 @@ OcarinaOs objects (`kernel_bridge_files.c`):
   3. runs the boot self-tests (see "Self-tests");
   4. sets up the one network namespace (`init_net`);
   5. builds `struct pci_dev`s for the delegated PCI devices;
-  6. runs the initcalls in level order, 0 to 7.
+  6. runs the initcalls in level order, 0 to 7, and then wakes the kernel thread that starts init
+     (`linux_compatibility_wait_for_drivers` in `kmain`'s `userspace_start`), so, as on Linux, init and its services
+     find the device nodes of the built-in drivers (`/dev/dri/card0` and `renderD128`) already there.
 - On the Linux-compat ISO the initcalls are: cfg80211 (registers nl80211), mac80211, `mac80211_hwsim` (two radios),
-  the DRM core (its class and debugfs root), virtio-pci, virtio-rng, `virtio_gpu` and
+  the DRM core (its class and debugfs root), virtio-pci, virtio-rng, `virtio_gpu`, `bochs` and
   the Wi-Fi PCI drivers.
 - `driver_register` and `device_add` match drivers to devices through the bus `match` and `probe` callbacks, as the
   Linux driver core does. On a match the shim logs `<bus> <device>: bound to driver <name>`.

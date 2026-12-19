@@ -225,6 +225,24 @@ static void userspace_launch(void) {
     if (result < 0) kernel_panic("cannot start init: error %d", -result);
 }
 
+/* Linux's built-in drivers probe before init runs, so init finds their device nodes (docs/drivers/linux-driver-compatibility.md). */
+static void userspace_launch_thread(void) {
+    linux_compatibility_wait_for_drivers();
+    userspace_launch();
+    thread_exit();
+}
+
+static void userspace_start(void) {
+    if (!linux_compatibility_initialize || boot_parameters.linux_drivers_disabled) {
+        userspace_launch();
+        return;
+    }
+    process_t *process = process_create(PERSONALITY_KERNEL);
+    thread_t *thread = process ? thread_create(process, userspace_launch_thread) : NULL;
+    if (!thread) kernel_panic("cannot create the thread that starts init");
+    sched_add_thread(thread);
+}
+
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
 void __attribute__((no_stack_protector)) kmain(void) {
     serial_init();
@@ -370,7 +388,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     stack_self_test_start();
     gpu_self_test_start();
 
-    userspace_launch();
+    userspace_start();
     kernel_services_start();
     reclaim_initialize();
     linux_memory_reclaim_initialize();

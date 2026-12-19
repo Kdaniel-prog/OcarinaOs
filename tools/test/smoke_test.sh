@@ -426,6 +426,16 @@ mesa_venus_checks=(
     "[vulkan-test] device: Virtio-GPU Venus|Vulkan: Mesa Venus finds the virtio-gpu device"
     "[vulkan-test] triangle rendered and read back correctly|Vulkan: triangle drawn through Venus, pixel read back"
 )
+linux_mesa_gl_checks=(
+    "[drm] features: +virgl|Linux virtio_gpu: host 3D (virgl) negotiated"
+    "GL_RENDERER: virgl|OpenGL ES on Linux virtio_gpu: libdrm finds the card through /sys, Mesa picks virgl"
+    "[gles-test] triangle rendered and read back correctly|OpenGL ES on Linux virtio_gpu: triangle drawn on the host GPU, pixel read back"
+)
+linux_mesa_venus_checks=(
+    "+resource_blob +host_visible|Linux virtio_gpu: blob resources in the host-visible region"
+    "[vulkan-test] device: Virtio-GPU Venus|Vulkan on Linux virtio_gpu: Mesa Venus finds the device"
+    "[vulkan-test] triangle rendered and read back correctly|Vulkan on Linux virtio_gpu: triangle drawn through Venus, pixel read back"
+)
 stack_checks=(
     "[EXCEPTION] stack protector: kernel stack corrupted|stack protector: a corrupted canary is caught"
     "[EXCEPTION] kernel stack overflow|guard page: a kernel stack overflow is reported instead of a triple fault"
@@ -878,13 +888,21 @@ fi
 if [ "$venus_available" -eq 1 ]; then
     mesa_gpu_device=$VENUS_DEVICE
     write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}" "${mesa_venus_checks[@]}"
+    write_expected_lines "$work_directory/linux_mesa.expected" "${linux_mesa_gl_checks[@]}" "${linux_mesa_venus_checks[@]}"
 else
     mesa_gpu_device=virtio-vga-gl,hostmem=256M
     write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}"
+    write_expected_lines "$work_directory/linux_mesa.expected" "${linux_mesa_gl_checks[@]}"
 fi
 if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina-test.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
+        -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
+fi
+if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && [ "$linux_compatibility_available" -eq 1 ]; then
+    EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/linux_mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_mesa.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -cdrom third_party/linux/build/ocarina-linux-graphics.iso -m 2G -vga none \
+        -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
 fi
 echo "OCARINA-WINE-HELLO-OK" >"$work_directory/wine.expected"
@@ -1039,6 +1057,11 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && grep -qF "[Oc
         echo "  SKIP Venus: host QEMU cannot run -device $VENUS_DEVICE (needs QEMU 9.2+ and virglrenderer with Venus and its render server, see docs/testing.md)"
     fi
     expect_no_crash "$work_directory/mesa.log" "no CPU exception (Mesa)"
+    if [ "$linux_compatibility_available" -eq 1 ]; then
+        report_checks "$work_directory/linux_mesa.log" "${linux_mesa_gl_checks[@]}"
+        if [ "$venus_available" -eq 1 ]; then report_checks "$work_directory/linux_mesa.log" "${linux_mesa_venus_checks[@]}"; fi
+        expect_no_crash "$work_directory/linux_mesa.log" "no CPU exception or panic (Mesa on Linux virtio_gpu)"
+    fi
 elif [ "$mesa_disk_ready" -ne 1 ]; then
     report FAIL "Mesa test disk (see tools/test/graphics/make_mesa_disk.sh)"
     tail -5 "$work_directory/mesa_disk.log"

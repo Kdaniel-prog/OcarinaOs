@@ -33,6 +33,8 @@ unsigned long linux_compatibility_shrink(unsigned long target);
 /* Block, frame and DMA allocations also map the vmemmap pages that cover them; the array reserves its virtual range at boot. */
 unsigned long linux_compatibility_vmemmap_base(void);
 unsigned long linux_compatibility_vmemmap_backing_pages(void);
+/* The initcalls are done (or never ran): linux_compatibility_wait_for_drivers returns. */
+void          linux_compatibility_drivers_ready(void);
 /* Pages currently owned by the Linux page API (boot self-test leak check). */
 unsigned long linux_compatibility_frame_pages(void);
 void          linux_compatibility_pages_free(void *address, unsigned long page_count);

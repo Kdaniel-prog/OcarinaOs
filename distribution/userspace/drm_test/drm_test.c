@@ -39,8 +39,6 @@
 #define PLANE_LIST_SIZE           48      /* three planes for each of up to 16 outputs */
 #define MICROSECONDS_PER_SECOND   1000000
 #define COMMAND_LINE_SIZE         512
-#define CARD_WAIT_STEPS           100     /* 100 x 100 ms for Linux's DRM to register card0 (ocarina.drm=linux) */
-#define CARD_WAIT_MILLISECONDS    100
 #define FRAME_MICROSECONDS_MINIMUM 16000  /* every advertised mode refreshes at 60 Hz: 16.67 ms */
 #define FRAME_MICROSECONDS_MAXIMUM 17400
 #define TIMED_FRAMES              3
@@ -968,19 +966,8 @@ static int linux_graphics(void) {
     return text_contains(command_line, "ocarina.drm=linux");
 }
 
-/* Linux's DRM registers card0 from its own init thread, which may finish after this program starts. */
-static int card_open(void) {
-    int card = (int)sys_open("/dev/dri/card0", O_RDWR);
-    int wait = card < 0 && linux_graphics();
-    for (int step = 0; wait && card < 0 && step < CARD_WAIT_STEPS; step++) {
-        sys_poll(NULL, 0, CARD_WAIT_MILLISECONDS);
-        card = (int)sys_open("/dev/dri/card0", O_RDWR);
-    }
-    return card;
-}
-
 void drm_test_main(void) {
-    int card = card_open();
+    int card = (int)sys_open("/dev/dri/card0", O_RDWR);
     if (card < 0) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;

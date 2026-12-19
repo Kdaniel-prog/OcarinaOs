@@ -42,6 +42,7 @@ static void initcalls_run(void *argument)
     radix_tree_init();
     if (!linux_compatibility_workqueues_initialize() || !linux_compatibility_event_thread_start()) {
         printk(KERN_ERR "driver compatibility layer: out of memory, Linux drivers stay off\n");
+        linux_compatibility_drivers_ready();
         return;
     }
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_workqueue_self_test()
@@ -61,6 +62,7 @@ static void initcalls_run(void *argument)
                 printk(KERN_WARNING "initcall %ps returned %d\n", *call, error);
         }
     }
+    linux_compatibility_drivers_ready();
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_address_self_test()
            ? "GEM lifetime, GPUVM ranges and execution locks" : "FAILED: GEM or GPUVM");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_memory_self_test()
@@ -76,6 +78,8 @@ void linux_compatibility_initialize(void)
 {
     linux_compatibility_processor_initialize();
     linux_compatibility_memory_initialize();
-    if (!linux_compatibility_task_start(initcalls_run, NULL, "linux-init"))
+    if (!linux_compatibility_task_start(initcalls_run, NULL, "linux-init")) {
         printk(KERN_ERR "driver compatibility layer: cannot start the linux-init thread\n");
+        linux_compatibility_drivers_ready();
+    }
 }
