@@ -23,7 +23,7 @@ static uint64_t total_pages(void) { return pmm_total_pages() + swap_total_pages(
 static wait_queue_t victim_wait = WAIT_QUEUE_INITIALIZER;
 
 /* Linux oom_badness: resident, swapped and page-table pages, moved by oom_score_adj per mille of RAM + swap; 0 = never.
-   Under the process lock, which keeps the address space (linux_process_address_space_swap). */
+   Under the process lock, which keeps the address space attached (execve and exit swap it under it). */
 static uint64_t badness(linux_process_t *process, address_space_usage_t *usage) {
     if (!process->address_space || process->zombie || process->oom_score_adjust == OOM_SCORE_ADJUST_MINIMUM) return 0;
     address_space_usage(process->address_space, usage);

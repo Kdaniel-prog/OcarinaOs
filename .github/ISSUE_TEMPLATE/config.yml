@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/Kdaniel-prog/OcarinaOs/security/advisories/new
+    about: Report vulnerabilities privately, never in a public issue.
+  - name: Questions and ideas to discuss
+    url: https://github.com/Kdaniel-prog/OcarinaOs/discussions
+    about: Ask questions and talk about ideas in Discussions.

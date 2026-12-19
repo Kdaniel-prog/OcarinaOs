@@ -110,7 +110,14 @@ grows with demand (up to free RAM) and costs nothing it does not use. Slab pages
   instead of 31 in the 128-byte class). `vnode_t` and `open_file_t` are exactly 64 bytes, so the 64-byte class already packs them.
 - **Partial list.** Each cache keeps a doubly linked list of slabs that have a free slot, and at most **one** fully
   free slab; a second empty slab goes straight back to the PMM. Idle cost: at most one spare page per cache.
-- **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock; counters are atomic.
+- **Per-CPU caches** (Linux SLUB's per-CPU freelists). Each CPU keeps up to 8 free slots of every size class in a
+  page made at its first allocation. `kmalloc` and `kfree` of a size class take and return slots there with interrupts
+  off and no lock, so an alloc/free pair on one CPU touches no shared cache line. An empty cache takes 4 slots from the
+  slabs, and a full one gives its oldest 4 back, each under one cache-lock hold. Slots in a CPU cache keep their
+  free tag, so a double free is still caught: the tag byte is swapped atomically. The byte counters per tag are per
+  CPU and summed by `heap_tag_bytes`. Idle cost: one page per CPU plus at most 8 slots per class, which may keep that
+  many slabs from going back to the PMM. Dedicated caches (`SLAB_CACHE`) stay on their lock.
+- **Locking.** One spinlock per cache (`spinlock_acquire_save`), taken before the PMM lock.
 - Network packets do not use the heap: drivers receive into their DMA rings and the stack works on static frames.
 - **No fixed object pools** for AF_UNIX sockets (endpoint from the 1008-byte class + a one-page receive ring, on a list
   for path lookup) and `/dev/shm` objects: they are allocated per object. NT handle tables are per process, allocated
@@ -176,12 +183,12 @@ current), a metadata buffer cache, readahead and a writeback thread.
   holds 4 batches or more only file pages are taken (Linux `cache_trim_mode`).
 - **cgroup hook:** the memory controller charges in `page_allocate_reclaiming` and scopes the scanner to a cgroup's
   processes ([Memory cgroups](#memory-cgroups)).
-- **Locking (KLOCK-1 stage 8):** reclaim never takes the kernel lock; the reclaim thread drops it when it starts.
+- **Locking (KLOCK-1 stage 8):** reclaim never takes the kernel lock; the reclaim thread starts without it (`kernel_thread_start_lock_free`).
   Several direct reclaimers and the thread scan at once. The scanner walks the processes by ascending PID from an
   atomic cursor (`linux_process_after`); each step takes the process lock (after the cgroup lock for a cgroup's
   reclaim, which reads `process->cgroup`), takes a reference to the next address space in scope
   (`linux_process_address_space_hold`) and drops both locks before it scans the space with a try-lock. execve and exit
-  replace `process->address_space` under the process lock (`linux_process_address_space_swap`), and the space's
+  replace `process->address_space` under the process lock (`address_space_swap` in execve, `address_space_detach` at exit), and the space's
   reference count is atomic, so a scanned space outlives its process until the walk lets it go. The page cache has its
   spinlock; write-back takes each file's filesystem lock itself (`vfs_operation_begin`). An allocation may reclaim
   under an address-space, VFS or volume lock, so reclaim may take only the locks ranked after those (scheduler.md,

@@ -22,6 +22,7 @@ Review and update this folder after every task.
 | [drivers/graphics.md](drivers/graphics.md) | VirtIO-GPU 2D/virgl 3D, `/dev/dri` DRM ABI coverage, Mesa plan, limits |
 | [drivers/gpu-testing.md](drivers/gpu-testing.md) | GPU test suite: QEMU profiles, synthetic devices, VFIO passthrough (RX 9070 steps), bare-metal test, AMD/NVIDIA/Intel compatibility matrix |
 | [drivers/linux-driver-compatibility.md](drivers/linux-driver-compatibility.md) | Linux driver compatibility layer (H7): shim architecture, API mapping, virtio-rng proof, DRM/Wi-Fi stage tickets, licensing |
+| [security/permissions.md](security/permissions.md) | App permissions: app identity, Allow/Ask/Never per app, kernel and compositor enforcement, prompts, games and launchers |
 | [kernel/memory.md](kernel/memory.md) | Physical allocator, kernel heap, accounting tags, `/proc/meminfo`, heap debugging, leak test |
 | [kernel/kernel-hardening.md](kernel/kernel-hardening.md) | Kernel hardening: user-memory copy helpers and exception table, register-state checks, SMEP/SMAP/UMIP, their tests |
 | [kernel/init.md](kernel/init.md) | `/sbin/init` (PID 1): service files, restart policy, boot splash progress, shutdown; reparenting, subreapers, PID 1 protection, `reboot(2)` |

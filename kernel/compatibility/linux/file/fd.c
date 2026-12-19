@@ -27,7 +27,7 @@ open_file_t *open_file_create(const file_operations_t *operations, uint32_t stat
 
 void open_file_retain(open_file_t *file) { __atomic_add_fetch(&file->reference_count, 1, __ATOMIC_RELAXED); }
 
-/* Drops a reference unless it is the last (Linux refcount_dec_and_lock): the last one goes only under the kernel lock. */
+/* Drops a reference unless it is the last (Linux refcount_dec_and_lock): the last one goes under the kernel lock. */
 static int reference_drop_unless_last(int *reference_count) {
     int count = __atomic_load_n(reference_count, __ATOMIC_RELAXED);
     while (count > 1)
@@ -35,17 +35,24 @@ static int reference_drop_unless_last(int *reference_count) {
     return 0;
 }
 
-/* The teardown runs under the kernel lock: locks, epoll and most drivers still need it. */
+/* File locks and epoll interests have their own locks; the release operation chooses whether the kernel lock is needed. */
+static void open_file_destroy(open_file_t *file) {
+    file_lock_release_description_locks(file);
+    if (__atomic_load_n(&file->epoll_interests, __ATOMIC_ACQUIRE)) epoll_forget_file(file);
+    if (file->operations && file->operations->release) file->operations->release(file);
+    kfree(file->anonymous_name);
+    kfree(file);
+}
+
+/* Every lookup holds a reference (fd_get_reference), so nothing finds a file whose count reached 0 (docs/kernel/scheduler.md). */
 void open_file_release(open_file_t *file) {
+    if (file->operations && file->operations->release_lock_free) {
+        if (__atomic_sub_fetch(&file->reference_count, 1, __ATOMIC_ACQ_REL) == 0) open_file_destroy(file);
+        return;
+    }
     if (reference_drop_unless_last(&file->reference_count)) return;
     kernel_lock_acquire();
-    if (__atomic_sub_fetch(&file->reference_count, 1, __ATOMIC_ACQ_REL) == 0) {
-        file_lock_release_description_locks(file);
-        if (file->epoll_interests) epoll_forget_file(file);
-        if (file->operations && file->operations->release) file->operations->release(file);
-        kfree(file->anonymous_name);
-        kfree(file);
-    }
+    if (__atomic_sub_fetch(&file->reference_count, 1, __ATOMIC_ACQ_REL) == 0) open_file_destroy(file);
     kernel_lock_release();
 }
 
@@ -156,9 +163,16 @@ static int64_t vnode_file_ioctl(open_file_t *file, uint64_t request, uint64_t ar
     return (vn->ops && vn->ops->ioctl) ? vn->ops->ioctl(vn, request, argument) : -ENOTTY;
 }
 
+/* The driver's close runs under its operation lock, like its open (a lock_free driver's release holds no kernel lock). */
+static void vnode_file_close(vnode_t *vnode, open_file_t *file) {
+    int kernel = vfs_operation_begin(vnode);
+    vnode->ops->close(vnode, file);
+    vfs_operation_end(kernel);
+}
+
 void vnode_file_release(open_file_t *file) {
     vnode_t *vnode = file->vnode;
-    if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode->ops->close(vnode, file);
+    if (vnode->ops && vnode->ops->close && !(file->status_flags & O_PATH)) vnode_file_close(vnode, file);
     if (!(file->status_flags & O_PATH)) file_notify(file, (file->status_flags & O_ACCMODE) == O_RDONLY ? VFS_NOTIFY_CLOSE_NOWRITE : VFS_NOTIFY_CLOSE_WRITE);
     dentry_release(file->dentry);
     vnode_release(vnode);
@@ -171,7 +185,7 @@ static const file_operations_t vnode_file_operations = {
 
 static const file_operations_t lock_free_vnode_file_operations = {
     .read = locked_vnode_file_read, .write = locked_vnode_file_write, .poll = vnode_file_poll,
-    .ioctl = vnode_file_ioctl, .release = vnode_file_release, .lock_free = 1,
+    .ioctl = vnode_file_ioctl, .release = vnode_file_release, .lock_free = 1, .release_lock_free = 1,
 };
 
 /* New open file description on vnode; the driver's open runs here and its error goes back to the caller. */
@@ -227,11 +241,7 @@ int open_file_path(const open_file_t *file, char *buffer, uint64_t size) {
 /* Every close drops the process's POSIX locks on that inode; the fence pairs with F_SETLK's check that fd is open. */
 static void descriptor_release(fd_table_t *table, open_file_t *file) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&table->posix_locks_used, __ATOMIC_SEQ_CST)) {
-        kernel_lock_acquire();
-        file_lock_release_process_locks(file, table);
-        kernel_lock_release();
-    }
+    if (__atomic_load_n(&table->posix_locks_used, __ATOMIC_SEQ_CST)) file_lock_release_process_locks(file, table);
     open_file_release(file);
 }
 
@@ -361,6 +371,13 @@ int fd_next_open(const fd_table_t *table, int fd) {
     return -1;
 }
 
+int fd_next_open_locked(fd_table_t *table, int fd) {
+    uint64_t flags = spinlock_acquire_save(&table->lock);
+    int next = fd_next_open(table, fd);
+    spinlock_release_restore(&table->lock, flags);
+    return next;
+}
+
 /* Lowest free descriptor >= minimum (Linux find_next_fd): full_words skips 64 full bitmap words per test. */
 static uint64_t next_free(const fd_table_t *table, uint64_t minimum) {
     uint32_t words = words_for(table->capacity), word = (uint32_t)(minimum / BITS_PER_WORD);
@@ -477,11 +494,6 @@ int fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exe
     spinlock_release_restore(&table->lock, flags);
     if (previous) descriptor_release(table, previous);
     return fd;
-}
-
-open_file_t *fd_get(fd_table_t *table, int fd) {
-    if (!table || fd < 0 || (uint32_t)fd >= table->capacity) return NULL;
-    return table->files[fd];
 }
 
 open_file_t *fd_get_reference(fd_table_t *table, int fd) {

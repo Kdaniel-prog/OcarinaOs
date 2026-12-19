@@ -6,6 +6,7 @@
 #include "elf_loader.h"
 #include "hal/cpu/gdt.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
 #include "mm/physical/pmm.h"
 #include <stddef.h>
@@ -275,6 +276,16 @@ static int exec_build(exec_plan_t *plan, vnode_t *file, const char *const *envp)
     return plan->stack_pointer < 0 ? (int)plan->stack_pointer : 0;
 }
 
+/* The new space is private to this call and file reads take their filesystem's own lock, so the build may run on
+   every CPU at once; dropping the kernel lock here is no different from the build's own sleeps on disk I/O. */
+static int exec_build_without_kernel_lock(exec_plan_t *plan, vnode_t *file, const char *const *envp) {
+    int held = kernel_lock_held();
+    if (held) kernel_lock_release();
+    int result = exec_build(plan, file, envp);
+    if (held) kernel_lock_acquire();
+    return result;
+}
+
 static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_pointer) {
     memory_set(frame, 0, sizeof(*frame));
     frame->rip    = entry;
@@ -284,11 +295,22 @@ static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_poin
     frame->ss     = GDT_USER_SS | 3;
 }
 
+/* Under the process lock: other processes read the pointer and the peak under it (wait4, prlimit). */
+static address_space_t *address_space_swap(linux_process_t *process, const exec_plan_t *plan) {
+    process_lock_acquire();
+    address_space_t *old_space = process->address_space;
+    if (old_space) accounting_space_detached(process, old_space);
+    process->address_space = plan->space;
+    process->process->pagemap = plan->pagemap;
+    process_lock_release();
+    return old_space;
+}
+
 /* Point of no return: the old image is discarded and nothing can fail any more. */
 static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame_t *frame) {
     int is_current = process == linux_current_process();
     if (is_current) {
-        linux_thread_release_user_memory(linux_current_thread());
+        linux_thread_release_user_memory(linux_current_thread(), 0);
         linux_credentials_commit(plan->credentials.credentials);
     }
     io_uring_task_cancel(process);
@@ -296,18 +318,14 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
     plan->space->brk_start = plan->space->brk_end = plan->image.main.image_end + plan->space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
-    address_space_t *old_space = linux_process_address_space_swap(process, plan->space);
+    address_space_t *old_space = address_space_swap(process, plan);
     linux_process_apply_memory_limits(process);
-    process->process->pagemap = plan->pagemap;
     if (is_current) {
         vmm_switch_pagemap(plan->pagemap);
         release_fpu_and_tls();
         linux_current_thread()->alternate_stack.ss_flags = SS_DISABLE;
     }
-    if (old_space) {
-        accounting_space_detached(process, old_space);
-        address_space_release(old_space);
-    }
+    if (old_space) address_space_release(old_space);
     frame_reset(frame, plan->image.entry, (uint64_t)plan->stack_pointer);
     process->executed = 1;
     string_copy(process->executable_path, plan->request->path, VFS_PATH_MAX);
@@ -337,7 +355,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
                                           &plan.credentials);
     plan.execution_domain = process->execution_domain &
                             (plan.credentials.clear_personality ? ~(uint32_t)PER_CLEAR_ON_SETID : ~0U);
-    if (result == 0) result = exec_build(&plan, file, envp);
+    if (result == 0) result = exec_build_without_kernel_lock(&plan, file, envp);
     vnode_release(file);
     if (result == 0 && is_current) result = stop_other_threads(process);
     if (result < 0) return exec_fail(&plan, result);

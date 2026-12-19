@@ -344,8 +344,7 @@ static uint64_t dirty_pages_take(vnode_t *vnode, dirty_page_t *pages) {
     return taken;
 }
 
-/* Writes one page, never past the end of the file, under the filesystem's lock (recursive when the caller holds it);
-   like Linux, a failed page is reported once and not retried. */
+/* Writes one page, never past the end of the file, under its vnode's operation lock (sync may hold none); a failed page is reported once, as on Linux. */
 static int dirty_page_write(const dirty_page_t *page) {
     int kernel = vfs_operation_begin(page->vnode);
     uint64_t position = page->page_index * PAGE_SIZE, size = page->vnode->size;

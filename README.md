@@ -101,6 +101,10 @@ make test         # run every boot scenario
 
 Build on Ubuntu 24.04 or WSL2; the package list is in [CLAUDE.md](CLAUDE.md#build--test-wsl2-ubuntu-from-windows-via-wslexe).
 
+## Contributing
+
+Bug reports, hardware reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
+
 ## Learn more
 
 [Architecture](docs/architecture.md) · [Hardware](docs/hardware.md) · [Roadmap](docs/roadmap.md) · [Security](SECURITY.md) · [All docs](docs/README.md) · [Credits](CREDITS.md)

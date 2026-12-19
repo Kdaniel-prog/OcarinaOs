@@ -22,7 +22,7 @@ static const char *const event_names[MEMORY_EVENT_COUNT] = { "low", "high", "max
 
 static id_table_t   owners = ID_TABLE_INITIALIZER(1);   /* owner id -> cgroup, for the frames and swap slots charged to it */
 static spinlock_t   owners_lock = SPINLOCK_INITIALIZER;
-static cgroup_t    *dying_list;                         /* removed cgroups that still have charges; touched under the kernel lock */
+static cgroup_t    *dying_list;                         /* removed cgroups that still have charges; under the cgroup lock */
 static uint32_t     protected_cgroups;                  /* cgroups with memory.min or memory.low set */
 static wait_queue_t throttle_wait = WAIT_QUEUE_INITIALIZER;
 
@@ -327,13 +327,16 @@ void cgroup_memory_removed(cgroup_t *cgroup) {
     dying_list = cgroup;
 }
 
+/* The services thread; cgroup_memory_removed adds to the list under the same cgroup lock. */
 void cgroup_memory_dying_release(void) {
+    cgroup_lock_acquire();
     for (cgroup_t **link = &dying_list; *link; ) {
         cgroup_t *cgroup = *link;
         if (__atomic_load_n(&cgroup->memory.own_charges, __ATOMIC_SEQ_CST)) { link = &cgroup->memory.dying_next; continue; }
         *link = cgroup->memory.dying_next;
         cgroup_put(cgroup);
     }
+    cgroup_lock_release();
 }
 
 void cgroup_memory_initialize(void) {

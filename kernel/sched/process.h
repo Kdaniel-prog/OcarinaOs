@@ -92,6 +92,7 @@ typedef struct thread {
     timer_event_t   sleep_timer;          // deadline of sched_block_current
     uint32_t        kernel_lock_depth;
     struct thread  *kernel_lock_next;
+    uint8_t         starts_without_kernel_lock; // user threads: sched_thread_start skips the kernel lock
     uint8_t         fpu_state[THREAD_FPU_STATE_SIZE] __attribute__((aligned(16)));   // FXSAVE area
 } thread_t;
 

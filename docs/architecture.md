@@ -166,7 +166,7 @@ Opening a downloaded app must never invoke that installer. The proposed app flow
    security boundary. A direct device open must respect the same decision as a desktop request.
 4. Match the [per-app settings preview](design/settings-privacy-app-mockup.png). Ask on first use,
    offer one-time access, remember Allow or Never per user, app and resource, and show recent use.
-   Revocation must stop active capture. Reset returns the app to Ask.
+   Revocation must stop active capture. Reset returns the app to Ask. Full design: [security/permissions.md](security/permissions.md).
 
 Acceptance test for the first GUI release: install a Linux app and a Windows app, launch each from
 Start, allow camera use once in one and deny it in the other. Check the denial from a child process,

@@ -60,7 +60,8 @@ typedef struct linux_process {
     int32_t                 process_group;
     int32_t                 session;
     int                     zombie;
-    int                     reap_pending;      /* nobody waits for the zombie: its exiting thread reaps it, so wait4 skips it */
+    int                     exit_notified;     /* the zombie's parent was notified: wait4 may collect it (its teardown is over) */
+    int                     reap_pending;      /* claimed by a wait4, or nobody waits and its exiting thread reaps it: wait4 skips it */
     struct linux_process   *reap_next;         /* on the exiting thread's list of zombies to reap */
     int32_t                 wait_status;       /* encoded like the status word of wait4 */
     int                     exit_signal;       /* sent to the parent on exit, 0 = none */
@@ -80,7 +81,7 @@ typedef struct linux_process {
     int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
     int                     executed;          /* called execve since fork: setpgid from the parent fails (Linux !PF_FORKNOEXEC) */
     uint32_t                exit_uid;          /* real UID of the last thread, for the parent's SIGCHLD and waitid */
-    address_space_t        *address_space;   /* swapped under the process lock (linux_process_address_space_swap) */
+    address_space_t        *address_space;   /* replaced under the process lock (execve, exit) */
     fd_table_t             *files;
     spinlock_t              files_lock;        /* keeps files stable for lock-free descriptor lookups (unshare swaps it) */
     struct io_uring_task   *io_uring_task;     /* io_uring requests it submitted; NULL until the first */
@@ -156,6 +157,7 @@ typedef struct linux_thread {
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
     struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
+    int                   pi_states_closed;        /* handed over at exit: no new PI state names it as owner (Linux FUTEX_STATE_DEAD) */
 } linux_thread_t;
 
 linux_thread_t  *linux_current_thread(void);
@@ -175,8 +177,6 @@ linux_process_t *linux_process_table(void);
 uint64_t         linux_processes_created(void);
 /* The address space of a live process with a reference (address_space_release drops it), else NULL. Process lock. */
 address_space_t *linux_process_address_space_hold(linux_process_t *process);
-/* execve and exit swap the address space here, so another process's reclaim or OOM walk can hold it safely. */
-address_space_t *linux_process_address_space_swap(linux_process_t *process, address_space_t *space);
 /* Hands the memory limits (RLIMIT_STACK, DATA, AS, MEMLOCK) of process to its address space. */
 void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);
@@ -190,9 +190,10 @@ credentials_t   *linux_thread_credentials_swap(linux_thread_t *thread, credentia
 int              linux_may_signal(linux_process_t *target);
 
 /* Process creation and teardown (task.c) */
+/* A new process that inherits from parent (the creator); NULL parent makes the first process. */
 linux_process_t *linux_process_create(linux_process_t *parent);
-/* Makes a set-up process visible: PID lookup, the process table and its parent's children (all under the process lock). */
-void             linux_process_publish(linux_process_t *process);
+/* Makes a set-up process visible under the process lock; share_parent (CLONE_PARENT) links it to its creator's parent. */
+void             linux_process_publish(linux_process_t *process, int share_parent);
 /* Frees a process nobody can find any more; process_lock_release calls it outside the lock. */
 void             linux_process_destroy(linux_process_t *process);
 /* Takes a credentials reference and the creator's signal mask; NULL also when the creator's process exits or execs. */
@@ -236,7 +237,7 @@ void             signal_send_all_processes(int signal);
 void             signal_send_group(int32_t group, int signal);
 /* POSIX orphaned process group: no member has a parent in another group of the same session. */
 int              signal_group_orphaned(int32_t group, int32_t session);
-/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session). */
+/* Some live process of the session is in the group (the terminal foreground group and setpgid must stay inside the session); process lock. */
 int              linux_process_group_in_session(int32_t group, int32_t session);
 /* CLOSE_RANGE_UNSHARE and unshare(CLONE_FILES): a descriptor table shared with another process becomes a private copy. */
 int              linux_files_unshare(void);
@@ -266,9 +267,9 @@ void             linux_signal_initialize(void);   /* installs the exception hook
 /* Futex helpers used by thread exit and exec (futex.c) */
 int              futex_wake_address(uint64_t user_address, int count);
 void             futex_release_robust_list(linux_thread_t *thread, int32_t tid);
-/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list). */
-void             futex_release_pi_states(linux_thread_t *thread);
-void             linux_thread_release_user_memory(linux_thread_t *thread);
+/* Hands every contended PI word the thread owns to its first waiter (Linux exit_pi_state_list); at exit for good. */
+void             futex_release_pi_states(linux_thread_t *thread, int thread_exits);
+void             linux_thread_release_user_memory(linux_thread_t *thread, int thread_exits);
 
 /* RLIMIT_* defaults of the first process; later ones inherit their parent's (system_syscalls.c). */
 void             linux_resource_limits_default(struct rlimit *limits);

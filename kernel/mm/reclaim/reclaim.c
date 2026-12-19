@@ -3,7 +3,6 @@
 #include "mm/physical/pmm.h"
 #include "vfs/cache/page_cache.h"
 #include "sched/sched.h"
-#include "sched/kernel_lock.h"
 #include "hal/platform/serial.h"
 #include "core/kernel_services.h"
 #include "pressure.h"
@@ -109,7 +108,6 @@ static int reclaim_needed(void *context) {
 /* Sleeps until an allocation finds free memory below low, then reclaims up to high (Linux kswapd). Like direct reclaim
    it runs without the kernel lock (docs/kernel/memory.md, "Reclaim"). */
 static void reclaim_thread(void) {
-    kernel_lock_release_all();
     for (;;) {
         wait_queue_wait(&reclaim_wait, reclaim_needed, NULL);
         uint64_t freed = 0;
@@ -176,5 +174,5 @@ void reclaim_initialize(void) {
     serial_puts(" kB, high ");
     serial_put_decimal(watermark_high * KILOBYTES_PER_PAGE);
     serial_puts(" kB\n");
-    kernel_thread_start(reclaim_thread);
+    kernel_thread_start_lock_free(reclaim_thread);
 }

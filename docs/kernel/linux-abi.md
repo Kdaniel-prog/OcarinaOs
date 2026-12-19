@@ -73,6 +73,11 @@ address-space limit is `USER_SPACE_END = 0x7FFFFFFFF000` and `MAP_FIXED` below 6
 [kernel-hardening.md](kernel-hardening.md).
 
 ## Threads and processes
+Process creation, exit and wait run without the kernel lock, the address-space copy of a new process included; `execve`
+still takes it, except while it builds the new address space ([scheduler.md](scheduler.md#lock-free-system-calls)). A new process inherits its group, session, limits and
+controlling terminal from the calling process; with `CLONE_PARENT` only its parent link goes to the caller's parent,
+read in the same hold of the process lock that publishes it.
+
 `clone` with `CLONE_VM` shares the address space. Without it, the child gets a copy (`address_space_clone`): private
 pages become **copy-on-write** (both PTEs read-only with the `PTE_COPY_ON_WRITE` software bit and one more page
 reference), shared mappings stay shared. The first write fault copies the page, or just makes it writable again when
@@ -101,8 +106,15 @@ its value, `ETIMEDOUT` at the absolute `CLOCK_MONOTONIC` or `CLOCK_REALTIME` dea
   sleeping (Linux `futex_get_value_locked`); a fault there is resolved with the locks dropped and the call runs again.
 - A woken waiter's `bucket` pointer is cleared last, after `sched_wake`; `futex_waiter_unqueue` waits on the bucket
   lock while it is set, so the woken thread cannot return and exit while the waker still uses it (Linux `wake_q`).
-- A wake or requeue that meets a priority-inheritance waiter returns `-EINVAL`, as on Linux. The priority-inheritance
-  commands still take the kernel lock, which guards their `futex_pi_state_t` lists.
+- A wake or requeue that meets a priority-inheritance waiter returns `-EINVAL`, as on Linux.
+- The priority-inheritance commands run under the **PI lock** (one sleeping mutex in `futex_priority_inheritance.c`).
+  It guards every `futex_pi_state_t`, the owners' `pi_states` lists, and PI waiters leaving their bucket: a PI waiter
+  sleeps without it and takes it again before it unqueues, so a waiter that `UNLOCK_PI` picked stays queued until the
+  hand-off. Bucket lists are still read under the bucket spinlock, since plain waiters change them at any time.
+- An owner is looked up by TID under the process lock. The exit hand-over (`futex_release_pi_states`) marks the
+  thread `pi_states_closed` in the same PI-lock hold, so a locker either attaches before it (and is handed the word)
+  or finds the owner gone: then it reads the word again and retries if the robust-list exit changed it, else returns
+  `ESRCH` (Linux `handle_exit_race`; glibc asserts on `ESRCH` for a robust mutex, so this order matters).
 
 **Priority-inheritance futexes** (glibc `PTHREAD_PRIO_INHERIT` mutexes, PipeWire). The word holds the owner's TID,
 `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`, as on Linux. A contended word gets a `futex_pi_state_t` (Linux
@@ -292,7 +304,9 @@ than one; an identical event at the end of the queue is merged; the queue overfl
 `IN_ONLYDIR`, `IN_DONT_FOLLOW`, `IN_MASK_ADD`, `IN_MASK_CREATE` (`EEXIST`) and `IN_ONESHOT`; descriptors count up and wrap
 (adding a vnode the same instance already watches changes the mask and returns the same descriptor); `IN_IGNORED` follows
 `inotify_rm_watch`, `IN_ONESHOT` and a deleted object. Limits: 8192 watches per instance (`ENOSPC`), 1024 instances
-(`EMFILE`). Watches are kept in an AVL tree by descriptor. No fanotify.
+(`EMFILE`). Watches are kept in an AVL tree by descriptor. No fanotify. The watches and the queue live under the VFS
+lock, the instance count is atomic, and the calls and the instance file run without the kernel lock (the calls hold the
+instance's file by a reference, so a `close` in another thread cannot free it under them).
 Test: `OCARINA-ABI-INOTIFY-OK` (argument errors, directory and file events with names and rename cookies, the flags,
 `FIONREAD`, overflow, on `/tmp` (ramfs), `/mnt/sda` (ext4) and `/mnt/sdb` (FAT)) and `OCARINA-ABI-CGROUP-INOTIFY-OK`.
 
@@ -410,9 +424,14 @@ timeouts still count in 10 ms ticks.
   limited to 4 levels and loops give `ELOOP`. Locking (Linux `ep->mtx` and `ep->lock`): a sleeping mutex per instance
   serializes `epoll_ctl`, scans and polls of the epoll file; a spinlock guards the ready list and the flags the
   callback reads. A watched file's last release takes the mutex of each instance that watches it, holding a reference
-  on the instance so it outlives the wait, and looks the interest up again once the mutex is held.
+  on the instance so it outlives the wait, and looks the interest up again once the mutex is held. `epoll_ctl` runs
+  without the kernel lock: it holds the target file by a reference, a spinlock guards every file's list of interests
+  (instances that watch one file share no mutex), and a file that is not `lock_free` is polled under the kernel lock.
+  Adding an epoll file takes the nesting lock (Linux `epnested_mutex`) and checks for loops before it takes the
+  instance's mutex; the check takes the mutexes of the nested instances parent first, the order of nested polls.
 - **Pipes** keep their 16 KiB ring under a sleeping mutex; `poll` reads the count without it. A write of at most
-  `PIPE_BUF` (4096) bytes goes in whole or waits for room, so it never interleaves with another writer's.
+  `PIPE_BUF` (4096) bytes goes in whole or waits for room, so it never interleaves with another writer's. The two ends'
+  last releases may run at once without the kernel lock; an atomic count of open ends lets only the second free the pipe.
 
 **Unifying with platform wait queues.** The platform `wait_queue_t` (`kernel/sched/sched.h`, see
 [drivers/platform.md](../drivers/platform.md)) checks a condition under its own spinlock and cannot time out or be
@@ -499,6 +518,13 @@ of Linux 6.18 `io_uring.h`; the private structures are in `io_uring_private.h`.
   run here. Closing the last reference of the ring file ends the remaining requests without CQEs, drops the files they
   hold and releases every registered resource. `IORING_SETUP_SINGLE_ISSUER` restricts submitting and registering to the
   creating thread (`EEXIST`).
+- **Locking.** io_uring still runs under the kernel lock: `io_uring_enter`, `io_uring_register` and the ring file
+  operations take it, and so does the return path when task work waits. Its operations call files and sockets that are
+  not all `lock_free`, so a lock of its own would rank after the kernel lock that those file calls take inside it.
+  The hooks are marked `needs_kernel_lock`: a waker without it leaves the queue to the services thread. Exit and exec
+  call `io_uring_task_cancel` without the kernel lock, and it takes the lock itself only when the process ever
+  submitted (`OCARINA-SCHED-IOURING-EXIT-RACES`). Locks per ring are left to KLOCK-1
+  ([scheduler.md](scheduler.md#removing-the-kernel-lock-klock-1), stage 10).
 - **What is refused, and the Linux version it follows.** The UAPI structures come from the Linux 6.18 header; behaviour
   follows Linux 6.6, the newest kernel whose features are implemented (`NO_SQARRAY`, `ASYNC_CANCEL_OP`; `uname` reports
   6.1). Everything else fails the way a kernel without it does, and `IORING_REGISTER_PROBE` leaves it out:
@@ -529,13 +555,15 @@ Code: `kernel/compatibility/linux/file/access/file_lock.c`. `fcntl` record locks
 - **Table:** 64 hash buckets keyed by the vnode pointer (pipes and sockets: the shared pipe or socket object, so locks
   work there too, as on Linux). A context with a range list (POSIX and OFD locks, which conflict with each other), a
   flock list and a `linux_wait_queue_t` exists only while a file has locks or sleepers; each lock is a 48-byte record.
-  The kernel lock protects the table, like the rest of `kernel/compatibility/linux`.
+  One sleeping lock, the **file-lock table lock**, protects the table, every context and the wait-for graph, so `flock`
+  runs without the kernel lock ([scheduler.md](scheduler.md#lock-order)). No user memory is copied under it.
 - **Owners:** POSIX locks belong to the process's fd table (Linux `current->files`) and are dropped by any close of a
   descriptor on that inode and at exit. OFD and flock locks belong to the open file description and are dropped at
-  its last close. Ranges merge and split; records are allocated before anything changes, so a failure (`ENOLCK`)
+  its last close, which looks at the table only if the description ever took one (`locks_owned`). Ranges merge and split; records are allocated before anything changes, so a failure (`ENOLCK`)
   leaves the old locks intact.
 - **Waiting:** `F_SETLKW`, `F_OFD_SETLKW` and blocking `flock` sleep on the inode's queue and are woken by unlock,
-  close or exit (no polling). A signal ends the wait with `-ERESTARTSYS` (EINTR, or a restart with `SA_RESTART`).
+  close or exit (no polling). A sleeper drops the table lock while it sleeps: it counts itself in the context, which
+  keeps the context allocated, and sleeps only while the context's change count still has the value it saw. A signal ends the wait with `-ERESTARTSYS` (EINTR, or a restart with `SA_RESTART`).
   POSIX waits search the wait-for graph (up to 10 steps, as Linux) and return `EDEADLK` on a cycle.
 - `F_GETLK` reports the holder's pid, or -1 for an OFD lock. A flock conversion (shared to exclusive) drops the old
   lock first, as on Linux. Errors: `EAGAIN`/`EWOULDBLOCK` on conflict, `EBADF` for a lock type the open mode does not

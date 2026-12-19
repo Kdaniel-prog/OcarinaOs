@@ -5,6 +5,7 @@
 #include "mm/virtual/vmm.h"
 #include "mm/virtual/user_memory.h"
 #include "sched/timer.h"
+#include "sched/kernel_lock.h"
 #include "lib/data_structures/balanced_tree.h"
 #include "hal/platform/time/system_timer.h"
 #include <stddef.h>
@@ -209,10 +210,12 @@ io_uring_task_t *io_uring_task_current(void) {
 void io_uring_task_cancel(linux_process_t *process) {
     io_uring_task_t *task = task_of(process);
     if (!task) return;
+    kernel_lock_acquire();   /* rings live under the kernel lock; only the process's own threads create the task */
     task->exiting = 1;
     while (task->requests_first) io_uring_request_complete(task->requests_first, -ECANCELED);
     process->io_uring_task = NULL;
     kfree(task);
+    kernel_lock_release();
 }
 
 /* ── Waiting ─────────────────────────────────────────────────────────── */

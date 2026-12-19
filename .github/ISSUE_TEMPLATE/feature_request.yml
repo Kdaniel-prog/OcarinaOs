@@ -1,0 +1,24 @@
+name: Feature idea
+description: Something OcarinaOs should be able to do.
+labels: ["enhancement", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/roadmap.md](https://github.com/Kdaniel-prog/OcarinaOs/blob/main/docs/roadmap.md) and [docs/backlog.md](https://github.com/Kdaniel-prog/OcarinaOs/blob/main/docs/backlog.md) first:
+        the feature may already be planned. Please write in English.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: The task or game you want to run, not the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Idea for how it could work
+  - type: textarea
+    id: references
+    attributes:
+      label: How do Linux, Windows or other systems do it?
