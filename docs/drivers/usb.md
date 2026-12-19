@@ -1,4 +1,4 @@
-# USB and Bluetooth (phase H2)
+# USB (phase H2)
 
 USB is how keyboards and mice reach modern PCs, many of which have no PS/2 port.
 The stack is an xHCI host controller driver, a small USB core, and class drivers for HID, hubs, mass storage,
@@ -14,7 +14,6 @@ Bluetooth, audio ([audio.md](audio.md)) and video ([camera.md](camera.md)).
 | `kernel/drivers/usb/hid/hid_report.c/h` | HID report descriptor parser and evdev mapping ([input.md](input.md)) |
 | `kernel/drivers/usb/usb_hub.c/h` | USB 2 and USB 3 hubs |
 | `kernel/drivers/usb/storage/usb_storage.c/h` | Mass storage: Bulk-Only Transport + SCSI, read and write, on `kernel/block` |
-| `kernel/drivers/bluetooth/bluetooth.c/h` | Bluetooth HCI over USB behind the `bt_*` API |
 
 ## Interrupts and the USB thread
 `usb_initialize()` starts the USB thread, which finds every xHCI controller (PCI class 0C/03/30), starts it and then
@@ -74,7 +73,7 @@ segment, then set `Run/Stop` and power the ports.
   Each endpoint has at most one transfer in flight with a completion callback. Synchronous helpers sit on top of
   the same callback.
 - **Errors:** a stall or transaction error halts the endpoint. Synchronous callers recover it at once (Reset
-  Endpoint + Set TR Dequeue Pointer). Asynchronous users (HID, hubs, Bluetooth) flag it in the callback and call
+  Endpoint + Set TR Dequeue Pointer). Asynchronous users (HID, hubs) flag it in the callback and call
   `xhci_endpoint_recover()` from their `poll` hook, giving up after 3 attempts.
 - **Timeouts:** command completions are matched to their command TRB, so a late completion is not taken for the
   next command. A command that times out is aborted (`CRCR.CA`, then wait until the ring stops). A synchronous
@@ -170,26 +169,10 @@ a USB port reset when the Bulk-Only reset itself fails, resetting the host side 
 endpoint that did not stall (Linux `usb_reset_endpoint`; QEMU does not model toggles), and unmounting a file system
 whose disk was pulled (the mount stays, and its I/O fails).
 
-## Bluetooth (HCI over USB)
+## Bluetooth
 
-`bluetooth_usb_driver` binds interface class E0, subclass 01, protocol 01. HCI commands go to the control endpoint
-as class requests (`bmRequestType` 0x20). Events arrive on the interrupt IN endpoint and are reassembled across
-packets using the event header's length. Probe sends HCI Reset and Read BD_ADDR and logs the address.
-`bt_scan()` runs a general inquiry (LAP 0x9E8B33, about 5 s) and collects Inquiry Result, Inquiry Result with
-RSSI and Extended Inquiry Result events into `bt_dev_t` (address, name from the extended inquiry data, type from
-the class of device, RSSI). `bt_init()` only checks for PCI Bluetooth controllers (class 0D/11) through the
-shared PCI driver. Nearly every PC Bluetooth controller, including those on M.2 Wi-Fi combo cards, is a USB device.
-
-**Untested:** QEMU has no Bluetooth device (`qemu-system-x86_64 -device help` in 8.2 lists none), so this code has
-never seen hardware. Test it with a real USB dongle passed through, or on bare metal.
-
-Out of scope for now:
-
-- **Vendor firmware.** Intel controllers (`ibt-*.sfi` through vendor commands 0xFC05/0xFC09) and most Realtek
-  controllers (`rtl_bt/*.bin` through 0xFC20) report class E0/01/01 but need a firmware download before they work
-  properly. The probe logs a hint when HCI Reset or Read BD_ADDR fails.
-- Pairing (`bt_pair`/`bt_unpair` return -1), ACL data on the bulk endpoints, L2CAP, HID over Bluetooth, audio and
-  Bluetooth LE scanning.
+USB Bluetooth adapters are driven by Linux's `btusb` through the driver shim once the shim has a USB core; see
+[bluetooth.md](bluetooth.md).
 
 ## Testing
 

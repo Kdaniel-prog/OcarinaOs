@@ -16,7 +16,8 @@ Review and update this folder after every task.
 | [hardware.md](hardware.md) | Hardware support matrix, driver priorities, GPU (AMD/NVIDIA/Intel) plan |
 | [drivers/storage.md](drivers/storage.md) | Block layer, ATA PIO, AHCI, NVMe, virtio-blk: design, interrupts, hot-unplug, limits |
 | [drivers/audio.md](drivers/audio.md) | ALSA `/dev/snd` (PCM, control, timer), Intel HDA, virtio-snd, remaining gaps |
-| [drivers/usb.md](drivers/usb.md) | xHCI, USB core, HID, hubs, mass storage on the block layer, Bluetooth HCI over USB, interrupts |
+| [drivers/usb.md](drivers/usb.md) | xHCI, USB core, HID, hubs, mass storage on the block layer, interrupts |
+| [drivers/bluetooth.md](drivers/bluetooth.md) | Bluetooth: Linux `net/bluetooth` through the shim, `AF_BLUETOOTH`, pairing consent, HID input, the BlueZ test |
 | [drivers/input.md](drivers/input.md) | evdev nodes per device, HID report descriptor parser and its Linux-style mapping |
 | [drivers/network.md](drivers/network.md) | Network interface layer, Ethernet drivers (e1000, e1000e, virtio-net, RTL8139, r8169, igc), what is untested |
 | [drivers/graphics.md](drivers/graphics.md) | VirtIO-GPU 2D/virgl 3D, `/dev/dri` DRM ABI coverage, Mesa plan, limits |

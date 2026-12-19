@@ -62,6 +62,7 @@ LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibil
             $(addprefix device/, device.o pci.o interrupt.o) \
             $(addprefix network/, skbuff.o netdevice.o napi.o netlink.o) \
             $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o graphics_backing.o))
+include $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/bluetooth.mk
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -161,13 +162,13 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
 -include $(LINUX_TTM_BUFFER_OBJECTS:.o=.d) $(LINUX_GPUVM_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
-         $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d)
+         $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d) $(LINUX_BLUETOOTH_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.
 $(LINUX_UPSTREAM_COMBINED): $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) $(LINUX_WIRELESS_OBJECTS) $(LINUX_LINKED_WIFI_DRIVER_OBJECTS) $(OBJS) \
-                            $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, isolate.sh linux.ld)
+                            $(LINUX_BLUETOOTH_OBJECTS) $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/, isolate.sh linux.ld)
 	$(LD) -r -T $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/linux.ld -o $@.whole $(LINUX_SHIM_OBJECTS) $(LINUX_UPSTREAM_OBJECTS) \
-		$(LINUX_WIRELESS_OBJECTS) $(LINUX_LINKED_WIFI_DRIVER_OBJECTS)
+		$(LINUX_WIRELESS_OBJECTS) $(LINUX_LINKED_WIFI_DRIVER_OBJECTS) $(LINUX_BLUETOOTH_OBJECTS)
 	bash $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/isolate.sh $@.whole $@ $(OBJS)
 	rm $@.whole
 

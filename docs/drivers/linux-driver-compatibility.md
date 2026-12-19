@@ -86,12 +86,20 @@ modules would require their own compatible userspace. Keep these paths distinct.
   only `migrate_disable()` reads it, and Linux code never migrates here.
 - The output goes to `third_party/linux/build/`, ignored by git.
 
-### Threads and the kernel lock
+### Threads and the shim lock
 - Linux code assumes `CONFIG_SMP=n`: per-CPU data is a plain variable, spinlocks compile to nothing and `current` is
   the per-CPU `current_task`.
-- That holds on the SMP kernel because Linux code runs only in kernel threads, and kernel code runs under the
-  **kernel lock** and is not preemptible ([scheduler.md](../kernel/scheduler.md)). A Linux thread gives the lock up only when
-  it blocks or yields, and sets `current_task` again when it runs.
+- That holds on the SMP kernel because all Linux code runs under one sleeping **shim lock**
+  (`linux_compatibility_lock_acquire` in `kernel_bridge.c`), not under the kernel lock, so files whose system calls
+  skip the kernel lock (`AF_BLUETOOTH` sockets, `/dev/vhci`) can still enter Linux code
+  ([bluetooth.md](bluetooth.md#locking-klock-1)).
+  - Shim threads hold it from `task_main` to their end and give it up only when they block or yield (`task_block`,
+    `task_yield`); they take it again and set `current_task` when they run.
+  - Other threads take it in `linux_compatibility_call_enter` and drop it in `call_leave` at the outermost level.
+  - Lock order: the address-space locks, the network lock and the kernel lock come before the shim lock
+    ([scheduler.md](../kernel/scheduler.md#lock-order)). Waiting for the shim lock sleeps, which gives up the kernel
+    lock; the bridge drops the shim lock around calls that take the network lock and around user copies that may
+    fault ([bluetooth.md](bluetooth.md#locking-klock-1)).
 - Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
   thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call, and a user
   thread gets a temporary one for the length of the call (`linux_compatibility_call_enter`). The bridge
@@ -108,7 +116,6 @@ modules would require their own compatible userspace. Keep these paths distinct.
   no extra locking. A wake that arrives before the thread blocks is kept by the scheduler's wake permit.
 - Sleeps with a timeout (`schedule_timeout`, `msleep`, the `linux-events` thread waiting for the next `timer_list`)
   block in `sched_block_current` with a nanosecond deadline, which arms a kernel timer event. Nothing polls.
-- When the kernel lock is split per subsystem, the shim needs its own lock with the same rules.
 
 ### Symbol isolation
 - The shim and upstream objects are linked into one relocatable `third_party/linux/build/linux.o`
@@ -126,20 +133,23 @@ modules would require their own compatible userspace. Keep these paths distinct.
         │  #include <linux/...>
  upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/driver_compatibility/linux/include/asm/
         │  calls
- shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,graphics}/
+ shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,system_call,graphics}/
         │  calls only linux_compatibility_* (stdint types)
- kernel bridge                                  kernel/driver_compatibility/linux/kernel_bridge.{h,c}
+ bridges                                        kernel/driver_compatibility/linux/{kernel_bridge,device_bridge}.{h,c}, character_device_bridge.c
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
 - Shim folders: `runtime/` (modules, threads, workqueues, timers, RCU, printk, strings, firmware, crypto), `memory/`
   (allocators, pages, page pools, DMA, MMIO), `device/` (device core, PCI, interrupts), `network/` (`sk_buff`,
-  net devices, NAPI, netlink), `graphics/` (DRM support). They include `driver_compatibility/linux/internal.h` by its
+  net devices, NAPI, netlink; `socket/` Linux socket families, `algorithm/` AF_ALG), `system_call/` (user memory,
+  `LINUX_COMPATIBILITY_CALL`, poll forwarding for code reached from system calls), `graphics/` (DRM support). They include `driver_compatibility/linux/internal.h` by its
   path from `kernel/` (`-iquote kernel`).
-- **The bridge is the only shim file that includes OcarinaOs headers.** The kernel has its own `kmalloc(size)`,
+- **The bridges are the only shim files that include OcarinaOs headers** (`kernel_bridge.c` for memory, threads and
+  PCI; `device_bridge.c` and `character_device_bridge.c` for sockets, misc devices, input and user memory, see
+  [bluetooth.md](bluetooth.md)). The kernel has its own `kmalloc(size)`,
   `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability` with different signatures. Keeping the two header
   worlds apart, and renaming clashes in `linux.o`, means neither side has to rename anything.
-- The bridge header uses only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
+- The bridge headers use only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
   on `uint64_t`.
 - Build (`upstream/upstream.mk`):
   - Shim files are built with the Linux headers as system headers and `-Wall -Wextra -Werror`: a shim warning stops
@@ -191,8 +201,8 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
 | `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
-| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the kernel lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
-| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the kernel lock gives the mutual exclusion. |
+| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the shim lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
+| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the shim lock gives the mutual exclusion. |
 | RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
 | `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | A pending timer owns a node in an expiry-ordered `timerqueue` (O(log n) add and delete, O(1) earliest); `linux-events` runs the expired ones and sleeps until the earliest with one kernel timer event (`kernel/sched/timer.c`). Callbacks run on the `linux-events` thread. |
 | `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | Callbacks run at tick resolution (10 ms), enough for beacons (102.4 ms). Boot time = monotonic time; real time adds the CMOS offset. |
@@ -208,15 +218,20 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_lookup("/lib/firmware/<name>")` | See "Firmware". |
-| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
+| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM`, `%pMR` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
 | device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
+| `sock_register`, `struct socket`, `proto_ops`, `sk_*` callbacks, `sockfd_lookup` | `network/socket/` behind `kernel/compatibility/linux/network/driver_socket/` | Linux socket families become Linux-ABI socket families; buffers arrive as kernel copies ([bluetooth.md](bluetooth.md#sockets)). |
+| `AF_ALG` `ecb(aes)`, `cmac(aes)`; `crypto_kpp` `ecdh` | `network/algorithm/`, `runtime/crypto_kpp.c` on upstream `crypto/ecdh.c` | For BlueZ's emulator and SMP ([bluetooth.md](bluetooth.md#af_alg)). |
+| `misc_register`, `file_operations` | `device/character_device.c` behind `character_device_bridge.c` | `/dev/<name>` with the misc major; each open gets its own `struct file` ([bluetooth.md](bluetooth.md#character-devices)). |
+| `input_dev`, input handlers | `device/input.c` | Every Linux input device is a native `/dev/input/eventN` ([bluetooth.md](bluetooth.md#input-h36)). |
+| `copy_*_user`, `get_user`, `put_user`, `capable` | `system_call/user_access.c` on the kernel's user-memory helpers | ([bluetooth.md](bluetooth.md#user-memory)). |
 
 ### Interrupts
 - `request_threaded_irq` attaches the device's real interrupt through the bridge with
   `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
   MSI-X is never chosen, because the Linux driver (built with `CONFIG_PCI_MSI=n`) does not program its vectors.
-- The handler needs the kernel lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
+- The handler needs the shim lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
   the line pending and wakes the line's own `irq` thread, which runs the handler and the threaded handler. A threaded
   handler that sleeps therefore stalls no timer, tasklet or other interrupt line.
 - `free_irq` and `disable_irq` wait for the handler pass that is running (`synchronize_irq`). `free_irq` first marks
@@ -488,5 +503,5 @@ framebuffer.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
 - Each workqueue has one worker. sysfs and uevents are accepted and dropped.
-- Linux code runs on one CPU at a time (the kernel lock), even on an SMP machine.
+- Linux code runs on one CPU at a time (the shim lock), even on an SMP machine.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

@@ -155,6 +155,15 @@ void *skb_pull(struct sk_buff *skb, unsigned int length)
     return skb_pull_inline(skb, length);
 }
 
+void *skb_pull_data(struct sk_buff *skb, size_t length)
+{
+    void *data = skb->data;
+    if (skb->len < length)
+        return NULL;
+    skb_pull(skb, (unsigned int)length);
+    return data;
+}
+
 void skb_trim(struct sk_buff *skb, unsigned int length)
 {
     if (skb->len > length)
@@ -225,6 +234,13 @@ struct sk_buff *skb_copy_expand(const struct sk_buff *skb, int new_headroom, int
     }
     skb_header_copy(copy, skb, new_headroom - (int)skb_headroom(skb));
     return copy;
+}
+
+/* A deep copy: the shim's skbs share no pages, so "fclone" and the shared fragments of Linux do not apply. */
+struct sk_buff *__pskb_copy_fclone(struct sk_buff *skb, int headroom, gfp_t flags, bool fclone)
+{
+    (void)fclone;
+    return skb_copy_expand(skb, headroom, 0, flags);
 }
 
 struct sk_buff *skb_copy(const struct sk_buff *skb, gfp_t flags)

@@ -14,6 +14,7 @@
 #include "hal/cpu/spinlock.h"
 #include "sched/sched.h"
 #include "sched/process.h"
+#include "lib/locks/sleep_lock.h"
 #include "vfs/vfs.h"
 #include "net/core/network_interface.h"
 #include "compatibility/linux/network/netlink/generic_netlink.h"
@@ -219,6 +220,21 @@ void linux_compatibility_thread_yield(void) {
     sched_yield();
 }
 
+static sleep_lock_t linux_lock = SLEEP_LOCK_INITIALIZER;
+static thread_t    *linux_lock_owner;   /* written only by the owner, so a thread reading itself here is exact */
+
+void linux_compatibility_lock_acquire(void) {
+    sleep_lock_acquire(&linux_lock);
+    __atomic_store_n(&linux_lock_owner, sched_current(), __ATOMIC_RELAXED);
+}
+
+void linux_compatibility_lock_release(void) {
+    __atomic_store_n(&linux_lock_owner, NULL, __ATOMIC_RELAXED);
+    sleep_lock_release(&linux_lock);
+}
+
+int linux_compatibility_lock_held(void) { return __atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == sched_current(); }
+
 void linux_compatibility_thread_set_nice(void *thread, int nice) {
     sched_set_nice(thread, nice);
 }
@@ -269,7 +285,7 @@ static void linux_interrupt_set_intx_disable(int index, int disabled) {
     pci_configuration_write16(device, PCI_OFFSET_COMMAND_REGISTER, command);
 }
 
-/* The Linux handler needs the kernel lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
+/* The Linux handler needs the shim lock, so it runs later on the shim's event thread; a level-triggered INTx is quieted meanwhile. */
 static void linux_interrupt_dispatch(void *slot) {
     linux_interrupt_t *interrupt = slot;
     int index = (int)(interrupt - linux_interrupts);
@@ -331,6 +347,21 @@ int linux_compatibility_file_read(const char *path, void *buffer, unsigned long 
 #pragma weak linux_compatibility_generic_dump_next
 #pragma weak linux_compatibility_generic_dump_finish
 #pragma weak linux_compatibility_netlink_released
+#pragma weak linux_compatibility_current_refresh
+void *linux_compatibility_current_refresh(void);
+
+/* The network lock's holders call into Linux code (transmit, link state): a Linux thread waits for it without the shim lock. */
+static int shim_lock_drop(void) {
+    int held = linux_compatibility_lock_held();
+    if (held) linux_compatibility_lock_release();
+    return held;
+}
+
+static void shim_lock_retake(int held) {
+    if (!held) return;
+    linux_compatibility_lock_acquire();
+    linux_compatibility_current_refresh();   // another Linux thread may have run meanwhile
+}
 
 static int linux_network_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     return interface->driver_context ? linux_compatibility_network_transmit(interface->driver_context, frame, length) : -1;
@@ -366,19 +397,29 @@ void *linux_compatibility_network_register(const unsigned char *mac_address, voi
         .driver_name = "linux", .name = name, .mac_address = mac_address,
         .operations = &linux_network_operations, .driver_context = netdev,
     };
+    int held = shim_lock_drop();
     network_interface_t *interface = network_interface_add(&description);
-    if (!interface) return (void *)0;
-    interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
-    network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
+    if (interface) {
+        interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+        network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
+    }
+    shim_lock_retake(held);
     return interface;
 }
 
 int linux_compatibility_network_index(const void *interface) { return ((const network_interface_t *)interface)->index; }
 
-int linux_compatibility_network_index_allocate(void) { return network_interface_allocate_index(); }
+int linux_compatibility_network_index_allocate(void) {
+    int held = shim_lock_drop();
+    int index = network_interface_allocate_index();
+    shim_lock_retake(held);
+    return index;
+}
 
 void linux_compatibility_network_set_administrative(void *interface, int up) {
+    int held = shim_lock_drop();
     network_interface_set_administrative_up(interface, up);
+    shim_lock_retake(held);
 }
 
 void linux_compatibility_network_link_changed(void) { network_request_service(); }
@@ -386,7 +427,9 @@ void linux_compatibility_network_link_changed(void) { network_request_service();
 void linux_compatibility_network_unregister(void *interface) {
     network_interface_t *network_interface = interface;
     network_interface->driver_context = (void *)0;   // the removal below must not call back into the dying netdev
+    int held = shim_lock_drop();
     network_interface_unregister(network_interface);
+    shim_lock_retake(held);
 }
 
 void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {

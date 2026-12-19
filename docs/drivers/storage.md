@@ -67,7 +67,7 @@ Code: `kernel/block/queue/request_queue.c`, like Linux blk-mq with one tag set p
 - **Timeouts.** A waiter that reaches `queue/io_timeout` (30 s by default, writable in milliseconds like Linux) first
   lets the driver `poll` (a lost interrupt), then calls its `timeout`, which recovers until the device no longer owns
   the buffer and completes or reissues the request. `/sys/block/<disk>/io-timeout-fail` takes a count of read and
-  write commands the driver must drop (never ring the doorbell), the fault injection steps 30 and 17 use.
+  write commands the driver must drop (never ring the doorbell), the fault injection steps 33 and 17 use.
 - **Stop, drain, kill.** `block_queue_stop` makes new requests wait (suspend, power-off, partition rescan),
   `block_queue_drain` sleeps until every tag is free, `block_queue_kill` (removal) fails waiting submitters and drains.
   A suspend stops every disk's queue, drains it and flushes the cache through the stopped queue (Linux
@@ -93,7 +93,7 @@ Code: `kernel/block/queue/request_queue.c`, like Linux blk-mq with one tag set p
   any thread at once, with or without the kernel lock, but never from an interrupt handler or under a spinlock (they
   sleep). Each call is complete when it returns; a flush covers every write that returned before it was called; a
   removed disk fails every call with -1 and its device stays valid while the caller holds a reference.
-- **Throughput** (step 30, QEMU TCG with 4 CPUs while the desktop starts; the figures vary by about a third between
+- **Throughput** (step 33, QEMU TCG with 4 CPUs while the desktop starts; the figures vary by about a third between
   runs). Before the queues (one synchronous request at a time): 0.8 MiB/s NCQ SATA, 1.1 non-NCQ SATA, 0.6 NVMe, 1.0
   on all three at once for reads and writes. With the queues and the kernel lock still on block files: 16.6 MiB/s
   non-NCQ SATA and 25.7 NVMe alone. With lock-free block files: 51.6 non-NCQ SATA and 34.7 NVMe alone. The NCQ disk
@@ -116,7 +116,7 @@ references. From then on every request through an old pointer (a mount, a swap a
 `EIO` before it reaches a driver. The next disk can take the same registry slot, name and device number (`sdb`, 8:16),
 but it is a new object, so an old pointer never names it. A partition rescan (`BLKRRPART`) removes the old partitions
 the same way, with the queue stopped and drained around it. `make test` step 28 checks this with a mounted USB disk
-([testing.md](../testing.md#storage-step-27)), step 32 with a mounted SATA disk.
+([testing.md](../testing.md#storage-step-27)), step 35 with a mounted SATA disk.
 
 ## Partitions (`kernel/block/partition.c`)
 `block_partitions_scan` runs for every whole disk at registration. Each partition becomes its own `block_device_t`
@@ -165,7 +165,7 @@ reused. So a driver never returns from a timeout while the device can still touc
   reissued waits again instead of resetting a second time. If the reset fails, the controller is disabled and later
   commands fail at once. `make test` step 17 boots with `ocarina.self_test=faults`: the driver writes the first I/O
   command to the queue without ringing the doorbell, so the controller never sees it, the command times out after
-  30 s, and the retried read after the reset must return the disk's signature; step 30 does the same through
+  30 s, and the retried read after the reset must return the disk's signature; step 33 does the same through
   `io-timeout-fail` under load and checks the data.
 - **virtio-blk:** the device is reset (status 0, which stops all queue access) and the disk goes offline.
 - **ATA PIO:** after the soft reset at boot the driver sleeps until the drive leaves BSY (up to 31 s, the ATA limit),
@@ -246,7 +246,7 @@ sdb`): the port goes offline, the engine stops, every queued and issued request 
 disk. A link change on a port with a disk compares the serial number from a new IDENTIFY: the same drive stays, another
 one replaces the old disk, so an old descriptor never reaches the new drive. `/sys/block/sdX/device/delete` and
 `/sys/class/scsi_host/hostN/scan` (`- - -`) run the same detach and attach, as on Linux. QEMU cannot hot-plug `ide-hd`
-on AHCI, so step 32 uses the sysfs path; the interrupt path needs a hot-swap bay.
+on AHCI, so step 35 uses the sysfs path; the interrupt path needs a hot-swap bay.
 
 Not yet: ATAPI (CD-ROM), port multipliers, aggressive link power management.
 

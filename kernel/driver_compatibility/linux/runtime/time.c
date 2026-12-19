@@ -30,6 +30,11 @@ ktime_t ktime_get_with_offset(enum tk_offsets offset)
     return ktime_get() + linux_compatibility_realtime_offset_nanoseconds();
 }
 
+ktime_t ktime_mono_to_any(ktime_t monotonic, enum tk_offsets offset)
+{
+    return offset == TK_OFFS_BOOT ? monotonic : monotonic + linux_compatibility_realtime_offset_nanoseconds();
+}
+
 /* Coarse clocks tick with jiffies. */
 ktime_t ktime_get_coarse_with_offset(enum tk_offsets offset)
 {
@@ -83,7 +88,7 @@ void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t expires, u64 slack, c
     linux_compatibility_event_thread_wake();
 }
 
-/* Callbacks run on the event thread under the kernel lock, so none is mid-flight while the caller runs. */
+/* Callbacks run on the event thread under the shim lock, so none is mid-flight while the caller runs. */
 int hrtimer_try_to_cancel(struct hrtimer *timer)
 {
     bool was_queued = timer->state & HRTIMER_STATE_ENQUEUED;
@@ -177,4 +182,10 @@ unsigned long round_jiffies_up(unsigned long ticks)
 unsigned long round_jiffies_relative(unsigned long ticks)
 {
     return round_jiffies(ticks + jiffies) - jiffies;
+}
+
+struct __kernel_old_timeval ns_to_kernel_old_timeval(s64 nanoseconds)
+{
+    struct timespec64 time = ns_to_timespec64(nanoseconds);
+    return (struct __kernel_old_timeval){ .tv_sec = time.tv_sec, .tv_usec = time.tv_nsec / NSEC_PER_USEC };
 }

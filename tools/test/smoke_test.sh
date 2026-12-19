@@ -926,6 +926,9 @@ if [ "$block_test_available" -eq 1 ]; then   # steps 33-36 one after another: ea
         bash tools/test/storage/disk_health_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/disk_health.report" 2>&1
     } &
 fi
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    bash tools/test/bluetooth/bluetooth_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/bluetooth.report" 2>&1 &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1191,7 +1194,7 @@ cat "$work_directory/webcam.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/webcam.report")))
 
 block_steps=(
-    "36|block_queue|Block queues (QEMU -smp 4: NCQ SATA, non-NCQ SATA, per-CPU NVMe queues; concurrent I/O, NCQ error, timeouts)"
+    "33|block_queue|Block queues (QEMU -smp 4: NCQ SATA, non-NCQ SATA, per-CPU NVMe queues; concurrent I/O, NCQ error, timeouts)"
     "34|block_power_cut|Block power cut (SIGKILL while NCQ SATA and NVMe write; flushed data before every commit record)"
     "35|sata_hotplug|SATA hot-plug (a mounted disk deleted and rescanned through sysfs; old handles get EIO)"
     "36|disk_health|Disk health (SMART through SG_IO and HDIO_DRIVE_CMD, the NVMe health log through NVME_IOCTL_ADMIN_CMD)"
@@ -1207,6 +1210,14 @@ for step in "${block_steps[@]}"; do
     failures=$((failures + $(grep -c '^  FAIL' "$work_directory/$report.report")))
 done
 [ "$block_test_available" -eq 1 ] || tail -5 "$work_directory/block_build.log"
+
+echo "== 37. Bluetooth (Linux net/bluetooth, two BlueZ btvirt controllers on hci_vhci; docs/drivers/bluetooth.md)"
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    cat "$work_directory/bluetooth.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/bluetooth.report")))
+else
+    echo "  SKIP Bluetooth (run make linux-compatibility-fetch first)"
+fi
 
 echo
 report_stuck_processes "$work_directory"

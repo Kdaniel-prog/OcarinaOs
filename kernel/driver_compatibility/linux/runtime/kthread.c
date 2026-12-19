@@ -57,7 +57,7 @@ struct task_struct *kthread_create_on_node(int (*function)(void *data), void *da
         return ERR_PTR(-ENOMEM);
     }
     task->worker_private = kthread;
-    WRITE_ONCE(task->__state, TASK_UNINTERRUPTIBLE);   // the kernel lock keeps the new thread from running before this
+    WRITE_ONCE(task->__state, TASK_UNINTERRUPTIBLE);   // the shim lock keeps the new thread from running before this
     return task;
 }
 
@@ -106,6 +106,18 @@ void kthread_unpark(struct task_struct *task)
     clear_bit(KTHREAD_SHOULD_PARK, &kthread->flags);
     if (test_bit(KTHREAD_IS_PARKED, &kthread->flags))
         wake_up_process(task);
+}
+
+/* A thread that ends itself (hidp's session) frees its state unless kthread_stop already waits for it. */
+void kthread_exit(long result)
+{
+    struct shim_kthread *kthread = kthread_of(current);
+    kthread->result = (int)result;
+    if (test_bit(KTHREAD_SHOULD_STOP, &kthread->flags))
+        complete(&kthread->exited);
+    else
+        kfree(kthread);
+    linux_compatibility_task_exit();
 }
 
 /* The caller must keep the thread alive until here, as in Linux without get_task_struct. */

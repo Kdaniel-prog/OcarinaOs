@@ -6,6 +6,9 @@
 
 void linux_compatibility_memory_initialize(void);
 struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument), void *argument, const char *name);
+void                linux_compatibility_task_exit(void) __attribute__((noreturn));
+/* The workqueue a worker task serves (NULL for other tasks). */
+void              **linux_compatibility_task_workqueue(struct task_struct *task);
 void linux_compatibility_task_main(void *argument);
 /* Sets "current" to the calling thread's task; call on every entry into Linux code and after bridge calls that sleep. */
 struct task_struct *linux_compatibility_current_refresh(void);
