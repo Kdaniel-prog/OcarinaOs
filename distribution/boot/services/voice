@@ -1,0 +1,2 @@
+command=/usr/bin/ocarina-voice
+restart=on-failure
