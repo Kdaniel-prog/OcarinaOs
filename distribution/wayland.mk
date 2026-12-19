@@ -19,12 +19,17 @@ ICON_PACK                   := $(WAYLAND_BUILD)/icons.pack
 WAYLAND_COMPOSITOR_ELF      := $(WAYLAND_BUILD)/ocarina-compositor
 WAYLAND_TEST_ELF            := $(WAYLAND_BUILD)/wayland_test
 KEYMAP_COMPILER             := $(WAYLAND_BUILD)/compile_keymap
-KEYMAP_US                   := $(WAYLAND_BUILD)/us.xkb
+KEYBOARD_LAYOUT_TABLE       := distribution/desktop/keyboard_layouts.table
+KEYMAP_NAMES                := $(shell awk -F'|' 'substr($$1, 1, 1) != "\043" && NF > 1 { print $$1 }' $(KEYBOARD_LAYOUT_TABLE))
+KEYMAP_TREE                 := $(WAYLAND_BUILD)/keymaps
+KEYMAP_FILES                := $(patsubst %,$(KEYMAP_TREE)/usr/share/ocarina/keymaps/%.xkb.gz,$(KEYMAP_NAMES))
+KEYMAP_ARCHIVE              := $(WAYLAND_BUILD)/keymaps.cpio
 WAYLAND_LIBRARIES           := libwayland-server.so.0 libffi.so.8 libpixman-1.so.0 libxkbcommon.so.0 \
-                               libwayland-client.so.0 libfreetype.so.6 libpng16.so.16 libbrotlidec.so.1 libbrotlicommon.so.1 libbz2.so.1.0
+                               libwayland-client.so.0 libfreetype.so.6 libpng16.so.16 libbrotlidec.so.1 libbrotlicommon.so.1 libbz2.so.1.0 \
+                               libjpeg.so.8 libcrypt.so.1
 
 # The UI toolkit library; HarfBuzz and Inter are release downloads checked by sha256 (tools/fetch_release.sh).
-TOOLKIT_PACKAGES        := wayland-client pixman-1 xkbcommon freetype2
+TOOLKIT_PACKAGES        := wayland-client pixman-1 xkbcommon freetype2 libpng16 libjpeg
 TOOLKIT_SOURCES         := $(filter-out $(ICON_SOURCE),$(wildcard distribution/desktop/toolkit/*.c))
 TOOLKIT_OBJECTS         := $(patsubst distribution/desktop/toolkit/%.c,$(WAYLAND_BUILD)/toolkit/%.o,$(TOOLKIT_SOURCES))
 TOOLKIT_LIBRARY_NAME    := libocarina-toolkit.so.0
@@ -38,13 +43,13 @@ INTER_FONT              := $(INTER_DIRECTORY)/InterVariable.ttf
 TOOLKIT_CFLAGS          := $(WAYLAND_CFLAGS) -fPIC -isystem $(HARFBUZZ_DIRECTORY)/src
 
 
-SETUP_SOURCES           := $(wildcard distribution/desktop/setup_wizard/*.c)
+SETUP_SOURCES           := $(shell find distribution/desktop/setup_wizard -name '*.c')
 SETUP_OBJECTS           := $(patsubst distribution/desktop/setup_wizard/%.c,$(WAYLAND_BUILD)/setup_wizard/%.o,$(SETUP_SOURCES))
 SETUP_ELF               := $(WAYLAND_BUILD)/ocarina-setup
 LOGO_IMAGE              := $(WAYLAND_BUILD)/ocarina-logo.image
 LOGO_IMAGE_SIZE         := 256
 
-WAYLAND_OUTPUTS             := $(WAYLAND_COMPOSITOR_ELF) $(WAYLAND_TEST_ELF) $(KEYMAP_US) $(ICON_PACK) $(TOOLKIT_LIBRARY) $(INTER_FONT) \
+WAYLAND_OUTPUTS             := $(WAYLAND_COMPOSITOR_ELF) $(WAYLAND_TEST_ELF) $(KEYMAP_ARCHIVE) $(ICON_PACK) $(TOOLKIT_LIBRARY) $(INTER_FONT) \
                                $(SETUP_ELF) $(LOGO_IMAGE)
 
 -include $(WAYLAND_COMPOSITOR_OBJECTS:.o=.d) $(TOOLKIT_OBJECTS:.o=.d) $(SETUP_OBJECTS:.o=.d) $(WAYLAND_BUILD)/xdg-shell-protocol.d $(WAYLAND_BUILD)/wayland_test.d
@@ -80,7 +85,7 @@ $(ICON_PACK): tools/pack_icons.py $(WAYLAND_COMPOSITOR_SOURCES) $(TOOLKIT_SOURCE
 	python3 tools/pack_icons.py --icons docs/design/icons --output $@ $(WAYLAND_COMPOSITOR_SOURCES) $(TOOLKIT_SOURCES) $(SETUP_SOURCES)
 
 $(WAYLAND_COMPOSITOR_ELF): $(WAYLAND_COMPOSITOR_OBJECTS) $(WAYLAND_BUILD)/xdg-shell-protocol.o
-	gcc $^ -o $@ $(shell pkg-config --libs $(WAYLAND_COMPOSITOR_PACKAGES)) -lm
+	gcc $^ -o $@ $(shell pkg-config --libs $(WAYLAND_COMPOSITOR_PACKAGES)) -lz -lm
 	@echo "[LD] $@"
 
 $(HARFBUZZ_SOURCE):
@@ -113,12 +118,13 @@ $(TOOLKIT_LIBRARY): $(TOOLKIT_OBJECTS) $(WAYLAND_BUILD)/icon.o $(WAYLAND_BUILD)/
 	@echo "[LD] $@"
 
 $(WAYLAND_BUILD)/setup_wizard/%.o: distribution/desktop/setup_wizard/%.c
-	@mkdir -p $(WAYLAND_BUILD)/setup_wizard
-	gcc $(WAYLAND_CFLAGS) $(shell pkg-config --cflags xkbcommon) -c $< -o $@
+	@mkdir -p $(dir $@)
+	gcc $(WAYLAND_CFLAGS) -Idistribution/desktop/setup_wizard -Idistribution/userspace/time_sync $(shell pkg-config --cflags xkbcommon) -c $< -o $@
 	@echo "[CC] $<"
 
-$(SETUP_ELF): $(SETUP_OBJECTS) $(TOOLKIT_LIBRARY)
-	gcc $(SETUP_OBJECTS) -o $@ -L$(WAYLAND_BUILD) -l:$(TOOLKIT_LIBRARY_NAME)
+# The wizard sets the clock and the time zone with the time daemon's code (distribution/time.mk).
+$(SETUP_ELF): $(SETUP_OBJECTS) $(SYSTEM_CLOCK_OBJECT) $(TOOLKIT_LIBRARY)
+	gcc $(SETUP_OBJECTS) $(SYSTEM_CLOCK_OBJECT) -o $@ -L$(WAYLAND_BUILD) -l:$(TOOLKIT_LIBRARY_NAME) -lcrypt -lm
 	@echo "[LD] $@"
 
 $(LOGO_IMAGE): tools/make_logo_image.py docs/design/ocarina-logo-source.png
@@ -135,10 +141,16 @@ $(WAYLAND_TEST_ELF): $(WAYLAND_BUILD)/wayland_test.o $(WAYLAND_BUILD)/xdg-shell-
 
 $(KEYMAP_COMPILER): tools/compile_keymap.c
 	@mkdir -p $(WAYLAND_BUILD)
-	gcc -std=c11 -O2 -Wall -Wextra $< -o $@ $(shell pkg-config --cflags --libs xkbcommon)
+	gcc -std=c11 -O2 -Wall -Wextra $< -o $@ $(shell pkg-config --cflags --libs xkbcommon) -lz
 
-$(KEYMAP_US): $(KEYMAP_COMPILER)
-	$(KEYMAP_COMPILER) us $@
+$(KEYMAP_TREE)/usr/share/ocarina/keymaps/%.xkb.gz: $(KEYMAP_COMPILER)
+	@mkdir -p $(dir $@)
+	$(KEYMAP_COMPILER) $* $@
+
+# Every shipped keymap and the layout table in one boot module the kernel unpacks (archive:keymaps).
+$(KEYMAP_ARCHIVE): $(KEYMAP_FILES) $(KEYBOARD_LAYOUT_TABLE) tools/cpio_archive.py
+	cp $(KEYBOARD_LAYOUT_TABLE) $(KEYMAP_TREE)/usr/share/ocarina/keyboard-layouts.table
+	python3 tools/cpio_archive.py $(KEYMAP_TREE) $@
 
 # After make iso: the release ISO plus the upstream-libwayland test client as a service (make test step 29, docs/desktop/compositor.md).
 WAYLAND_TEST_ISO := ocarina-wayland-test.iso

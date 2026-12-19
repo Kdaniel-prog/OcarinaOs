@@ -7,12 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
 
 #define SEAT_VERSION          7
-#define KEYMAP_PATH           "/usr/share/ocarina/keymaps/us.xkb"
 #define INPUT_DIRECTORY       "/dev/input"
 #define EVENTS_PER_READ       64
 #define WHEEL_STEP            10.0     /* wl_pointer.axis units per wheel notch, like libinput */
@@ -207,14 +205,6 @@ void seat_begin_move(compositor_t *compositor, window_t *window) {
 
 static const struct wl_keyboard_interface keyboard_implementation = { resource_release };
 
-static void keyboard_send_modifiers(seat_t *seat, struct wl_resource *keyboard, uint32_t serial) {
-    wl_keyboard_send_modifiers(keyboard, serial,
-                               xkb_state_serialize_mods(seat->xkb_state, XKB_STATE_MODS_DEPRESSED),
-                               xkb_state_serialize_mods(seat->xkb_state, XKB_STATE_MODS_LATCHED),
-                               xkb_state_serialize_mods(seat->xkb_state, XKB_STATE_MODS_LOCKED),
-                               xkb_state_serialize_layout(seat->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE));
-}
-
 static void keyboard_send_enter(seat_t *seat, struct wl_resource *keyboard, uint32_t serial) {
     struct wl_array keys;
     wl_array_init(&keys);
@@ -244,6 +234,7 @@ void seat_focus_window(compositor_t *compositor, window_t *window) {
 
 static void seat_key(compositor_t *compositor, uint32_t key, int pressed) {
     seat_t *seat = &compositor->seat;
+    if (keyboard_layout_key(compositor, key, pressed)) return;
     enum xkb_state_component changed = xkb_state_update_key(seat->xkb_state, key + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
     uint32_t serial = wl_display_next_serial(compositor->display);
     struct wl_resource *keyboard;
@@ -253,24 +244,6 @@ static void seat_key(compositor_t *compositor, uint32_t key, int pressed) {
                              pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
         if (changed) keyboard_send_modifiers(seat, keyboard, serial);
     }
-}
-
-static int keymap_load(seat_t *seat) {
-    seat->xkb_context = xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES | XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
-    FILE *file = seat->xkb_context ? fopen(KEYMAP_PATH, "re") : NULL;
-    if (!file) { fprintf(stderr, "[wayland] no keymap at " KEYMAP_PATH "\n"); return -1; }
-    seat->keymap = xkb_keymap_new_from_file(seat->xkb_context, file, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    fclose(file);
-    seat->xkb_state = seat->keymap ? xkb_state_new(seat->keymap) : NULL;
-    char *text = seat->xkb_state ? xkb_keymap_get_as_string(seat->keymap, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
-    if (!text) return -1;
-    seat->keymap_size = (uint32_t)strlen(text) + 1;
-    seat->keymap_file = memfd_create("ocarina-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    int written = seat->keymap_file >= 0 && write(seat->keymap_file, text, seat->keymap_size) == (ssize_t)seat->keymap_size;
-    free(text);
-    if (!written) return -1;
-    fcntl(seat->keymap_file, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
-    return 0;
 }
 
 /* ── wl_seat ───────────────────────────────────────────────────────────── */
@@ -290,7 +263,7 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *reso
     if (!keyboard) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(keyboard, &keyboard_implementation, compositor, resource_unlink);
     wl_list_insert(&seat->keyboards, wl_resource_get_link(keyboard));
-    wl_keyboard_send_keymap(keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, seat->keymap_file, seat->keymap_size);
+    keyboard_send_keymap(seat, keyboard);
     if (wl_resource_get_version(keyboard) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION)
         wl_keyboard_send_repeat_info(keyboard, KEY_REPEAT_RATE, KEY_REPEAT_DELAY);
     if (resource_belongs_to(keyboard, seat->keyboard_focus))
@@ -417,7 +390,7 @@ int seat_initialize(compositor_t *compositor) {
     seat->cursor_hotspot_y = CURSOR_HOTSPOT_Y;
     compositor->icons = icon_library_open(ICON_PACK_PATH);
     compositor->default_cursor = default_cursor_create(compositor->icons);
-    if (!compositor->default_cursor || keymap_load(seat) < 0) return -1;
+    if (!compositor->default_cursor || keyboard_layout_initialize(compositor) < 0) return -1;
     input_devices_open(compositor);
     return wl_global_create(compositor->display, &wl_seat_interface, SEAT_VERSION, compositor, seat_bind) ? 0 : -1;
 }
