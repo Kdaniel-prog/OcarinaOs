@@ -55,7 +55,7 @@ make run-uefi   # UEFI + virtio-vga (needs ovmf)
 Toolchain: `x86_64-linux-gnu-gcc`, `x86_64-linux-gnu-ld`, `nasm -f elf64`, `xorriso`, host `gcc` with `libwayland-dev`, `wayland-protocols`, `libpixman-1-dev`, `libxkbcommon-dev`, `libfreetype-dev` and `g++` (the compositor and the UI toolkit; HarfBuzz and Inter are fetched by `tools/fetch_release.sh`), `qemu-system-x86_64` (QEMU 11.1 + virglrenderer 1.3 from source in `/usr/local` on the WSL2 host, for Venus; see docs/testing.md).
 Skills: `/build`, `/test`, `/run`, `/status`, plus `clean-code` and `os-architecture` (loaded automatically by context).
 
-A good boot prints `Hello from Linux/Windows/macOS userspace!`, then `[wayland] output <width>x<height> on /dev/fb0`
+A good boot prints `Hello from Linux userspace!` (and the Windows and macOS lines), then `[wayland] output <width>x<height> on /dev/fb0`
 and `[wayland] listening on wayland-0`.
 
 ## Layout
