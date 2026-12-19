@@ -101,9 +101,13 @@ static kms_driver_t version_check(int card, int linux_graphics) {
     version.name = (uint64_t)name;
     if (drm_ioctl(card, DRM_IOCTL_VERSION, &version)) return fail("DRM_IOCTL_VERSION (name)");
     name[version.name_len] = '\0';
-    serial_log("[drm-test] driver ");
-    serial_log(name);
-    log_number(" version ", (uint32_t)version.version_major, ".");
+    char prefix[NAME_BUFFER_SIZE + 32];   // one write: lines of programs starting at the same time cannot split it
+    char *end = prefix;
+    for (const char *text = "[drm-test] driver "; *text; text++) *end++ = *text;
+    for (const char *text = name; *text; text++) *end++ = *text;
+    for (const char *text = " version "; *text; text++) *end++ = *text;
+    *end = '\0';
+    log_number(prefix, (uint32_t)version.version_major, ".");
     log_number("", (uint32_t)version.version_minor, "\n");
     if (str_eq(name, "simpledrm")) return DRIVER_FIRMWARE;
     if (str_eq(name, "bochs-drm") && linux_graphics) return DRIVER_LINUX_BOCHS;
