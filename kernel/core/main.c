@@ -44,6 +44,7 @@
 #include "compatibility/windows/nt_syscall.h"
 #include "vfs/vfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "vfs/pseudo_filesystems/ramfs/boot_archive.h"
 #include "vfs/pseudo_filesystems/devfs/devfs.h"
 #include "vfs/pseudo_filesystems/procfs/procfs.h"
 #include "compatibility/linux/process/proc/process_files.h"
@@ -166,6 +167,11 @@ static void boot_module_install(const module_directories_t *directories, const s
     const char *name;
     if (command_line[0] == '/') {
         module_install_at_path(command_line, module);
+        return;
+    }
+    if ((name = module_name_after_prefix(command_line, "archive:"))) {
+        serial_puts(boot_archive_install(module->address, module->size) < 0 ? "[VFS] archive: damaged " : "[VFS] archive: unpacked ");
+        serial_puts(name); serial_puts("\n");
         return;
     }
     if ((name = module_name_after_prefix(command_line, "firmware:"))) {

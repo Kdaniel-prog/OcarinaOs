@@ -26,6 +26,8 @@
 #define CMOS_24_HOUR_MODE       0x02
 #define CMOS_PM_BIT             0x80
 #define CMOS_CENTURY_BASE       2000
+#define CMOS_YEARS              100    /* the clock keeps two year digits */
+#define CMOS_SET_BIT            0x80   /* status B: updates stop while the time is written */
 #define CMOS_READ_ATTEMPTS      8      /* an update takes under 2 ms and happens once per second */
 #define SECONDS_PER_MINUTE      60
 #define SECONDS_PER_HOUR        3600
@@ -78,6 +80,33 @@ static int64_t days_from_civil(int64_t year, uint32_t month, uint32_t day) {
     return era * 146097 + (int64_t)day_of_era - 719468;
 }
 
+/* Year, month and day of a day count since 1970-01-01 (Howard Hinnant's civil_from_days). */
+static void civil_from_days(int64_t days, rtc_date_t *date) {
+    days += 719468;
+    int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+    uint32_t day_of_era = (uint32_t)(days - era * 146097);
+    uint32_t year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    uint32_t day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    uint32_t month_index = (5 * day_of_year + 2) / 153;
+    date->day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    date->month = month_index < 10 ? month_index + 3 : month_index - 9;
+    date->year = (int64_t)year_of_era + era * 400 + (date->month <= 2);
+}
+
+rtc_date_t rtc_date_from_unix_seconds(int64_t seconds) {
+    int64_t days = seconds / SECONDS_PER_DAY, rest = seconds % SECONDS_PER_DAY;
+    if (rest < 0) { rest += SECONDS_PER_DAY; days--; }
+    rtc_date_t date = { .hours = (uint32_t)(rest / SECONDS_PER_HOUR), .minutes = (uint32_t)(rest % SECONDS_PER_HOUR / SECONDS_PER_MINUTE),
+                        .seconds = (uint32_t)(rest % SECONDS_PER_MINUTE) };
+    civil_from_days(days, &date);
+    return date;
+}
+
+int64_t rtc_unix_seconds_from_date(const rtc_date_t *date) {
+    return days_from_civil(date->year, date->month, date->day) * SECONDS_PER_DAY +
+           date->hours * SECONDS_PER_HOUR + date->minutes * SECONDS_PER_MINUTE + date->seconds;
+}
+
 /* Two equal snapshots taken outside an update are consistent (no carry between the reads). */
 static rtc_snapshot_t rtc_read_consistent(void) {
     rtc_snapshot_t previous = rtc_snapshot();
@@ -102,8 +131,8 @@ int64_t rtc_read_unix_seconds(void) {
         day = from_bcd((uint8_t)day); month = from_bcd((uint8_t)month); year = from_bcd((uint8_t)year);
     }
     if (!(snapshot.status_b & CMOS_24_HOUR_MODE)) hours = (hours % HOURS_PER_HALF_DAY) + (pm ? HOURS_PER_HALF_DAY : 0);
-    int64_t days = days_from_civil(CMOS_CENTURY_BASE + (int64_t)year, month, day);
-    return days * SECONDS_PER_DAY + hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds;
+    rtc_date_t date = { CMOS_CENTURY_BASE + (int64_t)year, month, day, hours, minutes, seconds };
+    return rtc_unix_seconds_from_date(&date);
 }
 
 /* ── Alarm: seconds, minutes and hours registers, so at most a day ahead (Linux rtc-cmos without a day alarm) ── */
@@ -121,6 +150,24 @@ static uint8_t hours_to_cmos(uint32_t hours, uint8_t status_b) {
     if (status_b & CMOS_24_HOUR_MODE) return to_cmos(hours, status_b);
     uint32_t half_day_hours = hours % HOURS_PER_HALF_DAY ? hours % HOURS_PER_HALF_DAY : HOURS_PER_HALF_DAY;
     return (uint8_t)(to_cmos(half_day_hours, status_b) | (hours >= HOURS_PER_HALF_DAY ? CMOS_PM_BIT : 0));
+}
+
+/* As Linux mc146818_set_time: the SET bit stops updates while the registers are written. */
+int rtc_write_unix_seconds(int64_t seconds) {
+    rtc_date_t date = rtc_date_from_unix_seconds(seconds);
+    if (date.year < CMOS_CENTURY_BASE || date.year >= CMOS_CENTURY_BASE + CMOS_YEARS) return -1;
+    uint64_t flags = spinlock_acquire_save(&cmos_lock);
+    uint8_t status_b = cmos_read(CMOS_STATUS_B);
+    cmos_write(CMOS_STATUS_B, status_b | CMOS_SET_BIT);
+    cmos_write(CMOS_YEAR, to_cmos((uint32_t)(date.year - CMOS_CENTURY_BASE), status_b));
+    cmos_write(CMOS_MONTH, to_cmos(date.month, status_b));
+    cmos_write(CMOS_DAY, to_cmos(date.day, status_b));
+    cmos_write(CMOS_HOURS, hours_to_cmos(date.hours, status_b));
+    cmos_write(CMOS_MINUTES, to_cmos(date.minutes, status_b));
+    cmos_write(CMOS_SECONDS, to_cmos(date.seconds, status_b));
+    cmos_write(CMOS_STATUS_B, status_b & (uint8_t)~CMOS_SET_BIT);
+    spinlock_release_restore(&cmos_lock, flags);
+    return 0;
 }
 
 /* Interrupts off, cmos_lock held: 0 disarms. */

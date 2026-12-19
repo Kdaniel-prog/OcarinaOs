@@ -53,6 +53,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/hal/platform/time/system_timer.c \
             kernel/hal/platform/time/hpet.c \
             kernel/hal/platform/time/rtc.c \
+            kernel/hal/platform/time/rtc_device.c \
             kernel/hal/cpu/cpu.c \
             kernel/hal/cpu/suspend/cpu_state.c \
             kernel/hal/cpu/suspend/cpu_suspend.c \
@@ -170,6 +171,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/vfs/cache/dentry.c \
             kernel/vfs/notify.c \
             kernel/vfs/pseudo_filesystems/ramfs/ramfs.c \
+            kernel/vfs/pseudo_filesystems/ramfs/boot_archive.c \
             kernel/vfs/pseudo_filesystems/devfs/devfs.c \
             kernel/vfs/pseudo_filesystems/procfs/procfs.c \
             kernel/vfs/pseudo_filesystems/sysfs/sysfs.c \
