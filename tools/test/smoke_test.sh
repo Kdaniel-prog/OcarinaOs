@@ -914,6 +914,8 @@ if [ "$install_test_available" -eq 1 ] && [ "$uefi_variables_available" -eq 1 ];
 fi
 bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/storage.report" 2>&1 &
 bash tools/test/hardware/system_sleep.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sleep.report" 2>&1 &
+bash tools/test/hardware/usb/usb_audio.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/usb_audio.report" 2>&1 &
+bash tools/test/hardware/usb/webcam.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/webcam.report" 2>&1 &
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1170,6 +1172,13 @@ fi
 echo "== 30. System sleep (q35, 4 CPUs: S3 and s2idle woken by the RTC alarm, QMP, a USB key and the power button)"
 cat "$work_directory/sleep.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/sleep.report")))
+echo "== 31. USB audio (QEMU usb-audio UAC1 multi=on, usb-redir UAC2 headset and UAC1 microphone, unplug while streaming)"
+cat "$work_directory/usb_audio.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/usb_audio.report")))
+
+echo "== 32. USB webcams (usb-redir UVC cameras: isochronous, bulk, malformed; V4L2 streaming, unplug while streaming)"
+cat "$work_directory/webcam.report"
+failures=$((failures + $(grep -c '^  FAIL' "$work_directory/webcam.report")))
 
 echo
 report_stuck_processes "$work_directory"

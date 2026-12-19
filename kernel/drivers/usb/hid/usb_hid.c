@@ -141,7 +141,9 @@ static void report_received(void *context, uint8_t completion_code, uint32_t len
     if (report_submit(hid) != 0) hid->needs_restart = 1;
 }
 
+/* The xHCI lock (recursive) orders this against report_received, which writes the restart fields under it. */
 static void hid_poll(void) {
+    xhci_lock_acquire();
     for (int index = 0; index < HID_MAXIMUM_DEVICES; index++) {
         usb_hid_device_t *hid = hid_devices[index];
         if (!hid || !hid->needs_restart || hid->restart_count >= HID_RESTART_LIMIT) continue;
@@ -150,6 +152,7 @@ static void hid_poll(void) {
         if (xhci_endpoint_recover(hid->device->controller, hid->device->slot_id, hid->endpoint_address) == 0)
             report_submit(hid);
     }
+    xhci_lock_release();
 }
 
 static void hid_disconnect(void *driver_data) {
