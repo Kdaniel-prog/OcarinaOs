@@ -117,6 +117,7 @@ static void segment_label(toolkit_canvas_t *canvas, const segment_t *segment, co
     toolkit_text_t first = { title, area->x + SEGMENT_PADDING_X, 0, TITLE_SIZE, ocarina ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR, color, 0 };
     toolkit_text_t second = { detail, first.x, 0, DETAIL_SIZE, TOOLKIT_WEIGHT_REGULAR, faded(ocarina ? OCARINA_DETAIL_COLOR : DETAIL_COLOR, erased), 0 };
     float room = area->width - 2 * SEGMENT_PADDING_X;
+    if (segment->partition && segment->partition->kind == SETUP_PARTITION_ESP && toolkit_text_width(canvas, &first) > room) first.text = "EFI";
     if (!title[0] || toolkit_text_width(canvas, &first) > room) return;
     int both = detail[0] && toolkit_text_width(canvas, &second) <= room;
     float first_height = toolkit_text_line_height(canvas, TITLE_SIZE), second_height = both ? toolkit_text_line_height(canvas, DETAIL_SIZE) : 0;

@@ -32,6 +32,7 @@ void setup_answers_follow_language(setup_answers_t *answers) {
 
 void setup_answers_initialize(setup_answers_t *answers) {
     *answers = (setup_answers_t){ .language = 0, .text_size = SETUP_TEXT_SIZE_LARGE, .edition = SETUP_EDITION_PERSONAL,
+                                  .accessibility = { 1, SETUP_VOICE_CALM, 1.0f, 0, 0 },
                                   .privacy = { SETUP_PERMISSION_ASK, SETUP_PERMISSION_ASK, 0, 1, 0 },
                                   .apps = setup_apps_recommended(),
                                   .clock_automatic = 1, .time_zone_automatic = 1 };
@@ -46,12 +47,31 @@ static int locale_format(const setup_answers_t *answers, char *buffer, size_t ca
     return snprintf(buffer, capacity, "LANG=%s.UTF-8\n", setup_languages[answers->language].locale);
 }
 
+/* A layout table name "us-intl" is the XKB layout "us" with the variant "intl". */
+static void layout_split(const char *name, char layout[SETUP_KEYBOARD_LAYOUT_CAPACITY], char variant[SETUP_KEYBOARD_LAYOUT_CAPACITY]) {
+    int length = (int)strcspn(name, "-");
+    snprintf(layout, SETUP_KEYBOARD_LAYOUT_CAPACITY, "%.*s", length, name);
+    snprintf(variant, SETUP_KEYBOARD_LAYOUT_CAPACITY, "%s", name[length] ? name + length + 1 : "");
+}
+
+/* "layout=hu,us" and "variant=,intl": comma lists the compositor reads (docs/desktop/compositor.md#keyboard-layouts). */
 static int keyboard_format(const setup_answers_t *answers, char *buffer, size_t capacity) {
-    return snprintf(buffer, capacity, "layout=%s\n", answers->keyboard_layout);
+    char layout[2][SETUP_KEYBOARD_LAYOUT_CAPACITY], variant[2][SETUP_KEYBOARD_LAYOUT_CAPACITY];
+    layout_split(answers->keyboard_layout, layout[0], variant[0]);
+    if (!answers->keyboard_second_layout[0]) return snprintf(buffer, capacity, "layout=%s\nvariant=%s\n", layout[0], variant[0]);
+    layout_split(answers->keyboard_second_layout, layout[1], variant[1]);
+    return snprintf(buffer, capacity, "layout=%s,%s\nvariant=%s,%s\n", layout[0], layout[1], variant[0], variant[1]);
+}
+
+static const char *yes_no(int value) {
+    return value ? "yes" : "no";
 }
 
 static int accessibility_format(const setup_answers_t *answers, char *buffer, size_t capacity) {
-    return snprintf(buffer, capacity, "text_scale=%.2f\n", (double)setup_answers_scale(answers));
+    const setup_accessibility_t *accessibility = &answers->accessibility;
+    return snprintf(buffer, capacity, "text_scale=%.2f\nread_aloud=%s\nvoice=%s\nspeech_speed=%.1f\nhigh_contrast=%s\nreduce_motion=%s\n",
+                    (double)setup_answers_scale(answers), yes_no(accessibility->read_aloud), setup_voices[accessibility->voice].variant,
+                    (double)accessibility->speed, yes_no(accessibility->high_contrast), yes_no(accessibility->reduce_motion));
 }
 
 static int edition_format(const setup_answers_t *answers, char *buffer, size_t capacity) {
@@ -65,7 +85,7 @@ static int privacy_format(const setup_answers_t *answers, char *buffer, size_t c
     const setup_privacy_t *privacy = &answers->privacy;
     return snprintf(buffer, capacity, "camera=%s\nmicrophone=%s\nlocation=%s\nfiles=%s\nerror_reports=%s\n", permission_names[privacy->camera],
                     permission_names[privacy->microphone], privacy->location ? "ask" : "never", privacy->ask_before_files ? "ask" : "allow",
-                    privacy->error_reports ? "yes" : "no");
+                    yes_no(privacy->error_reports));
 }
 
 /* One line per app of the catalogue, "chrome=yes", for the first-start app installer (U2). */

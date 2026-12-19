@@ -63,8 +63,14 @@ typedef struct {
 
 /* The page rows, one per page_<name>.c, listed in pages[] in navigation.c. */
 extern const setup_page_t setup_page_language;
+extern const setup_page_t setup_page_accessibility;
+extern const setup_page_t setup_page_keyboard;
+extern const setup_page_t setup_page_time_zone;
+extern const setup_page_t setup_page_date_time;
+extern const setup_page_t setup_page_network;
 extern const setup_page_t setup_page_edition;
 extern const setup_page_t setup_page_disk;
+extern const setup_page_t setup_page_account;
 extern const setup_page_t setup_page_privacy;
 extern const setup_page_t setup_page_apps;
 extern const setup_page_t setup_page_summary;
@@ -95,8 +101,17 @@ setup_layout_t setup_frame_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard
 void setup_frame_controls_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout);
 /* The page's note at the left of the footer. */
 void setup_footer_note(toolkit_canvas_t *canvas, const setup_layout_t *layout, const char *icon, const char *text);
-/* Speaks the page's heading; until the voice service exists (UI-4) it goes to the log. */
+/* Speaks the step and the page's heading through the voice service. */
 void setup_read_aloud(const setup_wizard_t *wizard);
+
+/* accessibility/page_accessibility.c: the voices, and the page's answers applied to the window. */
+typedef struct {
+    const char *name, *description, *variant;   /* "Anna", "Female · calm", the eSpeak NG variant "f1" */
+} setup_voice_option_t;
+
+extern const setup_voice_option_t setup_voices[SETUP_VOICE_COUNT];
+/* Text size, high contrast and the voice of the answers, from the next frame on. */
+void setup_accessibility_apply(setup_wizard_t *wizard);
 
 /* parts.c: small pieces several pages draw. */
 typedef enum {
@@ -117,8 +132,10 @@ typedef struct {
 void setup_pill_draw(toolkit_canvas_t *canvas, const setup_pill_t *pill);
 float setup_pill_width(toolkit_canvas_t *canvas, const setup_pill_t *pill);
 float setup_pill_height(toolkit_canvas_t *canvas);
-/* Draws text centred on the x coordinate centre (wrapped text as one block); returns its height. */
+/* Draws text centred on the x coordinate centre, wrapped at text.maximum_width (0: one line), each line centred; returns its height. */
 float setup_centred_text(toolkit_canvas_t *canvas, toolkit_text_t text, float centre);
+/* The same, measuring only unless draw is set. */
+float setup_centred_lines(toolkit_canvas_t *canvas, const toolkit_text_t *text, float centre, int draw);
 
 typedef struct {
     toolkit_rectangle_t area;         /* the logo or icon it glows behind */
@@ -137,9 +154,10 @@ void  setup_size_format(uint64_t bytes, char *buffer, size_t capacity);
 /* A secondary line with a 16 px icon in front ("Change it later in Settings"); returns its height. */
 float setup_hint_draw(toolkit_canvas_t *canvas, const char *icon, const char *text, const toolkit_rectangle_t *area);
 
-/* A page body taller than the window scrolls with the wheel, and follows the keyboard focus. */
+/* A page body taller than the window scrolls with the wheel, and follows the keyboard focus; scrolled areas nest. */
 typedef struct {
-    float offset, content_height;
+    float          offset, content_height;
+    toolkit_clip_t saved;             /* the clip around the scrolled area, restored by setup_scroll_end */
 } setup_scroll_t;
 
 /* Clips to the area, takes the wheel and returns the y the content starts at. */
@@ -170,5 +188,7 @@ typedef struct {
 } setup_card_t;
 
 float setup_card_height(toolkit_canvas_t *canvas, const setup_card_t *card, float width);
+/* Stacks the control (control_height tall) under the heading when beside it the text would get narrower than its title or 160 px. */
+void  setup_card_fit(toolkit_canvas_t *canvas, setup_card_t *card, float width, float control_height);
 /* Draws the card and returns the area of its control: at the right, or below the heading of a stacked card. */
 toolkit_rectangle_t setup_card_draw(toolkit_canvas_t *canvas, const setup_card_t *card, const toolkit_rectangle_t *area, setup_card_position_t position);

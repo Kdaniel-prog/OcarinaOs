@@ -1,9 +1,8 @@
 /* distribution/desktop/setup_wizard/privacy/page_privacy.c — page 10: what apps may use, saved to /etc/ocarina/privacy.conf (docs/design/setup-privacy-mockup.png). */
 #include "setup_wizard.h"
-#include <stddef.h>
-#include <string.h>
 
 #define SIDE_WIDTH             400.0f
+#define SIDE_SHARE             0.36f         /* the side column takes at most this share of the body */
 #define COLUMN_GAP             24.0f
 #define TOGGLE_WIDTH           78.0f
 #define CAMERA_GROUP           1
@@ -34,7 +33,6 @@
 #define SAMPLE_BUTTON_GAP      8.0f
 #define SAMPLE_BUTTON_RADIUS   6.0f
 #define SAMPLE_BUTTON_TEXT     15.0f
-#define SAMPLE_LINE_CAPACITY   128
 #define INFO_PADDING_X         18.0f
 #define INFO_PADDING_Y         16.0f
 #define INFO_RADIUS            8.0f
@@ -106,7 +104,7 @@ static float question_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, int
     return height;
 }
 
-static void defaults_note(toolkit_canvas_t *canvas, float x, float y, float width) {
+static float defaults_note(toolkit_canvas_t *canvas, float x, float y, float width) {
     toolkit_text_t text = { "These are the defaults for all apps. Later, set each app in Settings → Privacy & permissions.", x + NOTE_PADDING_X + NOTE_ICON_SIZE + NOTE_ICON_GAP,
                             y + NOTE_PADDING_Y, NOTE_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_PRIMARY,
                             width - 2 * NOTE_PADDING_X - NOTE_ICON_SIZE - NOTE_ICON_GAP };
@@ -115,34 +113,6 @@ static void defaults_note(toolkit_canvas_t *canvas, float x, float y, float widt
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_settings_20_regular", { x + NOTE_PADDING_X, y + (height - NOTE_ICON_SIZE) / 2, NOTE_ICON_SIZE, NOTE_ICON_SIZE },
                                                  TOOLKIT_COLOR_TEXT_PRIMARY });
     toolkit_draw_text(canvas, &text);
-}
-
-/* Wraps at spaces and centres each line like text-align: center; returns the height, drawing only when asked. */
-static float centred_text(toolkit_canvas_t *canvas, const toolkit_text_t *text, int draw) {
-    char line[SAMPLE_LINE_CAPACITY];
-    toolkit_text_t piece = *text;
-    piece.text = line;
-    piece.maximum_width = 0;
-    float line_height = toolkit_text_line_height(canvas, text->size), height = 0;
-    for (const char *rest = text->text; *rest; height += line_height) {
-        size_t fitting = 0;
-        for (const char *space = rest;; space++) {
-            space = strchr(space, ' ');
-            size_t candidate = space ? (size_t)(space - rest) : strlen(rest);
-            if (candidate >= sizeof(line)) break;
-            memcpy(line, rest, candidate);
-            line[candidate] = '\0';
-            if (fitting && toolkit_text_width(canvas, &piece) > text->maximum_width) break;
-            fitting = candidate;
-            if (!space) break;
-        }
-        if (!fitting) break;
-        line[fitting] = '\0';
-        piece.x = text->x + (text->maximum_width - toolkit_text_width(canvas, &piece)) / 2;
-        piece.y = text->y + height;
-        if (draw) toolkit_draw_text(canvas, &piece);
-        for (rest += fitting; *rest == ' '; rest++) {}
-    }
     return height;
 }
 
@@ -154,7 +124,7 @@ static void sample_button_draw(toolkit_canvas_t *canvas, int index, const toolki
     toolkit_text_t label = { sample_buttons[index], button->x, button->y + (button->height - toolkit_text_line_height(canvas, SAMPLE_BUTTON_TEXT)) / 2,
                              SAMPLE_BUTTON_TEXT, accent ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR,
                              accent ? TOOLKIT_COLOR_TEXT_ON_ACCENT : TOOLKIT_COLOR_TEXT_PRIMARY, button->width };
-    centred_text(canvas, &label, 1);
+    setup_centred_lines(canvas, &label, button->x + button->width / 2, 1);
 }
 
 static float sample_buttons_draw(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, int draw) {
@@ -169,13 +139,13 @@ static float sample_content(toolkit_canvas_t *canvas, const toolkit_rectangle_t 
     float y = area->y;
     if (draw) toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_video_48_color", { area->x + (area->width - SAMPLE_ICON_SIZE) / 2, y, SAMPLE_ICON_SIZE, SAMPLE_ICON_SIZE }, 0 });
     y += SAMPLE_ICON_SIZE + SAMPLE_GAP;
-    y += centred_text(canvas, &(toolkit_text_t){ "“Video calls” wants to use your camera", area->x, y, SAMPLE_TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD,
-                                                 TOOLKIT_COLOR_TEXT_PRIMARY, area->width }, draw) + SAMPLE_GAP;
-    y += centred_text(canvas, &(toolkit_text_t){ "It needs the camera to show you to the person you are calling.", area->x, y, SAMPLE_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR,
-                                                 TOOLKIT_COLOR_TEXT_SECONDARY, area->width }, draw) + SAMPLE_GAP + SAMPLE_ACTIONS_TOP;
+    y += setup_centred_lines(canvas, &(toolkit_text_t){ "“Video calls” wants to use your camera", area->x, y, SAMPLE_TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD,
+                                                 TOOLKIT_COLOR_TEXT_PRIMARY, area->width }, area->x + area->width / 2, draw) + SAMPLE_GAP;
+    y += setup_centred_lines(canvas, &(toolkit_text_t){ "It needs the camera to show you to the person you are calling.", area->x, y, SAMPLE_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR,
+                                                 TOOLKIT_COLOR_TEXT_SECONDARY, area->width }, area->x + area->width / 2, draw) + SAMPLE_GAP + SAMPLE_ACTIONS_TOP;
     y += sample_buttons_draw(canvas, &(toolkit_rectangle_t){ area->x, y, area->width, 0 }, draw) + SAMPLE_GAP;
-    y += centred_text(canvas, &(toolkit_text_t){ "Your answer counts for this app only.", area->x, y, SAMPLE_SMALL_SIZE, TOOLKIT_WEIGHT_REGULAR,
-                                                 TOOLKIT_COLOR_TEXT_SECONDARY, area->width }, draw);
+    y += setup_centred_lines(canvas, &(toolkit_text_t){ "Your answer counts for this app only.", area->x, y, SAMPLE_SMALL_SIZE, TOOLKIT_WEIGHT_REGULAR,
+                                                 TOOLKIT_COLOR_TEXT_SECONDARY, area->width }, area->x + area->width / 2, draw);
     return y - area->y;
 }
 
@@ -187,7 +157,7 @@ static float sample_draw(toolkit_canvas_t *canvas, float x, float y, float width
     return height;
 }
 
-static void info_card(toolkit_canvas_t *canvas, float x, float y, float width) {
+static float info_card(toolkit_canvas_t *canvas, float x, float y, float width) {
     float text_x = x + INFO_PADDING_X + INFO_ICON_SIZE + INFO_GAP, text_width = x + width - INFO_PADDING_X - text_x;
     toolkit_text_t title = { "No ads, no selling", text_x, y + INFO_PADDING_Y, INFO_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, text_width };
     toolkit_text_t text = { "OcarinaOs shows no ads and never sells what you do on this computer.", text_x, 0, INFO_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR,
@@ -199,17 +169,21 @@ static void info_card(toolkit_canvas_t *canvas, float x, float y, float width) {
     toolkit_draw_text(canvas, &title);
     text.y = title.y + title_height + INFO_TITLE_BOTTOM;
     toolkit_draw_text(canvas, &text);
+    return height;
 }
 
 static void privacy_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
+    static setup_scroll_t scroll;
     const toolkit_rectangle_t *body = &layout->body;
-    toolkit_rectangle_t column = { body->x, body->y, body->width - SIDE_WIDTH - COLUMN_GAP, 0 };
+    float side_width = body->width * SIDE_SHARE < SIDE_WIDTH ? body->width * SIDE_SHARE : SIDE_WIDTH, top = setup_scroll_begin(canvas, &scroll, body);
+    toolkit_rectangle_t column = { body->x, top, body->width - side_width - COLUMN_GAP, 0 };
     for (int index = 0; index < QUESTION_COUNT; index++) column.y += question_draw(canvas, wizard, index, &column) + SETUP_CARD_GROUP_GAP;
-    defaults_note(canvas, column.x, column.y - SETUP_CARD_GROUP_GAP + NOTE_TOP, column.width);
-    float side_x = body->x + body->width - SIDE_WIDTH, y = body->y;
+    float note_y = column.y - SETUP_CARD_GROUP_GAP + NOTE_TOP, left = note_y + defaults_note(canvas, column.x, note_y, column.width);
+    float side_x = body->x + body->width - side_width, y = top;
     y += toolkit_draw_text(canvas, &(toolkit_text_t){ "This is how an app asks", side_x, y, LABEL_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, 0 }) + LABEL_BOTTOM;
-    y += sample_draw(canvas, side_x, y, SIDE_WIDTH) + SIDE_GAP;
-    info_card(canvas, side_x, y, SIDE_WIDTH);
+    y += sample_draw(canvas, side_x, y, side_width) + SIDE_GAP;
+    y += info_card(canvas, side_x, y, side_width);
+    setup_scroll_end(canvas, &scroll, body, left > y ? left : y);
 }
 
 const setup_page_t setup_page_privacy = {

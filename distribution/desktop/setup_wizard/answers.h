@@ -16,6 +16,22 @@ typedef enum {
     SETUP_TEXT_SIZE_EXTRA_LARGE,      /* 150% */
 } setup_text_size_t;
 
+/* The three eSpeak NG variants of the Text size and voice page, in its list order. */
+typedef enum {
+    SETUP_VOICE_CALM,                 /* "Anna": f1 */
+    SETUP_VOICE_BRIGHT,               /* "Berta": f5 */
+    SETUP_VOICE_DEEP,                 /* "Imre": m4 */
+    SETUP_VOICE_COUNT,
+} setup_voice_t;
+
+/* The rest of the Text size and voice page, saved to /etc/ocarina/accessibility.conf. */
+typedef struct {
+    int           read_aloud;         /* focused controls are read aloud */
+    setup_voice_t voice;
+    float         speed;              /* 0.5 to 2.0; 1.0 is 175 words per minute */
+    int           high_contrast, reduce_motion;
+} setup_accessibility_t;
+
 typedef enum {
     SETUP_EDITION_PERSONAL,
     SETUP_EDITION_WORK,               /* the Business edition (roadmap U9) */
@@ -126,9 +142,11 @@ typedef enum {
 
 typedef struct {
     int               language;                                        /* index into setup_languages */
-    char              keyboard_layout[SETUP_KEYBOARD_LAYOUT_CAPACITY]; /* XKB layout name; follows the language until chosen */
+    char              keyboard_layout[SETUP_KEYBOARD_LAYOUT_CAPACITY]; /* layout table name; follows the language until chosen */
+    char              keyboard_second_layout[SETUP_KEYBOARD_LAYOUT_CAPACITY];   /* "" or the layout Win+Space switches to */
     char              time_zone[SETUP_TIME_ZONE_CAPACITY];             /* IANA name; follows the language until chosen */
     setup_text_size_t text_size;
+    setup_accessibility_t accessibility;
     setup_edition_t   edition;
     int               network_skipped;                                 /* "Skip for now" on the network page */
     setup_account_t   account;

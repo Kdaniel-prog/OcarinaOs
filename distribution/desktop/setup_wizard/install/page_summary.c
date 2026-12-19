@@ -1,9 +1,14 @@
 /* distribution/desktop/setup_wizard/install/page_summary.c — page 12: every answer with a Change link, the disk plan on top, then Install (docs/design/setup-summary-mockup.png). */
 #include "setup_wizard.h"
+#include "account/account.h"
 #include "apps/apps.h"
+#include "clock/clock_settings.h"
+#include "clock/time_zones.h"
 #include "disk/disk.h"
+#include "keyboard/keyboard_layouts.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #define TEXT_CAPACITY         192
 #define LABEL_SIZE            12.8f
@@ -46,6 +51,7 @@
 #define ROW_GAP               8.0f
 #define COLUMN_GAP            16.0f
 #define ROW_HEIGHT            64.0f
+#define ROW_PADDING_Y         10.0f
 #define ROW_PADDING_LEFT      18.0f
 #define ROW_PADDING_RIGHT     8.0f
 #define ROW_RADIUS            8.0f
@@ -54,9 +60,6 @@
 #define MEGABYTE              1000000ull
 
 static const toolkit_gradient_stop_t plan_stops[] = { { 0, 0x1F4CC2FFu }, { 1, 0x0A4CC2FFu } };   /* rgba(76,194,255,0.12) to 0.04 */
-
-/* Answers that pages of later merges fill; until then the summary says so instead of guessing. */
-static const char *const not_asked = "Not asked yet";
 
 typedef struct {
     const char  *icon, *label;
@@ -74,24 +77,58 @@ static void text_size_value(const setup_answers_t *answers, char *text) {
     static const char *const sizes[] = {
         [SETUP_TEXT_SIZE_STANDARD] = "Standard (100%)", [SETUP_TEXT_SIZE_LARGE] = "Large (125%)", [SETUP_TEXT_SIZE_EXTRA_LARGE] = "Extra large (150%)",
     };
-    snprintf(text, TEXT_CAPACITY, "%s", sizes[answers->text_size]);
+    const setup_accessibility_t *accessibility = &answers->accessibility;
+    if (!accessibility->read_aloud) snprintf(text, TEXT_CAPACITY, "%s · read aloud off", sizes[answers->text_size]);
+    else snprintf(text, TEXT_CAPACITY, "%s · read aloud by %s", sizes[answers->text_size], setup_voices[accessibility->voice].name);
 }
 
+/* "Hungarian (QWERTZ)", and the layout Win+Space switches to. */
 static void keyboard_value(const setup_answers_t *answers, char *text) {
-    snprintf(text, TEXT_CAPACITY, "Layout %s", answers->keyboard_layout);
+    int index = setup_keyboard_layout_find(answers->keyboard_layout);
+    const setup_keyboard_layout_t *layout = index >= 0 ? setup_keyboard_layout_at(index) : NULL;
+    int length = snprintf(text, TEXT_CAPACITY, layout && layout->letters[0] ? "%s (%s)" : "%s", setup_keyboard_layout_title(answers->keyboard_layout),
+                          layout ? layout->letters : "");
+    if (answers->keyboard_second_layout[0] && length > 0 && length < TEXT_CAPACITY)
+        snprintf(text + length, TEXT_CAPACITY - (size_t)length, " · %s with Win+Space", setup_keyboard_layout_title(answers->keyboard_second_layout));
 }
 
-/* "Budapest · Europe/Budapest": the city of the IANA name, then the name. */
+/* "Budapest · Central European Time (UTC+01:00)", or the IANA name when the zone table does not list it. */
 static void time_zone_value(const setup_answers_t *answers, char *text) {
-    const char *city = strrchr(answers->time_zone, '/');
-    snprintf(text, TEXT_CAPACITY, "%s · %s", city ? city + 1 : answers->time_zone, answers->time_zone);
-    for (char *character = text; *character && *character != ' '; character++)
-        if (*character == '_') *character = ' ';
+    int index = setup_time_zones_load() ? setup_time_zone_find(answers->time_zone) : -1;
+    if (index < 0) { snprintf(text, TEXT_CAPACITY, "%s", answers->time_zone); return; }
+    const setup_time_zone_t *zone = setup_time_zone_at(index);
+    char offset[SETUP_TIME_TEXT_CAPACITY];
+    setup_utc_offset_text(zone->standard_offset, offset, sizeof(offset));
+    snprintf(text, TEXT_CAPACITY, "%s · %s (%s)%s", zone->city, zone->name, offset, answers->time_zone_automatic ? " · detected" : "");
 }
 
-static void unanswered_value(const setup_answers_t *answers, char *text) {
-    (void)answers;
-    snprintf(text, TEXT_CAPACITY, "%s", not_asked);
+static void date_time_value(const setup_answers_t *answers, char *text) {
+    struct tm local;
+    char date[SETUP_TIME_TEXT_CAPACITY];
+    setup_local_time(answers->time_zone, time(NULL), &local);
+    setup_short_date_text(&local, answers->date_format, date, sizeof(date));
+    snprintf(text, TEXT_CAPACITY, "%s · %s clock · %s", answers->clock_automatic ? "Set automatically" : "Set by hand", answers->clock_24_hour ? "24-hour" : "12-hour",
+             date);
+}
+
+static void network_value(const setup_answers_t *answers, char *text) {
+    setup_time_sync_status_t status;
+    setup_time_sync_status_read(&status);
+    const char *state = status.state == SETUP_TIME_SYNC_SYNCHRONIZED ? "Online" : answers->network_skipped ? "Skipped · connect later in Settings" : "Not connected";
+    snprintf(text, TEXT_CAPACITY, "%s", state);
+}
+
+static void account_value(const setup_answers_t *answers, char *text) {
+    const setup_account_t *account = &answers->account;
+    if (!account->password_hash[0]) { snprintf(text, TEXT_CAPACITY, "Not created yet"); return; }
+    snprintf(text, TEXT_CAPACITY, "%s (%s) · administrator%s", account->full_name, account->user_name, account->automatic_sign_in ? " · signs in automatically" : "");
+}
+
+static void privacy_value(const setup_answers_t *answers, char *text) {
+    static const char *const answers_text[] = { [SETUP_PERMISSION_ASK] = "ask", [SETUP_PERMISSION_ALLOW] = "allowed", [SETUP_PERMISSION_NEVER] = "never" };
+    const setup_privacy_t *privacy = &answers->privacy;
+    snprintf(text, TEXT_CAPACITY, "Camera %s · microphone %s · location %s · error reports %s", answers_text[privacy->camera], answers_text[privacy->microphone],
+             privacy->location ? "asks" : "off", privacy->error_reports ? "on" : "off");
 }
 
 static void edition_value(const setup_answers_t *answers, char *text) {
@@ -112,19 +149,24 @@ static const summary_row_t rows[LIST_ROWS * LIST_COLUMNS] = {
     { "ic_fluent_text_font_size_24_regular", "Text size and voice", SETUP_STEP_TEXT_SIZE, text_size_value },
     { "ic_fluent_keyboard_24_regular", "Keyboard", SETUP_STEP_KEYBOARD, keyboard_value },
     { "ic_fluent_globe_location_24_regular", "Time zone", SETUP_STEP_TIME_ZONE, time_zone_value },
-    { "ic_fluent_clock_24_regular", "Date and time", SETUP_STEP_DATE_TIME, unanswered_value },
-    { "ic_fluent_plug_connected_24_regular", "Network", SETUP_STEP_NETWORK, unanswered_value },
+    { "ic_fluent_clock_24_regular", "Date and time", SETUP_STEP_DATE_TIME, date_time_value },
+    { "ic_fluent_plug_connected_24_regular", "Network", SETUP_STEP_NETWORK, network_value },
     { "ic_fluent_home_20_regular", "Use", SETUP_STEP_EDITION, edition_value },
-    { "ic_fluent_person_circle_24_regular", "Account", SETUP_STEP_ACCOUNT, unanswered_value },
-    { "ic_fluent_shield_task_24_regular", "Privacy", SETUP_STEP_PRIVACY, unanswered_value },
+    { "ic_fluent_person_circle_24_regular", "Account", SETUP_STEP_ACCOUNT, account_value },
+    { "ic_fluent_shield_task_24_regular", "Privacy", SETUP_STEP_PRIVACY, privacy_value },
     { "ic_fluent_apps_24_regular", "Apps", SETUP_STEP_APPS, apps_value },
 };
 
-/* "Change" at the right end of a row; it opens the step's page and exists only when the step has one. Returns its width. */
-static float change_link(toolkit_canvas_t *canvas, setup_wizard_t *wizard, setup_step_t step, const toolkit_rectangle_t *row) {
+static float change_link_width(toolkit_canvas_t *canvas, setup_step_t step) {
     if (!setup_page(step)) return 0;
+    return toolkit_text_width(canvas, &(toolkit_text_t){ "Change", 0, 0, LINK_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, 0, 0 }) + 2 * LINK_PADDING_X;
+}
+
+/* "Change" at the right end of a row; it opens the step's page and exists only when the step has one. */
+static void change_link(toolkit_canvas_t *canvas, setup_wizard_t *wizard, setup_step_t step, const toolkit_rectangle_t *row) {
+    if (!setup_page(step)) return;
     toolkit_text_t label = { "Change", 0, 0, LINK_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_ACCENT, 0 };
-    float width = toolkit_text_width(canvas, &label) + 2 * LINK_PADDING_X;
+    float width = change_link_width(canvas, step);
     toolkit_rectangle_t area = { row->x + row->width - width, row->y + (row->height - LINK_HEIGHT) / 2, width, LINK_HEIGHT };
     uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ area, TOOLKIT_REGION_FOCUSABLE, NULL, 0 });
     if (state & TOOLKIT_ACTIVATED) wizard->requested_step = step;
@@ -134,45 +176,73 @@ static float change_link(toolkit_canvas_t *canvas, setup_wizard_t *wizard, setup
     label.y = area.y + (LINK_HEIGHT - toolkit_text_line_height(canvas, LINK_TEXT_SIZE)) / 2;
     toolkit_draw_text(canvas, &label);
     if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, &area, LINK_RADIUS);
-    return width;
 }
 
 typedef struct {
     const char *label, *value;
-    float       x, y, width;           /* top left of the label; the value is cut at width */
+    float       x, y, width;           /* top left of the label; the value wraps at width */
     float       value_size;
     toolkit_weight_t value_weight;
 } labelled_t;
 
-/* A small secondary label over a value line; returns the height of both. */
+static toolkit_text_t labelled_value(toolkit_canvas_t *canvas, const labelled_t *text) {
+    return (toolkit_text_t){ text->value, text->x, text->y + toolkit_text_line_height(canvas, LABEL_SIZE) + VALUE_TOP, text->value_size, text->value_weight,
+                             TOOLKIT_COLOR_TEXT_PRIMARY, text->width };
+}
+
+static float labelled_height(toolkit_canvas_t *canvas, const labelled_t *text) {
+    toolkit_text_t value = labelled_value(canvas, text);
+    return toolkit_text_line_height(canvas, LABEL_SIZE) + VALUE_TOP + toolkit_text_height(canvas, &value);
+}
+
+/* A small secondary label over the value, wrapped; returns the height of both. */
 static float labelled_draw(toolkit_canvas_t *canvas, const labelled_t *text) {
-    float label_line = toolkit_text_line_height(canvas, LABEL_SIZE), value_line = toolkit_text_line_height(canvas, text->value_size);
     toolkit_draw_text(canvas, &(toolkit_text_t){ text->label, text->x, text->y, LABEL_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, 0 });
-    toolkit_canvas_clip(canvas, &(toolkit_rectangle_t){ text->x, text->y, text->width, label_line + VALUE_TOP + value_line });
-    toolkit_draw_text(canvas, &(toolkit_text_t){ text->value, text->x, text->y + label_line + VALUE_TOP, text->value_size, text->value_weight, TOOLKIT_COLOR_TEXT_PRIMARY, 0 });
-    toolkit_canvas_clip(canvas, NULL);
-    return label_line + VALUE_TOP + value_line;
+    toolkit_text_t value = labelled_value(canvas, text);
+    toolkit_draw_text(canvas, &value);
+    return labelled_height(canvas, text);
+}
+
+/* The label and value of a row as wide as width, its top at y; the value is written to value. */
+static labelled_t row_text(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, const summary_row_t *row, const toolkit_rectangle_t *area, char *value) {
+    row->value(&wizard->answers, value);
+    float x = area->x + ROW_PADDING_LEFT + ICON_SIZE + ICON_GAP;
+    float width = area->x + area->width - ROW_PADDING_RIGHT - change_link_width(canvas, row->step) - ICON_GAP - x;
+    return (labelled_t){ row->label, value, x, area->y, width, VALUE_SIZE, TOOLKIT_WEIGHT_MEDIUM };
+}
+
+static float row_height(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, const summary_row_t *row, float width) {
+    char value[TEXT_CAPACITY];
+    labelled_t text = row_text(canvas, wizard, row, &(toolkit_rectangle_t){ 0, 0, width, 0 }, value);
+    float height = labelled_height(canvas, &text) + 2 * ROW_PADDING_Y;
+    return height > ROW_HEIGHT ? height : ROW_HEIGHT;
 }
 
 static void row_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const summary_row_t *row, const toolkit_rectangle_t *area) {
     toolkit_draw_box(canvas, &(toolkit_box_t){ *area, ROW_RADIUS, TOOLKIT_COLOR_CARD, NULL, ROW_STROKE, 1 });
-    float x = area->x + ROW_PADDING_LEFT, middle = area->y + area->height / 2;
-    toolkit_draw_icon(canvas, &(toolkit_icon_t){ row->icon, { x, middle - ICON_SIZE / 2, ICON_SIZE, ICON_SIZE }, TOOLKIT_COLOR_TEXT_PRIMARY });
-    x += ICON_SIZE + ICON_GAP;
-    toolkit_rectangle_t inner = { area->x, area->y, area->width - ROW_PADDING_RIGHT, area->height };
-    float link = change_link(canvas, wizard, row->step, &inner);
+    float middle = area->y + area->height / 2;
+    toolkit_draw_icon(canvas, &(toolkit_icon_t){ row->icon, { area->x + ROW_PADDING_LEFT, middle - ICON_SIZE / 2, ICON_SIZE, ICON_SIZE }, TOOLKIT_COLOR_TEXT_PRIMARY });
+    change_link(canvas, wizard, row->step, &(toolkit_rectangle_t){ area->x, area->y, area->width - ROW_PADDING_RIGHT, area->height });
     char value[TEXT_CAPACITY];
-    row->value(&wizard->answers, value);
-    float height = toolkit_text_line_height(canvas, LABEL_SIZE) + VALUE_TOP + toolkit_text_line_height(canvas, VALUE_SIZE);
-    labelled_draw(canvas, &(labelled_t){ row->label, value, x, middle - height / 2, inner.x + inner.width - link - ICON_GAP - x, VALUE_SIZE, TOOLKIT_WEIGHT_MEDIUM });
+    labelled_t text = row_text(canvas, wizard, row, area, value);
+    text.y = middle - labelled_height(canvas, &text) / 2;
+    labelled_draw(canvas, &text);
 }
 
-static void list_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, float x, float y, float width) {
+/* Two columns filled column by column; the rows of a line share the taller height. Returns the y below the list. */
+static float list_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, float x, float y, float width) {
     float column_width = (width - (LIST_COLUMNS - 1) * COLUMN_GAP) / LIST_COLUMNS;
-    for (int index = 0; index < LIST_ROWS * LIST_COLUMNS; index++) {
-        int column = index / LIST_ROWS, row = index % LIST_ROWS;
-        row_draw(canvas, wizard, &rows[index], &(toolkit_rectangle_t){ x + column * (column_width + COLUMN_GAP), y + row * (ROW_HEIGHT + ROW_GAP), column_width, ROW_HEIGHT });
+    for (int line = 0; line < LIST_ROWS; line++) {
+        float height = 0;
+        for (int column = 0; column < LIST_COLUMNS; column++) {
+            float row = row_height(canvas, wizard, &rows[column * LIST_ROWS + line], column_width);
+            if (row > height) height = row;
+        }
+        for (int column = 0; column < LIST_COLUMNS; column++)
+            row_draw(canvas, wizard, &rows[column * LIST_ROWS + line], &(toolkit_rectangle_t){ x + column * (column_width + COLUMN_GAP), y, column_width, height });
+        y += height + ROW_GAP;
     }
+    return y - ROW_GAP;
 }
 
 typedef struct {
@@ -323,21 +393,23 @@ static void plan_background(const setup_answers_t *answers, toolkit_canvas_t *ca
 static float plan_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *body) {
     const setup_answers_t *answers = &wizard->answers;
     float x = body->x + PLAN_PADDING_LEFT, inner_x = x + CHANGES_INDENT, inner_width = body->x + body->width - PLAN_PADDING_RIGHT - CHANGES_RIGHT - inner_x;
-    char note_text[TEXT_CAPACITY];
+    char note_text[TEXT_CAPACITY], title[TEXT_CAPACITY];
     toolkit_text_t note = plan_note(answers, note_text, inner_x, inner_width);
+    plan_title(answers, title);
+    float text_x = x + ICON_SIZE + ICON_GAP;
+    labelled_t disk = { "Disk", title, text_x, 0, body->x + body->width - PLAN_PADDING_RIGHT - change_link_width(canvas, SETUP_STEP_DISK) - text_x, VALUE_SIZE,
+                        TOOLKIT_WEIGHT_SEMIBOLD };
+    float header_height = labelled_height(canvas, &disk) > LINK_HEIGHT ? labelled_height(canvas, &disk) : LINK_HEIGHT;
     float changes = changes_flow(canvas, answers, &(toolkit_rectangle_t){ inner_x, 0, inner_width, 0 }, 0);
-    float height = PLAN_PADDING_TOP + LINK_HEIGHT + (changes > 0 ? CHANGES_TOP + changes : 0) + PLAN_NOTE_TOP + toolkit_text_height(canvas, &note) + PLAN_PADDING_BOTTOM;
+    float height = PLAN_PADDING_TOP + header_height + (changes > 0 ? CHANGES_TOP + changes : 0) + PLAN_NOTE_TOP + toolkit_text_height(canvas, &note) + PLAN_PADDING_BOTTOM;
     toolkit_rectangle_t card = { body->x, body->y, body->width, height };
     plan_background(answers, canvas, &card);
     float y = card.y + PLAN_PADDING_TOP;
-    toolkit_rectangle_t header = { card.x, y, card.width - PLAN_PADDING_RIGHT, LINK_HEIGHT };
-    toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_hard_drive_24_regular", { x, y + (LINK_HEIGHT - ICON_SIZE) / 2, ICON_SIZE, ICON_SIZE }, TOOLKIT_COLOR_TEXT_PRIMARY });
-    float link = change_link(canvas, wizard, SETUP_STEP_DISK, &header);
-    char title[TEXT_CAPACITY];
-    plan_title(answers, title);
-    float text_x = x + ICON_SIZE + ICON_GAP, label_height = toolkit_text_line_height(canvas, LABEL_SIZE) + VALUE_TOP + toolkit_text_line_height(canvas, VALUE_SIZE);
-    labelled_draw(canvas, &(labelled_t){ "Disk", title, text_x, y + (LINK_HEIGHT - label_height) / 2, header.x + header.width - link - text_x, VALUE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD });
-    y += LINK_HEIGHT;
+    toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_hard_drive_24_regular", { x, y + (header_height - ICON_SIZE) / 2, ICON_SIZE, ICON_SIZE }, TOOLKIT_COLOR_TEXT_PRIMARY });
+    change_link(canvas, wizard, SETUP_STEP_DISK, &(toolkit_rectangle_t){ card.x, y, card.width - PLAN_PADDING_RIGHT, header_height });
+    disk.y = y + (header_height - labelled_height(canvas, &disk)) / 2;
+    labelled_draw(canvas, &disk);
+    y += header_height;
     if (changes > 0) y += CHANGES_TOP + changes_flow(canvas, answers, &(toolkit_rectangle_t){ inner_x, y + CHANGES_TOP, inner_width, 0 }, 1);
     note.y = y + PLAN_NOTE_TOP;
     float line = toolkit_text_line_height(canvas, PLAN_NOTE_SIZE);
@@ -349,9 +421,11 @@ static float plan_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const t
 }
 
 static void summary_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
+    static setup_scroll_t scroll;
     const toolkit_rectangle_t *body = &layout->body;
-    float plan = plan_draw(canvas, wizard, body);
-    list_draw(canvas, wizard, body->x, body->y + plan + LIST_TOP, body->width);
+    float top = setup_scroll_begin(canvas, &scroll, body);
+    float plan = plan_draw(canvas, wizard, &(toolkit_rectangle_t){ body->x, top, body->width, body->height });
+    setup_scroll_end(canvas, &scroll, body, list_draw(canvas, wizard, body->x, top + plan + LIST_TOP, body->width));
     setup_footer_note(canvas, layout, "ic_fluent_power_24_regular", "Installing takes a few minutes. Keep the computer plugged in.");
 }
 

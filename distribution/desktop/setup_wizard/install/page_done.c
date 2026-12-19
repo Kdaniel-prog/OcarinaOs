@@ -103,7 +103,7 @@ static const char *const lead = "OcarinaOs is installed. Remove the USB stick or
 
 static void done_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
     const toolkit_rectangle_t *body = &layout->body;
-    toolkit_text_t lead_text = { lead, 0, 0, LEAD_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, LEAD_WIDTH };
+    toolkit_text_t lead_text = { lead, 0, 0, LEAD_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, body->width < LEAD_WIDTH ? body->width : LEAD_WIDTH };
     float height = ICON_SIZE + ICON_BOTTOM + toolkit_text_line_height(canvas, HEADING_SIZE) + LEAD_TOP + toolkit_text_height(canvas, &lead_text) +
                    CARDS_TOP + card_height(canvas) + ACTIONS_TOP + BUTTON_HEIGHT;
     float centre = body->x + body->width / 2, y = body->y + (body->height - height) / 2;

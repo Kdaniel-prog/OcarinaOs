@@ -67,7 +67,8 @@ static toolkit_text_t description_text(const tile_t *tile, float x, float width)
 
 static float tile_height(toolkit_canvas_t *canvas, const tile_t *tile, float width) {
     toolkit_text_t description = description_text(tile, 0, width);
-    float content = toolkit_text_line_height(canvas, TITLE_SIZE) + DESCRIPTION_TOP + toolkit_text_height(canvas, &description) + DESCRIPTION_BOTTOM +
+    toolkit_text_t title = { tile->title, 0, 0, TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, 0, width };
+    float content = toolkit_text_height(canvas, &title) + DESCRIPTION_TOP + toolkit_text_height(canvas, &description) + DESCRIPTION_BOTTOM +
                     setup_pill_height(canvas);
     return content + 2 * CARD_PADDING > CARD_MINIMUM_HEIGHT ? content + 2 * CARD_PADDING : CARD_MINIMUM_HEIGHT;
 }

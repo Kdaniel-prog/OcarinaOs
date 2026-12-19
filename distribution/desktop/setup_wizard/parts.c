@@ -1,6 +1,7 @@
 /* distribution/desktop/setup_wizard/parts.c — small pieces several setup pages draw: pills, hint lines, sizes (docs/design/mockups.css). */
 #include "setup_wizard.h"
 #include <stdio.h>
+#include <string.h>
 
 #define PILL_TEXT_SIZE   12.0f
 #define PILL_PADDING_X   9.0f
@@ -12,6 +13,10 @@
 #define DOT_SIZE         5.0f            /* .personality::before: a 0.8em bullet */
 #define DOT_GAP          6.0f
 #define SIZE_UNIT        1000ull
+#define LINE_CAPACITY    256
+#define SCROLL_BAR_GAP   8.0f
+#define SCROLL_BAR_WIDTH 4.0f
+#define SCROLL_BAR_COLOR 0x808F8F8Fu   /* the tertiary text colour at half strength */
 #define SIZE_ONE_DECIMAL 10              /* below ten units a size keeps one decimal: "2.1 GB", "12 GB" */
 
 typedef struct {
@@ -71,6 +76,7 @@ static const card_metrics_t card_metrics[] = {
 #define CARD_STACKED_GAP      10.0f
 #define CARD_STACKED_BOTTOM   14.0f
 #define CARD_CONTROL_GAP      16.0f
+#define CARD_TEXT_MINIMUM     160.0f
 
 static float card_text_width(const setup_card_t *card, float width) {
     const card_metrics_t *metrics = &card_metrics[card->style];
@@ -93,15 +99,22 @@ float setup_card_height(toolkit_canvas_t *canvas, const setup_card_t *card, floa
     return height > metrics->minimum_height ? height : metrics->minimum_height;
 }
 
+void setup_card_fit(toolkit_canvas_t *canvas, setup_card_t *card, float width, float control_height) {
+    const card_metrics_t *metrics = &card_metrics[card->style];
+    float title = toolkit_text_width(canvas, &(toolkit_text_t){ card->title, 0, 0, metrics->title_size, metrics->title_weight, 0, 0 });
+    card->below = 0;
+    if (card_text_width(card, width) < (title > CARD_TEXT_MINIMUM ? title : CARD_TEXT_MINIMUM)) card->below = control_height;
+}
+
 /* .card-group: 2 px apart, only the group's outer corners round; a rounded box one radius taller, clipped to the card, squares the inner ones. */
 static void card_background(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, setup_card_position_t position) {
     toolkit_box_t box = { *area, CARD_GROUP_RADIUS, TOOLKIT_COLOR_CARD, NULL, CARD_BORDER, 1 };
     if (position == SETUP_CARD_MIDDLE) box.radius = 0;
     if (position == SETUP_CARD_FIRST || position == SETUP_CARD_LAST) box.area.height += CARD_GROUP_RADIUS;
     if (position == SETUP_CARD_LAST) box.area.y -= CARD_GROUP_RADIUS;
-    toolkit_canvas_clip(canvas, area);
+    toolkit_clip_t saved = toolkit_clip_narrow(canvas, area);
     toolkit_draw_box(canvas, &box);
-    toolkit_canvas_clip(canvas, NULL);
+    toolkit_clip_restore(canvas, &saved);
 }
 
 toolkit_rectangle_t setup_card_draw(toolkit_canvas_t *canvas, const setup_card_t *card, const toolkit_rectangle_t *area, setup_card_position_t position) {
@@ -120,11 +133,45 @@ toolkit_rectangle_t setup_card_draw(toolkit_canvas_t *canvas, const setup_card_t
     return (toolkit_rectangle_t){ right - card->control_width, area->y, card->control_width, area->height };
 }
 
+/* The bytes of rest that fit on one line of text->maximum_width (all of it when that is 0), broken at a space; line gets them. */
+static size_t line_fit(toolkit_canvas_t *canvas, const toolkit_text_t *text, const char *rest, char *line) {
+    toolkit_text_t piece = *text;
+    piece.text = line;
+    piece.maximum_width = 0;
+    size_t fitting = 0;
+    for (const char *space = rest;; space++) {
+        space = strchr(space, ' ');
+        size_t candidate = space ? (size_t)(space - rest) : strlen(rest);
+        if (candidate >= LINE_CAPACITY) break;
+        memcpy(line, rest, candidate);
+        line[candidate] = '\0';
+        if (fitting && text->maximum_width > 0 && toolkit_text_width(canvas, &piece) > text->maximum_width) break;
+        fitting = candidate;
+        if (!space) break;
+    }
+    line[fitting] = '\0';
+    return fitting;
+}
+
+float setup_centred_lines(toolkit_canvas_t *canvas, const toolkit_text_t *text, float centre, int draw) {
+    char line[LINE_CAPACITY];
+    toolkit_text_t piece = *text;
+    piece.text = line;
+    piece.maximum_width = 0;
+    float line_height = toolkit_text_line_height(canvas, text->size), height = 0;
+    for (const char *rest = text->text; *rest; height += line_height) {
+        size_t fitting = line_fit(canvas, text, rest, line);
+        if (!fitting) break;
+        piece.x = centre - toolkit_text_width(canvas, &piece) / 2;
+        piece.y = text->y + height;
+        if (draw) toolkit_draw_text(canvas, &piece);
+        for (rest += fitting; *rest == ' '; rest++) {}
+    }
+    return height;
+}
+
 float setup_centred_text(toolkit_canvas_t *canvas, toolkit_text_t text, float centre) {
-    float width = toolkit_text_width(canvas, &text);
-    text.x = centre - width / 2;
-    if (text.maximum_width > 0) text.maximum_width = width + 1;
-    return toolkit_draw_text(canvas, &text);
+    return setup_centred_lines(canvas, &text, centre, 1);
 }
 
 void setup_glow_draw(toolkit_canvas_t *canvas, const setup_glow_t *glow) {
@@ -159,13 +206,20 @@ float setup_scroll_begin(toolkit_canvas_t *canvas, setup_scroll_t *scroll, const
     if (scroll->offset > maximum) scroll->offset = maximum;
     if (scroll->offset < 0) scroll->offset = 0;
     toolkit_region(canvas, &(toolkit_region_t){ *area, 0, &scroll->offset, 0 });
-    toolkit_canvas_clip(canvas, area);
+    scroll->saved = toolkit_clip_narrow(canvas, area);
     return area->y - scroll->offset;
 }
 
 void setup_scroll_end(toolkit_canvas_t *canvas, setup_scroll_t *scroll, const toolkit_rectangle_t *area, float content_bottom) {
-    toolkit_canvas_clip(canvas, NULL);
+    toolkit_clip_restore(canvas, &scroll->saved);
     scroll->content_height = content_bottom - (area->y - scroll->offset);
+    if (scroll->content_height > area->height) {   /* a thin bar beside the area shows there is more */
+        float thumb = area->height * area->height / scroll->content_height;
+        float share = scroll->offset / (scroll->content_height - area->height);
+        float y = area->y + (area->height - thumb) * (share < 1 ? share : 1);
+        toolkit_draw_box(canvas, &(toolkit_box_t){ { area->x + area->width + SCROLL_BAR_GAP, y, SCROLL_BAR_WIDTH, thumb }, SCROLL_BAR_WIDTH / 2, SCROLL_BAR_COLOR,
+                                                   NULL, 0, 0 });
+    }
     toolkit_rectangle_t focused;
     if (!toolkit_focus_moved_area(canvas, &focused)) return;
     float before = scroll->offset;

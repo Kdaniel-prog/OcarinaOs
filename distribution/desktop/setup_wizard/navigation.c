@@ -3,16 +3,22 @@
 #include <stdio.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-/* One row per page, indexed by its sidebar step; steps without a page yet are skipped by Back and Next. */
+/* One row per page, indexed by its sidebar step. */
 static const setup_page_t *const pages[SETUP_STEP_COUNT] = {
-    [SETUP_STEP_LANGUAGE] = &setup_page_language,
-    [SETUP_STEP_EDITION]  = &setup_page_edition,
-    [SETUP_STEP_DISK]     = &setup_page_disk,
-    [SETUP_STEP_PRIVACY]  = &setup_page_privacy,
-    [SETUP_STEP_APPS]     = &setup_page_apps,
-    [SETUP_STEP_SUMMARY]  = &setup_page_summary,
-    [SETUP_STEP_INSTALL]  = &setup_page_install,
-    [SETUP_STEP_DONE]     = &setup_page_done,
+    [SETUP_STEP_LANGUAGE]  = &setup_page_language,
+    [SETUP_STEP_TEXT_SIZE] = &setup_page_accessibility,
+    [SETUP_STEP_KEYBOARD]  = &setup_page_keyboard,
+    [SETUP_STEP_TIME_ZONE] = &setup_page_time_zone,
+    [SETUP_STEP_DATE_TIME] = &setup_page_date_time,
+    [SETUP_STEP_NETWORK]   = &setup_page_network,
+    [SETUP_STEP_EDITION]   = &setup_page_edition,
+    [SETUP_STEP_DISK]      = &setup_page_disk,
+    [SETUP_STEP_ACCOUNT]   = &setup_page_account,
+    [SETUP_STEP_PRIVACY]   = &setup_page_privacy,
+    [SETUP_STEP_APPS]      = &setup_page_apps,
+    [SETUP_STEP_SUMMARY]   = &setup_page_summary,
+    [SETUP_STEP_INSTALL]   = &setup_page_install,
+    [SETUP_STEP_DONE]      = &setup_page_done,
 };
 
 static const char *const step_names[SETUP_STEP_COUNT] = {
@@ -51,6 +57,7 @@ static void navigation_apply(setup_wizard_t *wizard) {
     if (wizard->requested_step == wizard->step || !pages[wizard->requested_step]) return;
     const setup_page_t *page = pages[wizard->step];
     if (page->leave) page->leave(wizard);
+    setup_accessibility_apply(wizard);
     setup_answers_save(&wizard->answers);
     wizard->step = wizard->requested_step;
     wizard->entered = 0;

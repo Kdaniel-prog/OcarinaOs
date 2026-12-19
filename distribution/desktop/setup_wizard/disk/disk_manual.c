@@ -32,7 +32,6 @@
 #define SWATCH_RADIUS       4.0f
 #define SWATCH_GAP          12.0f
 #define MOUNT_HEIGHT        40.0f
-#define MOUNT_MISSING_COLOR 0xFFFFD666u
 #define WARNING_TOP         12.0f
 #define WARNING_PADDING_X   18.0f
 #define WARNING_PADDING_Y   14.0f

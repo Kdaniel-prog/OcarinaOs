@@ -10,6 +10,8 @@
 #define SECTION_GAP         10.0f
 #define CARD_GAP            12.0f
 #define CARD_COLUMNS        3
+#define LOOK_AGAIN_WIDTH    132.0f
+#define LOOK_AGAIN_HEIGHT   40.0f
 #define CARD_RADIUS         10.0f
 #define CARD_PADDING_X      18.0f
 #define CARD_PADDING_Y      12.0f
@@ -238,6 +240,20 @@ static void disk_card(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const se
         toolkit_draw_radio(canvas, &(toolkit_mark_t){ { card->x + card->width - CARD_PADDING_X - RADIO_SIZE, middle - RADIO_SIZE / 2, RADIO_SIZE, RADIO_SIZE }, chosen, 0 });
 }
 
+/* The card shown when no disk was found, with "Look again" (a disk plugged in later); returns its height. */
+static float no_disk_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *area) {
+    setup_card_t card = { "ic_fluent_hard_drive_24_regular", "No disk found",
+                          "Connect a disk of at least 41 GB, then press Look again.", SETUP_CARD_SETTING, LOOK_AGAIN_WIDTH, 0 };
+    setup_card_fit(canvas, &card, area->width, LOOK_AGAIN_HEIGHT);
+    float height = setup_card_height(canvas, &card, area->width);
+    toolkit_rectangle_t control = setup_card_draw(canvas, &card, &(toolkit_rectangle_t){ area->x, area->y, area->width, height }, SETUP_CARD_ALONE);
+    toolkit_next(canvas, &(toolkit_next_t){ "Look again", 1 });
+    if (toolkit_button(canvas, &(toolkit_button_t){ { control.x, control.y + (control.height - LOOK_AGAIN_HEIGHT) / 2, LOOK_AGAIN_WIDTH, LOOK_AGAIN_HEIGHT },
+                                                    "Look again", "ic_fluent_arrow_sync_20_regular", TOOLKIT_BUTTON_STANDARD, 0, 0, 0, 1 }))
+        disk_enter(wizard);
+    return height;
+}
+
 /* "Disk  3 found", the cards three to a row, and "Your other disks will not be changed."; returns the y below them. */
 static float disks_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, float x, float y, float width) {
     char found[TEXT_CAPACITY];
@@ -249,6 +265,7 @@ static float disks_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, float 
                              SECTION_DETAIL_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, 0 };
     toolkit_draw_text(canvas, &count);
     y += line + SECTION_GAP;
+    if (!page_state.disk_count) return y + no_disk_draw(canvas, wizard, &(toolkit_rectangle_t){ x, y, width, 0 }) + REASSURANCE_BOTTOM;
     float card_width = (width - (CARD_COLUMNS - 1) * CARD_GAP) / CARD_COLUMNS;
     for (int first = 0; first < page_state.disk_count; first += CARD_COLUMNS) {
         float row = 0;

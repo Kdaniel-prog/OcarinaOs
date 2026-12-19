@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #define WINDOW_MARGIN_X        20.0f
+#define READ_ALOUD_TEXT_CAPACITY 512
 #define WINDOW_MARGIN_Y        16.0f
 #define WINDOW_RADIUS          12.0f
 #define WINDOW_FILL            0xDB202020u   /* --surface-mica */
@@ -306,8 +307,11 @@ void setup_frame_controls_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard,
 
 void setup_read_aloud(const setup_wizard_t *wizard) {
     const char *title, *lead;
+    char text[READ_ALOUD_TEXT_CAPACITY];
     setup_page_heading(wizard, &title, &lead);
-    if (title) printf("[setup] read aloud: Step %d of %d. %s %s\n", (int)wizard->step + 1, SETUP_STEP_COUNT, title, lead);
-    else printf("[setup] read aloud: %s\n", setup_step_name(wizard->step));
+    if (title) snprintf(text, sizeof(text), "Step %d of %d. %s %s", (int)wizard->step + 1, SETUP_STEP_COUNT, title, lead ? lead : "");
+    else snprintf(text, sizeof(text), "%s", setup_step_name(wizard->step));
+    toolkit_speak(wizard->window, &(toolkit_speech_t){ text, NULL, NULL });
+    printf("[setup] read aloud: %s\n", text);
     fflush(stdout);
 }
