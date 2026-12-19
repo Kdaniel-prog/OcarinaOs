@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Keyboard, network, date and time, display and accessibility
+Exec=ocarina-settings
+Icon=ic_fluent_settings_48_color
+Keywords=settings;control panel;preferences;keyboard;network;time;display;text size;
+Categories=System;Settings;

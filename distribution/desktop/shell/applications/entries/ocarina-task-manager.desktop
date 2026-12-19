@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Task Manager
+Comment=See and end running programs, and how busy the computer is
+Exec=ocarina-task-manager
+Icon=ic_fluent_data_area_32_color
+Keywords=task manager;processes;performance;memory;cpu;
+Categories=System;Monitor;
