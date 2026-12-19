@@ -345,7 +345,7 @@ Linux's `mmap_lock`). A waiting writer keeps new readers out, so a stream of fau
 | Holder | Mode | Why |
 |--------|------|-----|
 | Page faults (user and `copy_to_user`), swap-in, `swapoff` | shared | they only fill or change PTEs |
-| Reclaim | shared, try-lock only | the allocating thread may hold the lock of the space reclaim reaches; a busy space is skipped; a reference keeps the space |
+| Reclaim | shared, try-lock only | the allocating thread may hold the lock of the space reclaim reaches; a busy space is skipped; a reference keeps the space. The space the reclaiming thread's own fault holds is scanned under that lock (`space_faulting`), else a waiting `munmap` or `mlock` would keep a cgroup at `memory.max` from swapping its only process |
 | `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`, `mlock`, `msync`, fork (the parent), stack growth | exclusive | they change the region tree or turn pages copy-on-write |
 | `address_space_write` and `_read` (execve stack, `CLONE_CHILD_SETTID`, `/proc/<pid>/cmdline`), pinning | exclusive | the kernel copies through a PTE it read itself |
 | A cgroup move (`process_migrate`) | exclusive | faults charge `process->cgroup` without the kernel lock |

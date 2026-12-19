@@ -662,10 +662,13 @@ static void swapped_pages_write(reclaim_walk_t *context) {
     context->swapped_count = 0;
 }
 
-/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. A space whose
-   tree is being changed is skipped too: the caller may hold its lock (a fault that reclaims), so waiting could deadlock. */
+/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. Other spaces are
+   only try-locked, because the caller may hold a space lock; the space the caller's own fault holds is scanned under
+   that lock, so a thread at its cgroup's memory.max can swap out its own process while a writer waits. */
 void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
-    if (!read_write_lock_read_try(&space->lock)) return;
+    linux_thread_t *thread = linux_current_thread();
+    int held = thread && thread->space_faulting == space;
+    if (!held && !read_write_lock_read_try(&space->lock)) return;
     tlb_gather_t gather;
     gather_begin(&gather, space);
     reclaim_walk_t context = { .space = space, .gather = &gather, .scan = scan };
@@ -683,7 +686,7 @@ void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
         if (!region) __atomic_store_n(&space->reclaim_cursor, 0, __ATOMIC_RELAXED);
     }
     gather_flush(&gather);
-    read_write_lock_read_release(&space->lock);
+    if (!held) read_write_lock_read_release(&space->lock);
     swapped_pages_write(&context);   /* may sleep on the disk; the swap cache holds the pages meanwhile */
 }
 
@@ -1129,8 +1132,14 @@ static int fault_access_error(const memory_region_t *region, const page_fault_t 
     return 0;
 }
 
+/* Marks (or with NULL clears) the space whose lock the calling thread holds while a fault may reclaim. */
+static void space_faulting_set(address_space_t *space) {
+    linux_thread_t *thread = linux_current_thread();
+    if (thread) thread->space_faulting = space;
+}
+
 /* The caller holds the space lock; 0, SEGV_ACCERR, SEGV_MAPERR, FAULT_NO_REGION or FAULT_MUST_WAIT. */
-static int fault_in_region(address_space_t *space, const page_fault_t *request, int may_wait) {
+static int region_fault(address_space_t *space, const page_fault_t *request, int may_wait) {
     memory_region_t *region = address_space_find(space, request->address);
     if (!region) return FAULT_NO_REGION;
     int denied = fault_access_error(region, request);
@@ -1143,6 +1152,14 @@ static int fault_in_region(address_space_t *space, const page_fault_t *request, 
     if (swap_pte_is_entry(entry)) return may_wait ? swap_fault(&fault, entry) : FAULT_MUST_WAIT;
     if (entry & VMM_PRESENT) return present_page_fault(&fault, pte, entry);
     return fill_absent_page(&fault, pte, entry);
+}
+
+static int fault_in_region(address_space_t *space, const page_fault_t *request, int may_wait) {
+    if (!may_wait) return region_fault(space, request, 0);
+    space_faulting_set(space);
+    int result = region_fault(space, request, 1);
+    space_faulting_set(NULL);
+    return result;
 }
 
 /* The caller holds the space exclusively (mlock, the kernel writing into a space, pinning); the fault may sleep. */
@@ -1467,7 +1484,9 @@ int address_space_pin(address_space_t *space, uint64_t address, uint64_t page_co
 /* Swap-in changes PTEs like a fault does, so the shared lock is enough. */
 int address_space_swap_in_area(address_space_t *space, uint32_t area) {
     read_write_lock_read(&space->lock);
+    space_faulting_set(space);
     int result = swap_in_area_shared(space, area);
+    space_faulting_set(NULL);
     read_write_lock_read_release(&space->lock);
     return result;
 }

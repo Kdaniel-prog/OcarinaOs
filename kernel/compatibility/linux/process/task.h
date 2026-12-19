@@ -157,6 +157,7 @@ typedef struct linux_thread {
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
     struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
+    address_space_t       *space_faulting;         /* a fault that may reclaim holds this space's lock; its reclaim scans it as is */
     int                   pi_states_closed;        /* handed over at exit: no new PI state names it as owner (Linux FUTEX_STATE_DEAD) */
 } linux_thread_t;
 
