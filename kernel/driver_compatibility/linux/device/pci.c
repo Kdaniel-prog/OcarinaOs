@@ -58,6 +58,7 @@ static const struct pci_device_id delegated_devices[] = {
 /* GPUs Linux's DRM drivers take over with ocarina.drm=linux; kernel/drm keeps them otherwise. */
 static const struct pci_device_id delegated_graphics_devices[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1050) },  /* virtio-gpu and virtio-vga */
+    { PCI_DEVICE(0x1234, 0x1111) },                          /* QEMU standard VGA and bochs-display (bochs driver) */
     { 0 }
 };
 

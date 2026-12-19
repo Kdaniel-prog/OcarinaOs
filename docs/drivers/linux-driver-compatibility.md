@@ -15,18 +15,24 @@ after `make linux-compatibility-fetch`).
 
 The Linux compatibility ISO links Linux 6.18's DRM core (`drm.ko`'s files), the KMS helpers (`drm_kms_helper`),
 GEM shmem, drm_exec, GPUVM, drm_buddy, drm_mm, the VMA offset manager, dma-buf with sync_file, DMA fences (array,
-chain, unwrap), dma_resv, the DRM scheduler, all of TTM (`drivers/gpu/drm/ttm` without the AGP backend), and Linux's
-own `virtio_gpu` driver (`drivers/gpu/drm/virtio`), all unmodified (`upstream/upstream.mk`, GPU-1).
+chain, unwrap), dma_resv, the DRM scheduler, all of TTM (`drivers/gpu/drm/ttm` without the AGP backend), and two
+Linux DRM drivers: `virtio_gpu` (`drivers/gpu/drm/virtio`, GEM shmem) and `bochs` (`drivers/gpu/drm/tiny/bochs.c`,
+GEM VRAM helpers on TTM, QEMU's standard VGA `1234:1111`), all unmodified (`upstream/upstream.mk`, GPU-1).
 
 **`ocarina.drm=linux`** (boot parameter; `make linux-compatibility-iso` also writes `ocarina-linux-graphics.iso`
 with it set) hands the GPU to Linux: `kmain` does not start the native virtio-gpu driver, devfs makes no
-`kernel/drm` nodes, and `pci.c` delegates virtio-gpu (`1af4:1050`) to Linux. Upstream `virtio_pci` and
+`kernel/drm` nodes, and `pci.c` delegates virtio-gpu (`1af4:1050`) and QEMU's standard VGA (`1234:1111`) to Linux. Upstream `virtio_pci` and
 `virtio_gpu` probe it, the DRM core registers minor 0 and the shim's devtmpfs makes `/dev/dri/card0` (`root:video`
 0660) and `/dev/dri/renderD128` (`root:render` 0666) for it. Without the parameter `kernel/drm` keeps the GPU
 ([graphics.md](graphics.md)). Smoke step 7 boots the graphics ISO under UEFI with `-vga virtio`; `drm_test` opens
 card0 of Linux's DRM and runs its core KMS path there: connector probe, dumb buffer, `mmap`, `SETCRTC`,
 `DIRTYFB`, a page flip with its event, `CLOSEFB` and the restore (`[drm-test] KMS test passed, console restored`).
-The checks of `kernel/drm`'s own overlay planes and cursor timing run only on the native driver.
+The plane checks are driver-generic: an overlay plane, when the driver has one, shows a framebuffer through an atomic
+commit and keeps it alive after `CLOSEFB`; on virtio-gpu the legacy cursor ioctls upload, move and hide a cursor, and
+the cursor plane appears only after `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and follows atomic commits. `kernel/drm`'s
+own plane layout, formats and vblank timing are checked only on the native driver (Linux's virtio_gpu has no vblank
+interrupt). A second boot with `-vga std` runs the same KMS path on Linux's `bochs`, whose dumb buffers live in VRAM
+through TTM.
 
 After the initcalls, `graphics/graphics.c` also checks aligned address ranges, buddy blocks, waiting on a DMA
 reservation, a CPU completion through a DRM scheduler entity, private GEM objects under drm_exec, and GPUVM reserved
@@ -405,10 +411,11 @@ The `linux-init` thread runs three checks before the initcalls; smoke step 7 exp
   - virtqueue DMA with coherent memory, interrupts, completions, workqueues, IDA and initcall ordering.
 - **No native OcarinaOs driver uses that device.**
 - **The virtio core is reusable.** Later Linux virtio drivers need it: virtio-input, virtio-snd, virtio-crypto.
-- **bochs DRM (`drivers/gpu/drm/tiny/bochs.c`) was rejected for stage 1:**
-  - It drives the same Bochs VBE device as the native `kernel/drivers/gpu/bga/bga.c`, which is the overlap the rules forbid.
-  - It pulls in the DRM core, the KMS atomic helpers, fbdev emulation and the GEM VRAM helpers on TTM. That is the
-    stage-2 surface, roughly 100k lines of upstream code, with no way to test the basics separately.
+- **bochs DRM (`drivers/gpu/drm/tiny/bochs.c`) was rejected for stage 1:** it pulls in the DRM core, the KMS atomic
+  helpers, fbdev emulation and the GEM VRAM helpers on TTM. That is the stage-2 surface, roughly 100k lines of
+  upstream code, with no way to test the basics separately. Since stage 2 links that surface anyway, bochs is the
+  second Linux DRM test case (GEM VRAM on TTM next to virtio_gpu's GEM shmem). It owns the device only under
+  `ocarina.drm=linux`; the native `kernel/drivers/gpu/bga/bga.c` only saves the VBE registers around S3.
 
 ## Build and test
 ```bash

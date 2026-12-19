@@ -29,6 +29,7 @@
 #define EACCES                    13
 #define EBUSY                     16
 #define EINVAL                    22
+#define ERANGE                    34
 #define EOPNOTSUPP                95
 #define CURSOR_SIDE               64
 #define OVERLAY_PLANE_TYPE        0       /* Linux DRM_PLANE_TYPE_OVERLAY, PRIMARY and CURSOR */
@@ -90,7 +91,10 @@ static int fail(const char *step) {
     return 0;
 }
 
-static int version_check(int card) {
+/* The KMS driver under test: the firmware framebuffer, kernel/drm's virtio-gpu, or Linux's virtio_gpu or bochs (ocarina.drm=linux). */
+typedef enum { DRIVER_UNKNOWN, DRIVER_FIRMWARE, DRIVER_NATIVE_VIRTIO, DRIVER_LINUX_VIRTIO, DRIVER_LINUX_BOCHS } kms_driver_t;
+
+static kms_driver_t version_check(int card, int linux_graphics) {
     char name[NAME_BUFFER_SIZE];
     struct drm_version version;
     mem_set(&version, 0, sizeof(version));
@@ -103,8 +107,11 @@ static int version_check(int card) {
     serial_log(name);
     log_number(" version ", (uint32_t)version.version_major, ".");
     log_number("", (uint32_t)version.version_minor, "\n");
-    if (str_eq(name, "simpledrm")) return 2;
-    return str_eq(name, "virtio_gpu") ? 1 : fail("driver name");
+    if (str_eq(name, "simpledrm")) return DRIVER_FIRMWARE;
+    if (str_eq(name, "bochs-drm") && linux_graphics) return DRIVER_LINUX_BOCHS;
+    if (str_eq(name, "virtio_gpu")) return linux_graphics ? DRIVER_LINUX_VIRTIO : DRIVER_NATIVE_VIRTIO;
+    fail("driver name");
+    return DRIVER_UNKNOWN;
 }
 
 static int dumb_buffer_create(int card, const struct drm_mode_modeinfo *mode, uint32_t color, dumb_buffer_t *buffer) {
@@ -340,19 +347,6 @@ static int64_t reply_microseconds(const union drm_wait_vblank *wait) {
     return wait->reply.tval_sec * MICROSECONDS_PER_SECOND + wait->reply.tval_usec;
 }
 
-/* Linux 6.8: an atomic client sees the virtualized cursor plane only after it promises to set the hotspot. */
-static uint32_t cursor_plane_find(int card) {
-    uint32_t planes[PLANE_LIST_SIZE];
-    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources)) return 0;
-    uint32_t without_cursor = resources.count_planes;
-    struct drm_set_client_cap cap = { DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1 };
-    resources.count_planes = PLANE_LIST_SIZE;
-    if (drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &cap) || drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) ||
-        resources.count_planes != without_cursor + without_cursor / 2 || resources.count_planes > PLANE_LIST_SIZE) return 0;
-    uint32_t cursor = planes[without_cursor];
-    return property_find(card, cursor, "type").value == CURSOR_PLANE_TYPE ? cursor : 0;
-}
 
 static int64_t cursor_commit(int card, uint32_t cursor, const uint32_t *props, const uint64_t *values) {
     uint32_t count = 0;
@@ -368,6 +362,26 @@ static int64_t cursor_commit(int card, uint32_t cursor, const uint32_t *props, c
     if (sys_poll(&poll_entry, 1, POLL_TIMEOUT_MILLISECONDS) != 1 || sys_read(card, &event, sizeof(event)) != sizeof(event) ||
         event.base.type != DRM_EVENT_FLIP_COMPLETE || event.user_data != FLIP_USER_DATA) return -EBUSY;
     return 0;
+}
+
+/* The first plane of a type that can show on the first CRTC. */
+static uint32_t plane_of_type(int card, uint64_t type) {
+    uint32_t planes[PLANE_LIST_SIZE];
+    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) || resources.count_planes > PLANE_LIST_SIZE) return 0;
+    for (unsigned index = 0; index < resources.count_planes; index++) {
+        struct drm_mode_get_plane plane = { .plane_id = planes[index] };
+        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || !(plane.possible_crtcs & 1)) continue;
+        if (property_find(card, planes[index], "type").value == type) return planes[index];
+    }
+    return 0;
+}
+
+/* Linux 6.8: an atomic client sees the virtualized cursor plane only after it promises to set the hotspot. */
+static uint32_t cursor_plane_find(int card) {
+    struct drm_set_client_cap cap = { DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1 };
+    if (plane_of_type(card, CURSOR_PLANE_TYPE) || drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &cap)) return 0;
+    return plane_of_type(card, CURSOR_PLANE_TYPE);
 }
 
 /* Shows, moves and replaces a 64x64 ARGB cursor through atomic commits; RMFB switches the plane off. */
@@ -388,7 +402,8 @@ static int cursor_plane_check(int card, uint32_t crtc_id) {
     uint64_t values[] = { argb.fb_id, crtc_id, (uint64_t)-8, 40, CURSOR_SIDE, CURSOR_SIDE,
                           (uint64_t)CURSOR_SIDE << 16, (uint64_t)CURSOR_SIDE << 16, 8, 8 };
     values[4] = CURSOR_SIDE / 2;
-    if (cursor_commit(card, cursor, props, values) != -EINVAL) return fail("scaled cursor accepted");
+    int64_t scaled = cursor_commit(card, cursor, props, values);   // Linux's plane check answers -ERANGE, kernel/drm -EINVAL
+    if (scaled != -EINVAL && scaled != -ERANGE) return fail("scaled cursor accepted");
     values[4] = CURSOR_SIDE;
     if (cursor_commit(card, cursor, props, values)) return fail("cursor plane show");
     struct drm_mode_get_plane plane = { .plane_id = cursor };
@@ -421,19 +436,6 @@ static int vblank_timing_check(int card) {
     if (frames < TIMED_FRAMES || elapsed < frames * FRAME_MICROSECONDS_MINIMUM || elapsed > frames * FRAME_MICROSECONDS_MAXIMUM)
         return fail("vblank timestamps");
     return 1;
-}
-
-/* The first plane of a type that can show on the first CRTC. */
-static uint32_t plane_of_type(int card, uint64_t type) {
-    uint32_t planes[PLANE_LIST_SIZE];
-    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) || resources.count_planes > PLANE_LIST_SIZE) return 0;
-    for (unsigned index = 0; index < resources.count_planes; index++) {
-        struct drm_mode_get_plane plane = { .plane_id = planes[index] };
-        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || !(plane.possible_crtcs & 1)) continue;
-        if (property_find(card, planes[index], "type").value == type) return planes[index];
-    }
-    return 0;
 }
 
 static int64_t plane_commit(int card, uint32_t plane, const uint32_t *props, const uint64_t *values) {
@@ -503,7 +505,7 @@ static int cross_output_check(int card, uint32_t framebuffer_id) {
     return 1;
 }
 
-static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
+static int vblank_check(int card, uint32_t crtc_id) {
     if (!vblank_timing_check(card)) return 0;
     union drm_wait_vblank wait;
     wait.request.type = DRM_VBLANK_EVENT | DRM_VBLANK_RELATIVE;
@@ -516,7 +518,11 @@ static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
         event.user_data != FLIP_USER_DATA || event.crtc_id != crtc_id || event.base.type != DRM_EVENT_VBLANK)
         return fail("vblank event");
     serial_log("[drm-test] software vblank and async flip passed\n");
-    if (!virtio) return 1;
+    return 1;
+}
+
+/* The legacy cursor ioctls, then the cursor plane through atomic commits (the virtio-gpu cursor queue in both drivers). */
+static int cursor_check(int card, uint32_t crtc_id) {
     struct drm_mode_modeinfo size = { .hdisplay = 64, .vdisplay = 64 };
     dumb_buffer_t image;
     if (!dumb_buffer_create(card, &size, 0xffff0044U, &image)) return 0;
@@ -589,8 +595,18 @@ static int multiple_outputs_check(int card, uint32_t crtc_id) {
     return 1;
 }
 
-/* The KMS driver under test: the firmware framebuffer, kernel/drm's virtio-gpu, or Linux's virtio_gpu (ocarina.drm=linux). */
-typedef enum { DRIVER_FIRMWARE, DRIVER_NATIVE_VIRTIO, DRIVER_LINUX } kms_driver_t;
+/* kernel/drm's plane layout, formats and vblank timing; any driver's overlay plane and the virtio-gpu cursor. */
+static int planes_check(const kms_setup_t *setup, kms_driver_t driver) {
+    int card = setup->card;
+    uint32_t crtc_id = setup->crtc_id;
+    struct drm_set_client_cap atomic = { DRM_CLIENT_CAP_ATOMIC, 1 };
+    int native = driver == DRIVER_FIRMWARE || driver == DRIVER_NATIVE_VIRTIO;
+    if (!native && drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &atomic)) return fail("atomic cap");
+    if (native && !atomic_check(setup)) return 0;
+    if ((native || plane_of_type(card, OVERLAY_PLANE_TYPE)) && !overlay_lifetime_check(card, crtc_id)) return 0;
+    if (native && (!cross_output_check(card, setup->back->framebuffer_id) || !vblank_check(card, crtc_id))) return 0;
+    return driver == DRIVER_NATIVE_VIRTIO || driver == DRIVER_LINUX_VIRTIO ? cursor_check(card, crtc_id) : 1;
+}
 
 static int modeset_test(int card, kms_driver_t driver) {
     uint32_t crtc_id = 0, connector_id = 0, encoder_id = 0;
@@ -632,9 +648,7 @@ static int modeset_test(int card, kms_driver_t driver) {
     log_number("[drm-test] dumb buffer ", modes[0].hdisplay, "x");
     log_number("", modes[0].vdisplay, " scanned out\n");
     kms_setup_t setup = { card, crtc_id, connector_id, &modes[0], &front, &back };
-    if (driver != DRIVER_LINUX &&   // overlay planes, plane formats and cursor timing of kernel/drm's own planes
-        (!atomic_check(&setup) || !overlay_lifetime_check(card, crtc_id) || !cross_output_check(card, back.framebuffer_id) ||
-         !timing_and_cursor(card, crtc_id, driver == DRIVER_NATIVE_VIRTIO))) return 0;
+    if (!planes_check(&setup, driver)) return 0;
     if (!page_flip_check(card, crtc_id, back.framebuffer_id)) return 0;
 
     struct drm_mode_closefb closefb = { .fb_id = back.framebuffer_id };
@@ -971,8 +985,8 @@ void drm_test_main(void) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
     }
-    int driver = version_check(card);
-    if (driver == 2) {
+    kms_driver_t driver = version_check(card, linux_graphics());
+    if (driver == DRIVER_FIRMWARE) {
         int marker = (int)sys_open("/boot/graphics_runtime", 0);
         if (marker < 0) marker = (int)sys_open("/boot/kms-test", 0);
         if (marker >= 0) {
@@ -982,12 +996,12 @@ void drm_test_main(void) {
         sys_close(card);
         return;
     }
-    if (driver && linux_graphics()) {
-        if (modeset_test(card, DRIVER_LINUX)) race_check(card);
+    if (driver == DRIVER_LINUX_VIRTIO || driver == DRIVER_LINUX_BOCHS) {
+        if (modeset_test(card, driver) && driver == DRIVER_LINUX_VIRTIO) race_check(card);
         sys_close(card);
         return;
     }
-    int passed = driver && modeset_test(card, DRIVER_NATIVE_VIRTIO) && isolation_check(card) && large_buffer_check(card) &&
+    int passed = driver == DRIVER_NATIVE_VIRTIO && modeset_test(card, DRIVER_NATIVE_VIRTIO) && isolation_check(card) && large_buffer_check(card) &&
                  many_objects_check() && race_check(card);
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");

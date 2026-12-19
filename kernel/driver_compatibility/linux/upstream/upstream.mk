@@ -33,6 +33,7 @@ LINUX_VIRTIO_GPU_SOURCES := $(addprefix $(LINUX_DRM_PATH)/virtio/, virtgpu_drv.c
                           virtgpu_display.c virtgpu_vq.c virtgpu_fence.c virtgpu_object.c virtgpu_debugfs.c virtgpu_plane.c \
                           virtgpu_ioctl.c virtgpu_prime.c virtgpu_trace_points.c virtgpu_submit.c)
 LINUX_DRM_SOURCES := $(LINUX_DRM_CORE_SOURCES) $(LINUX_DRM_KMS_HELPER_SOURCES) $(LINUX_VIRTIO_GPU_SOURCES) \
+                     $(LINUX_DRM_PATH)/tiny/bochs.c \
                      $(LINUX_DRM_PATH)/drm_gem_shmem_helper.c $(LINUX_DRM_PATH)/drm_panel_orientation_quirks.c \
                      $(LINUX_DRM_PATH)/drm_exec.c $(LINUX_DRM_PATH)/drm_gpuvm.c $(LINUX_DRM_PATH)/drm_buddy.c \
                      drivers/dma-buf/dma-buf.c drivers/dma-buf/sync_file.c drivers/virtio/virtio_dma_buf.c drivers/video/hdmi.c \

@@ -111,8 +111,17 @@ linux_graphics_checks=(
     "[drm] Initialized virtio_gpu|Linux DRM core registered /dev/dri/card0"
     "[drm-test] driver virtio_gpu|drm_test opens card0 of Linux's DRM"
     "[drm-test] page flip event received|Linux DRM KMS: dumb buffer scanout + page flip"
+    "[drm-test] cursor queue passed|Linux virtio_gpu: legacy cursor ioctls upload, move and hide the cursor"
+    "[drm-test] cursor plane passed|Linux virtio_gpu: the cursor plane appears with the hotspot cap and follows atomic commits"
     "[drm-test] KMS test passed, console restored|Linux DRM KMS: CRTC restored"
     "[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact|Linux DRM: 4 threads share one card0 file under the Linux lock"
+)
+linux_bochs_checks=(
+    ": bound to driver bochs-drm|Linux bochs probed QEMU's standard VGA (a second Linux DRM driver: GEM VRAM helpers)"
+    "[drm] Initialized bochs-drm|Linux DRM core registered bochs as /dev/dri/card0"
+    "[drm-test] driver bochs-drm|drm_test opens card0 of Linux's bochs driver"
+    "[drm-test] page flip event received|Linux bochs KMS: dumb buffer in VRAM scanned out, page flip"
+    "[drm-test] KMS test passed, console restored|Linux bochs KMS: CRTC restored"
 )
 wifi_checks=(
     "[linux] genetlink: family nl80211 registered|cfg80211 registers nl80211"
@@ -621,6 +630,7 @@ write_expected_lines "$work_directory/virgl.expected" "${virgl_checks[@]}"
 write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_checks[@]}"
 write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
 write_expected_lines "$work_directory/linux_graphics.expected" "${linux_graphics_checks[@]}"
+write_expected_lines "$work_directory/linux_bochs.expected" "${linux_bochs_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
 write_expected_lines "$work_directory/power.expected" "${power_checks[@]}"
@@ -862,6 +872,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
     boot_until "$work_directory/linux_graphics.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_graphics.expected" -- \
         -machine q35 -smp 4 -bios "$FIRMWARE" -m 512M -vga virtio -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
+    boot_until "$work_directory/linux_bochs.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_bochs.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -m 512M -vga std -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
 fi
 if [ "$venus_available" -eq 1 ]; then
     mesa_gpu_device=$VENUS_DEVICE
@@ -961,6 +973,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     expect_no_crash "$work_directory/linux.log" "no CPU exception or panic"
     report_checks "$work_directory/linux_graphics.log" "${linux_graphics_checks[@]}"
     expect_no_crash "$work_directory/linux_graphics.log" "no CPU exception or panic (Linux DRM, ocarina.drm=linux)"
+    report_checks "$work_directory/linux_bochs.log" "${linux_bochs_checks[@]}"
+    expect_no_crash "$work_directory/linux_bochs.log" "no CPU exception or panic (Linux bochs)"
 else
     echo "  SKIP Linux driver compatibility (run make linux-compatibility-fetch first)"
 fi

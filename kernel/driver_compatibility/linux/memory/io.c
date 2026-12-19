@@ -45,6 +45,29 @@ void iounmap(volatile void __iomem *address)
     linux_compatibility_unmap_mmio(address);
 }
 
+static void devm_iounmap_action(void *address)
+{
+    iounmap((void __iomem __force *)address);
+}
+
+/* lib/devres.c: the mapping goes away with the device's other managed resources. */
+static void __iomem *devm_mapping_add(struct device *dev, void __iomem *address)
+{
+    if (address && devm_add_action_or_reset(dev, devm_iounmap_action, (void __force *)address))
+        return NULL;
+    return address;
+}
+
+void __iomem *devm_ioremap(struct device *dev, resource_size_t offset, resource_size_t size)
+{
+    return devm_mapping_add(dev, ioremap(offset, size));
+}
+
+void __iomem *devm_ioremap_wc(struct device *dev, resource_size_t offset, resource_size_t size)
+{
+    return devm_mapping_add(dev, ioremap_wc(offset, size));
+}
+
 /* Only write-combining mappings are available through this bridge. Do not silently cache a PCI aperture. */
 void *memremap(resource_size_t address, size_t length, unsigned long flags)
 {
@@ -71,6 +94,7 @@ void memcpy_toio(volatile void __iomem *destination, const void *source, size_t 
 }
 
 struct resource iomem_resource = { .name = "PCI mem", .start = 0, .end = -1, .flags = IORESOURCE_MEM };
+struct resource ioport_resource = { .name = "PCI IO", .start = 0, .end = IO_SPACE_LIMIT, .flags = IORESOURCE_IO };
 
 /* No resource tree: each delegated PCI device owns its BARs, so a region is only recorded, not checked for overlap. */
 struct resource *__devm_request_region(struct device *dev, struct resource *parent, resource_size_t start,
