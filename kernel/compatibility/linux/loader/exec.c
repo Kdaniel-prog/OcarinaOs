@@ -296,8 +296,7 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
     plan->space->brk_start = plan->space->brk_end = plan->image.main.image_end + plan->space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
-    address_space_t *old_space = process->address_space;
-    process->address_space = plan->space;
+    address_space_t *old_space = linux_process_address_space_swap(process, plan->space);
     linux_process_apply_memory_limits(process);
     process->process->pagemap = plan->pagemap;
     if (is_current) {

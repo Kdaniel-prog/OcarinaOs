@@ -174,9 +174,18 @@ current), a metadata buffer cache, readahead and a writeback thread.
 - **Balance:** a batch of 32 pages is split between file and anonymous pages in the ratio
   (200 − `vm.swappiness`) : `vm.swappiness` (default 60, `/proc/sys/vm/swappiness`), but while the inactive file list
   holds 4 batches or more only file pages are taken (Linux `cache_trim_mode`).
-- **cgroup hook:** reclaim is global. The cgroup v2 memory controller (`memory.max`, `memory.high`) is a separate
-  ticket; it plugs in at `page_allocate_reclaiming` (charge the page, reclaim from the group when over `memory.high`)
-  and in the scanner (scan only the group's address spaces).
+- **cgroup hook:** the memory controller charges in `page_allocate_reclaiming` and scopes the scanner to a cgroup's
+  processes ([Memory cgroups](#memory-cgroups)).
+- **Locking (KLOCK-1 stage 8):** reclaim never takes the kernel lock; the reclaim thread drops it when it starts.
+  Several direct reclaimers and the thread scan at once. The scanner walks the processes by ascending PID from an
+  atomic cursor (`linux_process_after`); each step takes the process lock (after the cgroup lock for a cgroup's
+  reclaim, which reads `process->cgroup`), takes a reference to the next address space in scope
+  (`linux_process_address_space_hold`) and drops both locks before it scans the space with a try-lock. execve and exit
+  replace `process->address_space` under the process lock (`linux_process_address_space_swap`), and the space's
+  reference count is atomic, so a scanned space outlives its process until the walk lets it go. The page cache has its
+  spinlock; write-back takes each file's filesystem lock itself (`vfs_operation_begin`). An allocation may reclaim
+  under an address-space, VFS or volume lock, so reclaim may take only the locks ranked after those (scheduler.md,
+  "Lock order").
 
 ## Out of memory
 
@@ -190,7 +199,9 @@ MEM-4, like Linux:
   plus swap, 1 allows everything, 2 keeps `Committed_AS` under `CommitLimit` = swap + RAM × `overcommit_ratio` %
   (`/proc/sys/vm/overcommit_ratio`, default 50) and ignores `MAP_NORESERVE`. Both values are in `/proc/meminfo`.
 - **OOM killer** (`kernel/compatibility/linux/memory/reclaim/out_of_memory.c`): when an allocation still fails after direct reclaim,
-  `page_allocate_reclaiming` calls the handler (up to 4 times). It picks the process with the highest badness
+  `page_allocate_reclaiming` calls the handler (up to 4 times). It chooses and kills under the cgroup lock (scope,
+  `memory.oom.group`, events) and the process lock (the table, the address-space pointers it scores), one victim at a
+  time: allocations that fail meanwhile wait for the same victim, like Linux's `oom_lock`. It picks the process with the highest badness
   (resident + swapped + page-table pages, plus `oom_score_adj` per mille of RAM; -1000 is never chosen), sends it
   SIGKILL, logs `[OOM] Out of memory: killed process <pid> (<name>) …` and waits (at most 1 s, on a wait queue)
   until the victim's address space is released, then the allocation retries. The victim's own failing fault does not
@@ -327,7 +338,7 @@ Linux's `mmap_lock`). A waiting writer keeps new readers out, so a stream of fau
 | Holder | Mode | Why |
 |--------|------|-----|
 | Page faults (user and `copy_to_user`), swap-in, `swapoff` | shared | they only fill or change PTEs |
-| Reclaim | shared, try-lock only | the allocating thread may hold the lock of the space reclaim reaches; a busy space is skipped |
+| Reclaim | shared, try-lock only | the allocating thread may hold the lock of the space reclaim reaches; a busy space is skipped; a reference keeps the space |
 | `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`, `mlock`, `msync`, fork (the parent), stack growth | exclusive | they change the region tree or turn pages copy-on-write |
 | `address_space_write` and `_read` (execve stack, `CLONE_CHILD_SETTID`, `/proc/<pid>/cmdline`), pinning | exclusive | the kernel copies through a PTE it read itself |
 | A cgroup move (`process_migrate`) | exclusive | faults charge `process->cgroup` without the kernel lock |
@@ -338,18 +349,20 @@ Rules under the shared lock:
   (frees its page, gives the swap slot back) and the instruction runs again. Page tables are linked by
   compare-and-swap too (`vmm.c`) and freed only with the whole page map; a fault that finds no page for a new
   table fails like one without memory (`vmm_try_create_pte`) instead of stopping the kernel.
-- **Without the kernel lock** (`address_space_fault_shared`): anonymous pages, copy-on-write breaks, device memory and
-  stale TLB entries. Pages come from `page_allocate_without_waiting`: no reclaim, no sleep, and a cgroup charge that
-  never reclaims or throttles. Below the low watermark, over `memory.high` or at `memory.max` the fault goes to the
-  locked path. A user page fault enables interrupts first, because a TLB shootdown waits for the other CPUs.
-- **With the kernel lock** (`address_space_handle_fault`): file pages, swap entries, low memory, and a fault below
-  every region, which may grow a stack and so takes the lock exclusively. Reclaim and parts of the page cache still
-  rely on the kernel lock.
+- **No page fault takes the kernel lock** (`address_space_handle_fault`): anonymous pages, copy-on-write breaks,
+  device memory, stale TLB entries, file pages, swap entries and low memory all resolve under the shared space lock,
+  and may sleep there (reclaim, the OOM killer, `memory.high` throttling, swap-in, file reads). A file read takes its
+  filesystem's own lock, the kernel lock for a disk filesystem that is not `lock_free` yet. A fault below every region
+  may grow a stack and so takes the space exclusively. A user page fault enables interrupts first, because a TLB
+  shootdown waits for the other CPUs, and takes the kernel lock only to send SIGSEGV or to run return work.
+- **With interrupts off** (`address_space_fault_without_waiting`, a kernel copy under a spinlock): the lock is only
+  try-locked and pages come from `page_allocate_without_waiting` (no reclaim, no sleep, a cgroup charge that never
+  reclaims or throttles); a file, swap or low-memory fault fails with `-EFAULT`.
 - **The memory calls** `mmap`, `munmap`, `mprotect`, `brk`, `mremap` and `madvise` run without the kernel lock: the
   exclusive space lock is enough (scheduler.md, stage 4b). A file mapping takes its descriptor with
   `fd_get_call_reference`, so a driver's `mmap_phys` or `mmap_redirect` still runs under the kernel lock. Swap slots
-  they free go through the swap lock. `mlock`, `mlockall` and `msync` keep the kernel lock, because populating faults
-  pages in on the locked path.
+  they free go through the swap lock. `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall` and `msync` are
+  lock-free too: populating faults pages in like a fault, `msync` writes back through `vfs_sync`.
 - **Writable shared mappings and seals:** `vnode->writable_mappings` is atomic, as Linux `i_mmap_writable` is.
   `address_space_map` claims one count before it takes the space lock (`vnode_writable_mapping_claim` fails with
   `EPERM` once the count is negative). Region copies from splits and fork add to a count that is already positive.
@@ -357,7 +370,8 @@ Rules under the shared lock:
   mapping never exist together.
 - Region lookups outside `address_space.c` hold the space shared (`/proc/<pid>/maps`, futex keys, the `msync` write
   back loop). Every change to the tree holds it exclusively. Page-table walks that only count (`address_space_usage`
-  for the OOM score) take no lock: they read PTEs once and tables are never freed while the space lives.
+  for the OOM score) take no space lock: they read PTEs once, tables are never freed while the space lives, and the
+  OOM killer holds the process lock, which keeps the space attached.
 
 ## Limits
 

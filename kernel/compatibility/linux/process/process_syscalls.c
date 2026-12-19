@@ -50,7 +50,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     if (flags & CLONE_VM) {
         pmm_free(child->process->pagemap);
         child->address_space = parent->address_space;
-        child->address_space->reference_count++;
+        address_space_retain(child->address_space);
     } else {
         child->address_space = address_space_clone(parent->address_space, child->process->pagemap);
         if (!child->address_space) return -ENOMEM;

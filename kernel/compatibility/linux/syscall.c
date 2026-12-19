@@ -39,6 +39,7 @@ static const uint16_t lock_free_syscalls[] = {
     22,  /* pipe */
     24,  /* sched_yield */
     25,  /* mremap */
+    26,  /* msync */
     28,  /* madvise */
     32,  /* dup */
     33,  /* dup2 */
@@ -71,6 +72,10 @@ static const uint16_t lock_free_syscalls[] = {
     129, /* rt_sigqueueinfo */
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
+    149, /* mlock */
+    150, /* munlock */
+    151, /* mlockall */
+    152, /* munlockall */
     158, /* arch_prctl */
     170, /* sethostname */
     171, /* setdomainname */
@@ -105,6 +110,7 @@ static const uint16_t lock_free_syscalls[] = {
     308, /* setns */
     309, /* getcpu */
     318, /* getrandom */
+    325, /* mlock2 */
     332, /* statx */
     435, /* clone3 */
     439, /* faccessat2 */

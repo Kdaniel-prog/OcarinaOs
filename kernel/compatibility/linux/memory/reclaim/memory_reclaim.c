@@ -1,41 +1,68 @@
 /* kernel/compatibility/linux/memory/reclaim/memory_reclaim.c — reclaim scanning over Linux address spaces, one process after another. */
 #include "memory_reclaim.h"
 #include "compatibility/linux/process/task.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "compatibility/linux/cgroup/cgroup.h"
 #include "mm/reclaim/reclaim.h"
 
-static int32_t scan_cursor;   /* pid of the next process to scan; it may have exited meanwhile */
+static int32_t scan_cursor;   /* atomic: pid of the last process scanned; it may have exited meanwhile */
 
-/* Runs under the kernel lock (reclaim thread or direct reclaim), so the process table and the region trees are stable. */
-static void linux_address_spaces_scan(reclaim_scan_t *scan) {
-    linux_process_t *first = linux_process_find(scan_cursor);
-    if (!first) first = linux_process_table();
-    linux_process_t *process = first;
-    while (process && scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target) {
-        int in_scope = !scan->scope || !scan->scope->group || cgroup_process_within(process, scan->scope->group);
-        if (in_scope && process->address_space && !process->zombie) address_space_reclaim(process->address_space, scan);
-        process = process->next_in_table ? process->next_in_table : linux_process_table();
-        if (process == first) break;
+/* A walk over the processes by ascending PID that may wrap once to the lowest PID. */
+typedef struct {
+    int32_t pid;        /* the process the walk stands on */
+    int32_t stop;       /* after the wrap, the walk ends past this pid */
+    int     wrapped;
+    int     ended;
+} process_walk_t;
+
+/* The address space of the next process in group (NULL = any), referenced, or NULL. The process lock keeps the table and
+   the space pointer; the cgroup lock, taken first (lock order), keeps process->cgroup. */
+static address_space_t *walk_next_space(process_walk_t *walk, const struct cgroup *group) {
+    if (group) cgroup_lock_acquire();
+    process_lock_acquire();
+    address_space_t *space = NULL;
+    linux_process_t *process = linux_process_after(walk->pid);
+    if (!process && !walk->wrapped) {
+        walk->wrapped = 1;
+        process = linux_process_after(0);
     }
-    scan_cursor = process ? linux_pid(process) : 0;
+    walk->ended = !process || (walk->wrapped && linux_pid(process) > walk->stop);
+    if (!walk->ended) {
+        walk->pid = linux_pid(process);
+        if (!group || cgroup_process_within(process, group)) space = linux_process_address_space_hold(process);
+    }
+    process_lock_release();
+    if (group) cgroup_lock_release();
+    return space;
 }
 
-/* Swap-in may sleep and the process may exit meanwhile: then the walk starts again from the first process. */
-int linux_swap_in_area(uint32_t area) {
-    for (linux_process_t *process = linux_process_table(); process; ) {
-        int32_t pid = linux_pid(process);
-        address_space_t *space = process->zombie ? NULL : process->address_space;
-        int result = 0;
-        if (space) {
-            space->reference_count++;
-            result = address_space_swap_in_area(space, area);
-            address_space_release(space);
-        }
-        if (result < 0) return result;
-        process = linux_process_find(pid);
-        process = process ? process->next_in_table : linux_process_table();
+/* Every direct reclaimer and the reclaim thread may scan at once: each walk holds the space it scans by a reference, and
+   the space lock is only try-locked (docs/kernel/memory.md, "Reclaim"). */
+static void linux_address_spaces_scan(reclaim_scan_t *scan) {
+    const struct cgroup *group = scan->scope ? scan->scope->group : NULL;
+    int32_t start = __atomic_load_n(&scan_cursor, __ATOMIC_RELAXED);
+    process_walk_t walk = { .pid = start, .stop = start };
+    while (scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target) {
+        address_space_t *space = walk_next_space(&walk, group);
+        if (walk.ended) break;
+        if (!space) continue;
+        address_space_reclaim(space, scan);
+        address_space_release(space);
     }
-    return 0;
+    __atomic_store_n(&scan_cursor, walk.pid, __ATOMIC_RELAXED);
+}
+
+/* swapoff: swap-in may sleep, so each process's space is held by a reference while its pages come back. */
+int linux_swap_in_area(uint32_t area) {
+    process_walk_t walk = { .pid = 0, .stop = INT32_MAX, .wrapped = 1 };   /* one pass, no wrap */
+    for (;;) {
+        address_space_t *space = walk_next_space(&walk, NULL);
+        if (walk.ended) return 0;
+        if (!space) continue;
+        int result = address_space_swap_in_area(space, area);
+        address_space_release(space);
+        if (result < 0) return result;
+    }
 }
 
 void linux_memory_reclaim_initialize(void) {

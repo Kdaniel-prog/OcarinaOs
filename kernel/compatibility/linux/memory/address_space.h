@@ -61,7 +61,7 @@ typedef struct address_space_limits {
 } address_space_limits_t;
 
 typedef struct address_space {
-    int                    reference_count;
+    int                    reference_count;   /* atomic: the processes using the space, reclaim and swapoff walks */
     read_write_lock_t      lock;          /* shared: page faults and reclaim; exclusive: changes to the region tree */
     pagemap_t             *pagemap;
     range_tree_t           regions;       /* memory_region_t by address, largest free gap per subtree */
@@ -94,7 +94,6 @@ typedef struct page_fault {
     uint64_t address;
     uint8_t  write;
     uint8_t  instruction_fetch;
-    uint8_t  no_wait;             /* interrupts are off: take the address-space lock only when it is free */
 } page_fault_t;
 
 typedef struct region_request {
@@ -126,8 +125,11 @@ address_space_t *address_space_create(pagemap_t *pagemap);
 void             address_space_choose_layout(address_space_t *space, int randomize);
 /* Copies source into a new space on target_pagemap (fork): private pages become copy-on-write, shared pages shared. */
 address_space_t *address_space_clone(address_space_t *source, pagemap_t *target_pagemap);
+void             address_space_retain(address_space_t *space);
 /* Drops a reference; the last one frees every page, the page tables and the PML4 (must not be the live CR3). */
 void             address_space_release(address_space_t *space);
+/* Another process (CLONE_VM) or a reclaim walk holds the space too. */
+int              address_space_shared_by_others(const address_space_t *space);
 
 /* Returns the mapped start address or a negative errno. */
 int64_t address_space_map(address_space_t *space, const region_request_t *request);
@@ -152,11 +154,10 @@ void    address_space_note_high_water(address_space_t *space);
 void    address_space_reclaim(address_space_t *space, reclaim_scan_t *scan);
 /* msync of [start, end) (page aligned): 0, -ENOMEM when part of it is unmapped, or a write-back error. */
 int     address_space_sync(address_space_t *space, uint64_t start, uint64_t end, int synchronous);
-/* Resolves anonymous, copy-on-write and device-memory faults without the kernel lock; 1 when done, 0 when the
-   caller must take the kernel lock and call address_space_handle_fault. */
-int     address_space_fault_shared(address_space_t *space, const page_fault_t *fault);
-/* Resolves any page fault; the caller holds the kernel lock. Returns 0, SEGV_MAPERR (no region, no memory, or a
-   no_wait fault that found the lock taken) or SEGV_ACCERR (protection). */
+/* For a fault with interrupts off: never sleeps (lock taken only when free, no reclaim, no file read); 1 when resolved. */
+int     address_space_fault_without_waiting(address_space_t *space, const page_fault_t *fault);
+/* Resolves any page fault without the kernel lock; may sleep (reclaim, swap-in, file reads). Returns 0, SEGV_MAPERR
+   (no region or no memory) or SEGV_ACCERR (protection). */
 int     address_space_handle_fault(address_space_t *space, const page_fault_t *fault);
 /* Keeps page faults out of the space while process state they read changes (a cgroup move); may sleep. */
 void    address_space_exclusive_acquire(address_space_t *space);
@@ -175,7 +176,7 @@ int     address_space_pin_allowed(address_space_t *space, uint64_t pinned_bytes)
 /* Long-term pins the pages of [address, address + page_count pages): physical[] gets their addresses; 0, -EFAULT or -ENOMEM. */
 int     address_space_pin(address_space_t *space, uint64_t address, uint64_t page_count, uint64_t *physical);
 void    address_space_unpin(const uint64_t *physical, uint64_t page_count);
-/* Region lookups outside this file hold the kernel lock or the space shared; every change to the tree holds both. */
+/* Region lookups outside this file hold the space shared; every change to the tree holds it exclusively. */
 memory_region_t *address_space_find(address_space_t *space, uint64_t address);
 /* The first region ending above address (so the next one after a region is next_region(space, region->range.end)); NULL at the end. */
 memory_region_t *address_space_next_region(address_space_t *space, uint64_t address);

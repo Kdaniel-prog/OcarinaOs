@@ -25,9 +25,9 @@ first step that the Linux, Windows and macOS personalities need, because their t
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
 - Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it), at a CPU exception from ring 3 other
-  than a page fault (`irq.asm`), by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md,
-  "Address-space lock"), when a new thread starts (`sched_thread_start`) and when an interrupt from ring 3 has a
-  signal to deliver (`sched_user_interrupt_return`).
+  than a page fault (`irq.asm`), after a user page fault only to send SIGSEGV or to run return work (docs/kernel/memory.md,
+  "Address-space lock"), when a new thread starts (`sched_thread_start`; the reclaim thread drops it at once) and when
+  an interrupt from ring 3 has a signal to deliver (`sched_user_interrupt_return`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
 - It is a sleeping lock with FIFO hand-off: a waiter blocks, and the releaser makes the first waiter the owner before
   it wakes it. `schedule()` drops it across a context switch and takes it back afterwards with the same depth.
@@ -69,7 +69,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table and a closed file's teardown take the kernel lock |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
 | `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
-| `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup |
+| `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise`, `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall`, `msync` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup. `mlock` faults pages in like a page fault, `msync` writes back under the file's own lock (memory.md, "Reclaim") |
 | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `arch_prctl`, `set_tid_address`, `getpgrp`, `umask`, `getrandom` | none: the calling thread's own credentials, FS and GS base and clear-tid address; `umask` is an atomic exchange; the random generator has its pool lock |
 | `pipe`, `pipe2`, `eventfd`, `eventfd2`, `epoll_create`, `epoll_create1` | the new file is installed with `fd_install_current`, which holds the descriptor table by a reference (`OCARINA-SCHED-CREATE-SCALING`) |
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
@@ -81,9 +81,9 @@ Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
   work, a CPU-time limit or a bad register state waits; only then the call takes the kernel lock and runs the normal
   return path. A signal sent just after that check is delivered at the next kernel entry, as for a thread in user mode.
-- **Faults on user memory:** a fault in `copy_to_user` tries the address-space lock alone first; a file, swap or
-  low-memory fault takes the kernel lock for itself (`kernel_fault_on_user_memory`). With interrupts off and no kernel
-  lock the fault fails with `-EFAULT`, like Linux's `pagefault_disable`.
+- **Faults on user memory:** a fault in `copy_to_user` runs like a user page fault, without the kernel lock
+  (`kernel_fault_on_user_memory`). With interrupts off it only resolves what needs no sleep and otherwise fails with
+  `-EFAULT`, like Linux's `pagefault_disable`.
 - **Slow cases:** a call may take the kernel lock for a rare case; the return path drops it.
 - **Restarts:** a lock-free call that returns `-EINTR`, `-ERESTARTSYS` or `-ERESTARTNOINTR` always takes the normal
   return path, which restarts it or delivers the signal.
@@ -189,8 +189,17 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    the storage drivers take their own locks (ticket VFS-LOCK).
 7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
-8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
-   fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
+8. ✅ Memory reclaim (memory.md, "Reclaim"): the reclaim thread drops the kernel lock, and it and direct reclaim walk
+   the processes under the process lock (the cgroup lock first for a cgroup's reclaim), holding each address space by
+   an atomic reference while they scan it; execve and exit swap `process->address_space` under the process lock. Page
+   faults no longer take the kernel lock: file pages, swap-in and low memory sleep under the shared space lock, a
+   file read takes its filesystem's own lock (or the kernel lock for a disk filesystem that is not `lock_free`), and
+   page-cache write-back does the same. `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2` and `msync` are
+   lock-free. The OOM killer chooses and kills under the cgroup and process locks. `OCARINA-SCHED-RECLAIM-RACES` runs
+   2 threads through 4 MiB of anonymous memory each in a cgroup at `memory.max` 4 MiB, so reclaim swaps their pages to
+   zram while they fault them back, a third compares an ext4 file mapping with the file while dropping its pages, and a
+   fourth mlocks, msyncs and munlocks; every page must keep its data and nothing may be OOM-killed. Left: the
+   `memory.*` limit writes keep the kernel lock of their cgroupfs operation, and `swapoff` stays a locked call.
 9. Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
    (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
    `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
@@ -429,7 +438,11 @@ Take locks in this order; never the reverse.
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
    **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). Sleeping drops the kernel lock but keeps the others, so a page fault
-   that takes only an address-space lock never waits for the kernel lock while it holds one. NT and Mach calls add no
+   that takes only an address-space lock never waits for the kernel lock while it holds one, and a file page fault
+   may take the kernel lock for a filesystem that is not `lock_free` while it holds its space lock. Reclaim adds no
+   lock: an allocation may reclaim under an address-space, VFS or volume lock, and reclaim then takes the cgroup lock
+   (a cgroup's reclaim, the OOM killer), the process lock (the process walk), only try-locks address spaces and drops
+   both before it scans or frees one (memory.md, "Reclaim"). NT and Mach calls add no
    lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
    "Locking").
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash,

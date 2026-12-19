@@ -186,6 +186,22 @@ static int process_may_lock_memory(linux_process_t *process) {
     return !credentials || credentials_capable(credentials, CAP_IPC_LOCK);
 }
 
+address_space_t *linux_process_address_space_hold(linux_process_t *process) {
+    process_lock_acquire();
+    address_space_t *space = process->zombie ? NULL : process->address_space;
+    if (space) address_space_retain(space);
+    process_lock_release();
+    return space;
+}
+
+address_space_t *linux_process_address_space_swap(linux_process_t *process, address_space_t *space) {
+    process_lock_acquire();
+    address_space_t *old = process->address_space;
+    process->address_space = space;
+    process_lock_release();
+    return old;
+}
+
 void linux_process_apply_memory_limits(linux_process_t *process) {
     if (!process->address_space) return;
     address_space_limits_t limits = {
@@ -320,10 +336,10 @@ static void table_unlink(linux_process_t *process) {
 }
 
 static void release_address_space(linux_process_t *process) {
-    if (!process->address_space) return;
-    accounting_space_detached(process, process->address_space);
-    address_space_release(process->address_space);
-    process->address_space = NULL;
+    address_space_t *space = linux_process_address_space_swap(process, NULL);
+    if (!space) return;
+    accounting_space_detached(process, space);
+    address_space_release(space);
     process->process->pagemap = kernel_pagemap;
     linux_out_of_memory_address_space_released(process);
 }
@@ -507,7 +523,7 @@ void linux_thread_release_user_memory(linux_thread_t *thread) {
         kernel_lock_release();
     }
     if (!process->address_space) return;
-    if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
+    if (!clear_child_tid || (process->live_threads <= 1 && !address_space_shared_by_others(process->address_space))) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
 }
 

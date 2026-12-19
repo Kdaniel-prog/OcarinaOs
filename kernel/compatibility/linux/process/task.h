@@ -80,7 +80,7 @@ typedef struct linux_process {
     int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
     int                     executed;          /* called execve since fork: setpgid from the parent fails (Linux !PF_FORKNOEXEC) */
     uint32_t                exit_uid;          /* real UID of the last thread, for the parent's SIGCHLD and waitid */
-    address_space_t        *address_space;
+    address_space_t        *address_space;   /* swapped under the process lock (linux_process_address_space_swap) */
     fd_table_t             *files;
     spinlock_t              files_lock;        /* keeps files stable for lock-free descriptor lookups (unshare swaps it) */
     struct io_uring_task   *io_uring_task;     /* io_uring requests it submitted; NULL until the first */
@@ -173,6 +173,10 @@ linux_thread_t  *linux_thread_find(int32_t tid);
 linux_process_t *linux_process_table(void);
 /* Processes created since boot, failed forks included. */
 uint64_t         linux_processes_created(void);
+/* The address space of a live process with a reference (address_space_release drops it), else NULL. Process lock. */
+address_space_t *linux_process_address_space_hold(linux_process_t *process);
+/* execve and exit swap the address space here, so another process's reclaim or OOM walk can hold it safely. */
+address_space_t *linux_process_address_space_swap(linux_process_t *process, address_space_t *space);
 /* Hands the memory limits (RLIMIT_STACK, DATA, AS, MEMLOCK) of process to its address space. */
 void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);

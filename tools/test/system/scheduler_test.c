@@ -1781,6 +1781,132 @@ static void test_cgroup_races(void) {
     report("CGROUP-RACES", !atomic_load(&cgroup_race_failures) && settled, detail);
 }
 
+/* ── Reclaim and file, swap and low-memory faults run without the kernel lock ── */
+
+#define RECLAIM_CGROUP          CGROUP_RACE_ROOT "/ocarina-reclaim-race"
+#define RECLAIM_LIMIT           "4M"
+#define RECLAIM_ANONYMOUS_PAGES 1024          /* 4 MiB per thread: two threads hold twice memory.max */
+#define RECLAIM_PASSES          3
+#define RECLAIM_FILE_BYTES      (256 * 1024)
+#define RECLAIM_LOCKED_PAGES    16
+#define RECLAIM_ANONYMOUS_FAILED 1            /* exit status bits of the child */
+#define RECLAIM_FILE_FAILED      2
+#define RECLAIM_LOCK_FAILED      4
+#define RECLAIM_SETUP_FAILED     8
+
+static atomic_int reclaim_failure_bits;
+static atomic_int reclaim_anonymous_done;
+static uint8_t   *reclaim_file_copy;
+static size_t     reclaim_file_length;
+
+static void reclaim_fail(int bit) { atomic_fetch_or(&reclaim_failure_bits, bit); }
+
+static uint32_t reclaim_word(int seed, int pass, int page) { return (uint32_t)seed << 24 | (uint32_t)pass << 16 | (uint32_t)page; }
+
+/* Writes every page, then reads them all back: past memory.max the early pages went to swap meanwhile. */
+static void *reclaim_anonymous_worker(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    size_t length = (size_t)RECLAIM_ANONYMOUS_PAGES * PAGE_BYTES;
+    uint8_t *pages = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) reclaim_fail(RECLAIM_SETUP_FAILED);
+    for (int pass = 0; pages != MAP_FAILED && pass < RECLAIM_PASSES; pass++) {
+        for (int page = 0; page < RECLAIM_ANONYMOUS_PAGES; page++) *(uint32_t *)(pages + (size_t)page * PAGE_BYTES) = reclaim_word(seed, pass, page);
+        for (int page = 0; page < RECLAIM_ANONYMOUS_PAGES; page++)
+            if (*(uint32_t *)(pages + (size_t)page * PAGE_BYTES) != reclaim_word(seed, pass, page)) reclaim_fail(RECLAIM_ANONYMOUS_FAILED);
+    }
+    if (pages != MAP_FAILED) munmap(pages, length);
+    atomic_fetch_add(&reclaim_anonymous_done, 1);
+    return NULL;
+}
+
+/* The test binary lies on ext4: dropped pages fault back in through the page cache, which reclaim also empties. */
+static void *reclaim_file_worker(void *argument) {
+    (void)argument;
+    int file = open(self_path, O_RDONLY | O_CLOEXEC);
+    uint8_t *mapped = file < 0 ? MAP_FAILED : mmap(NULL, reclaim_file_length, PROT_READ, MAP_PRIVATE, file, 0);
+    if (mapped == MAP_FAILED) reclaim_fail(RECLAIM_SETUP_FAILED);
+    while (mapped != MAP_FAILED && atomic_load(&reclaim_anonymous_done) < 2) {
+        if (memcmp(mapped, reclaim_file_copy, reclaim_file_length)) reclaim_fail(RECLAIM_FILE_FAILED);
+        madvise(mapped, reclaim_file_length, MADV_DONTNEED);
+    }
+    if (mapped != MAP_FAILED) munmap(mapped, reclaim_file_length);
+    if (file >= 0) close(file);
+    return NULL;
+}
+
+/* mlock faults its pages in under the exclusive space lock while reclaim runs; msync goes through the same lock. */
+static void *reclaim_lock_worker(void *argument) {
+    (void)argument;
+    size_t length = RECLAIM_LOCKED_PAGES * PAGE_BYTES;
+    uint8_t *pages = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) reclaim_fail(RECLAIM_SETUP_FAILED);
+    for (int round = 0; pages != MAP_FAILED && atomic_load(&reclaim_anonymous_done) < 2; round++) {
+        if (mlock(pages, length) < 0) { reclaim_fail(RECLAIM_LOCK_FAILED); break; }
+        for (int page = 0; page < RECLAIM_LOCKED_PAGES; page++) *(uint32_t *)(pages + (size_t)page * PAGE_BYTES) = reclaim_word(3, round & 0xFF, page);
+        if (msync(pages, length, MS_SYNC) < 0 || munlock(pages, length) < 0) reclaim_fail(RECLAIM_LOCK_FAILED);
+        for (int page = 0; page < RECLAIM_LOCKED_PAGES; page++)
+            if (*(uint32_t *)(pages + (size_t)page * PAGE_BYTES) != reclaim_word(3, round & 0xFF, page)) reclaim_fail(RECLAIM_LOCK_FAILED);
+    }
+    if (pages != MAP_FAILED) munmap(pages, length);
+    return NULL;
+}
+
+/* The child joins the limited cgroup, so its own charges make every fault past the limit reclaim inside it. */
+static int reclaim_child_run(void) {
+    char pid[16];
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    if (!write_text(RECLAIM_CGROUP "/cgroup.procs", pid)) return RECLAIM_SETUP_FAILED;
+    reclaim_file_copy = malloc(RECLAIM_FILE_BYTES);
+    int file = open(self_path, O_RDONLY | O_CLOEXEC);
+    ssize_t length = file < 0 || !reclaim_file_copy ? -1 : pread(file, reclaim_file_copy, RECLAIM_FILE_BYTES, 0);
+    if (file >= 0) close(file);
+    if (length < PAGE_BYTES) return RECLAIM_SETUP_FAILED;
+    reclaim_file_length = (size_t)length & ~(size_t)(PAGE_BYTES - 1);
+    pthread_t anonymous[2], file_worker, lock_worker;
+    for (int index = 0; index < 2; index++) pthread_create(&anonymous[index], NULL, reclaim_anonymous_worker, (void *)(intptr_t)(index + 1));
+    pthread_create(&file_worker, NULL, reclaim_file_worker, NULL);
+    pthread_create(&lock_worker, NULL, reclaim_lock_worker, NULL);
+    for (int index = 0; index < 2; index++) pthread_join(anonymous[index], NULL);
+    pthread_join(file_worker, NULL);
+    pthread_join(lock_worker, NULL);
+    return atomic_load(&reclaim_failure_bits);
+}
+
+/* The count after "name " in memory.events, or -1. */
+static long reclaim_event(const char *events, const char *name) {
+    const char *found = strstr(events, name);
+    return found ? atol(found + strlen(name)) : -1;
+}
+
+static void test_reclaim_races(void) {
+    char swaps[TEXT_CAPACITY];
+    if (!read_text("/proc/swaps", swaps, sizeof(swaps)) || !strchr(swaps, '\n') || !strchr(strchr(swaps, '\n') + 1, '/')) {
+        report("RECLAIM-RACES", 1, "no swap area: skipped");
+        return;
+    }
+    if (!write_text(CGROUP_RACE_ROOT "/cgroup.subtree_control", "+memory") || mkdir(RECLAIM_CGROUP, 0755) < 0) {
+        report("RECLAIM-RACES", errno == EACCES || errno == EPERM || errno == EROFS || errno == ENOENT, "no memory cgroup: skipped");
+        return;
+    }
+    if (!self_path[0] && readlink("/proc/self/exe", self_path, sizeof(self_path) - 1) <= 0) self_path[0] = '\0';
+    int written = write_text(RECLAIM_CGROUP "/memory.max", RECLAIM_LIMIT);
+    pid_t child = written ? fork() : -1;
+    if (child == 0) _exit(reclaim_child_run());
+    int status = 0;
+    int exited = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status);
+    char events[TEXT_CAPACITY];
+    read_text(RECLAIM_CGROUP "/memory.events", events, sizeof(events));
+    long limit_hits = reclaim_event(events, "max "), kills = reclaim_event(events, "oom_kill ");
+    int removed = rmdir(RECLAIM_CGROUP) == 0;
+    int bits = exited ? WEXITSTATUS(status) : -1;
+    char detail[320];
+    snprintf(detail, sizeof(detail), "4 threads fault anonymous pages (2 x 4 MiB), ext4 file pages and mlock'ed pages in a cgroup at "
+             "memory.max %s while reclaim swaps them out, msync meanwhile; child status bits %d (1 anonymous, 2 file, 4 mlock/msync, "
+             "8 setup, -1 killed), memory.max reached %ld times, OOM kills %ld, cgroup removed %s",
+             RECLAIM_LIMIT, bits, limit_hits, kills, removed ? "yes" : "no");
+    report("RECLAIM-RACES", bits == 0 && limit_hits > 0 && kills == 0 && removed, detail);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
     test_cpu_frequency();
@@ -1796,6 +1922,7 @@ int main(int argc, char **argv) {
     test_signal_races();
     test_uts_races();
     test_cgroup_races();
+    test_reclaim_races();
     test_affinity();
     test_nice();
     test_sleep();

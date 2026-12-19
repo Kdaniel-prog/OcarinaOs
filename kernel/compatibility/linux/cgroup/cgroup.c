@@ -331,9 +331,8 @@ static void faults_resume(address_space_t *space) {
 /* Takes the address space of process exclusively; execve may replace it while that sleeps, so it is checked again. */
 static address_space_t *faults_stop(linux_process_t *process) {
     for (;;) {
-        address_space_t *space = process->address_space;
+        address_space_t *space = linux_process_address_space_hold(process);
         if (!space) return NULL;
-        space->reference_count++;
         address_space_exclusive_acquire(space);
         if (process->address_space == space) return space;
         faults_resume(space);
