@@ -54,6 +54,7 @@ ACTIONS = {
 }
 EXTRA_SCREENSHOTS = {b"[setup] install step: system": "page-13-copying"}
 SETTLE_SECONDS, KEY_GAP_SECONDS, POLL_SECONDS = 3, 0.4, 0.3
+RETRY_SECONDS, RETRY_LIMIT = 30, 4   # a loaded host can lose a key sent before the window has the keyboard: Enter again
 END = re.compile(rb"reboot: Restarting system|\[EXCEPTION\]|PANIC|Kernel panic|\[setup\] install failed")
 PAGE = re.compile(rb"\[setup\] page (\d+): ")
 
@@ -72,7 +73,7 @@ def screendump(name):
     if screenshots: command("screendump", {"filename": os.path.join(screenshots, name + ".ppm")})
 
 command("qmp_capabilities")
-handled, extra_done = 0, set()
+handled, extra_done, keys, retries, pressed_at, page = 0, set(), [], 0, 0.0, 0
 while True:
     log = open(log_path, "rb").read()
     if END.search(log): break
@@ -83,16 +84,21 @@ while True:
             screendump(name)
     pages = PAGE.findall(log)
     if len(pages) <= handled:
+        if keys == ["ret"] and retries < RETRY_LIMIT and time.monotonic() - pressed_at > RETRY_SECONDS:
+            retries, pressed_at = retries + 1, time.monotonic()
+            command("send-key", {"keys": [{"type": "qcode", "data": "ret"}]})
+            print("page %d: ret again" % page, flush=True)
         time.sleep(POLL_SECONDS)
         continue
     page = int(pages[handled])
-    handled += 1
+    handled, retries = handled + 1, 0
     time.sleep(SETTLE_SECONDS)
     screendump("page-%02d" % page)
     keys = ACTIONS.get(page, ["ret"])
     for key in keys:
         command("send-key", {"keys": [{"type": "qcode", "data": key}]})
         time.sleep(KEY_GAP_SECONDS)
+    pressed_at = time.monotonic()
     print("page %d: %s" % (page, " ".join(keys) or "no keys"), flush=True)
 PYTHON
 }
@@ -120,6 +126,7 @@ walk_pages "$work/live.log" "$work/live.qmp" >"$work/walk.report" 2>&1 &
 boot_until "$work/live.log" "$LIVE_TIMEOUT_SECONDS" "$work/live.expected" -- "${common[@]}" -cdrom ocarina.iso -qmp unix:"$work/live.qmp",server,nowait
 wait
 cat "$work/walk.report"
+grep -qF "[setup] page 14: Done" "$work/live.log" || { echo "  the live session ended with:"; tail -n 25 "$work/live.log" | sed 's/^/    /'; }
 for line in "[setup] page 1: Language" "[setup] page 7: Personal or work" "[setup] page 9: Account" "[setup] account anna saved" \
             "[setup] page 11: Apps" "[setup] page 12: Summary" \
             "[setup] page 13: Install" "[setup] installing on vda" "[installer] GPT written on /dev/vda" "[setup] install step: system" \
