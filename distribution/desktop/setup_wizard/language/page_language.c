@@ -1,4 +1,4 @@
-/* distribution/desktop/setup_wizard/page_language.c — page 1: welcome and language (docs/design/setup-welcome-mockup.png). */
+/* distribution/desktop/setup_wizard/language/page_language.c — page 1: welcome and language (docs/design/setup-welcome-mockup.png). */
 #include "setup_wizard.h"
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -216,10 +216,8 @@ static void card_draw(toolkit_canvas_t *canvas, const toolkit_rectangle_t *card)
 }
 
 static void logo_draw(toolkit_canvas_t *canvas, const setup_wizard_t *wizard, const toolkit_rectangle_t *logo) {
-    toolkit_gradient_stop_t glow_stops[] = { { 0, LOGO_GLOW }, { 1, LOGO_GLOW & 0x00FFFFFFu } };
-    float scale = logo->width / LOGO_SIZE, spread = LOGO_GLOW_SPREAD * scale, glow_size = logo->width + 2 * spread;
-    toolkit_gradient_t glow = { { logo->x - spread, logo->y + LOGO_GLOW_DROP * scale - spread, glow_size, glow_size }, 1, 0.5f, 0.5f, 0, 0, 0.5f, 0.5f, glow_stops, 2 };
-    toolkit_draw_gradient(canvas, &glow);
+    float scale = logo->width / LOGO_SIZE;
+    setup_glow_draw(canvas, &(setup_glow_t){ *logo, LOGO_GLOW_SPREAD * scale, LOGO_GLOW_DROP * scale, LOGO_GLOW });
     toolkit_draw_image(canvas, wizard->logo, logo);
 }
 

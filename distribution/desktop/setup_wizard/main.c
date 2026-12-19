@@ -13,5 +13,6 @@ int main(void) {
         fprintf(stderr, "[setup] cannot open a window\n");
         return 1;
     }
+    wizard.window = window;
     return toolkit_window_run(window) < 0;
 }
