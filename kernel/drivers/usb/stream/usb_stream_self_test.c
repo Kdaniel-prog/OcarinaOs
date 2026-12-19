@@ -99,8 +99,8 @@ static void *test_probe(usb_device_t *device, const usb_interface_t *interface) 
     if (!boot_parameters_self_test("usb-stream") || interface->descriptor.interface_subclass != AUDIO_SUBCLASS_STREAMING || running_test)
         return NULL;
     usb_stream_endpoint_t endpoint = { interface->descriptor.interface_number, TEST_ALTERNATE_SETTING, { { 0 }, 0, 0, 0 } };
-    usb_descriptor_range_t range;
-    if (usb_alternate_setting_find(device, endpoint.interface_number, TEST_ALTERNATE_SETTING, &range) != 0
+    usb_descriptor_range_t device_configuration = usb_device_configuration(device), range;
+    if (usb_alternate_setting_find(&device_configuration, endpoint.interface_number, TEST_ALTERNATE_SETTING, &range) != 0
         || usb_alternate_setting_endpoint(&range, USB_TRANSFER_TYPE_ISOCHRONOUS, 0, &endpoint.endpoint) != 0) return NULL;
     stream_test_t *test = kmalloc(sizeof(stream_test_t));
     if (!test) return NULL;

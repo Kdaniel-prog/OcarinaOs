@@ -150,7 +150,7 @@ static int64_t control_ioctl_locked(sound_card_t *card, uint64_t request, uint64
 static int64_t control_ioctl(vnode_t *vnode, uint64_t request, uint64_t argument) {
     sound_card_t *card = vnode->private;
     sleep_lock_acquire(&card->lock);
-    int64_t result = control_ioctl_locked(card, request, argument);
+    int64_t result = card->disconnected ? -ENODEV : control_ioctl_locked(card, request, argument);
     sleep_lock_release(&card->lock);
     return result;
 }
@@ -161,13 +161,26 @@ static int64_t control_read(vnode_t *vnode, void *buffer, uint64_t offset, uint6
     return -EAGAIN;
 }
 
-/* Without an event queue nothing ever wakes a poller. */
+/* Without an event queue only an unplug wakes a poller. */
 static int control_poll(vnode_t *vnode, int events, struct poll_table *table) {
-    (void)vnode; (void)events; (void)table;
+    (void)events;
+    sound_card_t *card = vnode->private;
+    poll_wait(table, &card->control_queue);
+    return __atomic_load_n(&card->disconnected, __ATOMIC_ACQUIRE) ? POLLERR | POLLHUP : 0;
+}
+
+static int control_open(vnode_t *vnode, struct open_file *file) {
+    sound_card_t *card = vnode->private;
+    if (__atomic_load_n(&card->disconnected, __ATOMIC_ACQUIRE)) return -ENODEV;
+    sound_file_attach(file);
     return 0;
 }
 
-static vnode_ops_t control_operations = { .read = control_read, .poll = control_poll, .ioctl = control_ioctl };
+static void control_release(vnode_t *vnode) { sound_node_release(vnode, vnode->private); }
+
+static vnode_ops_t control_operations = {
+    .open = control_open, .release = control_release, .read = control_read, .poll = control_poll, .ioctl = control_ioctl,
+};
 
 int sound_control_create(sound_card_t *card, void *directory) {
     const char name[] = { 'c', 'o', 'n', 't', 'r', 'o', 'l', 'C', (char)('0' + card->index), 0 };

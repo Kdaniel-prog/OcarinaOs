@@ -185,13 +185,15 @@ usb_stream_t *usb_stream_open(usb_device_t *device, const usb_stream_endpoint_t 
 }
 
 int usb_stream_start(usb_stream_t *stream) {
+    xhci_lock_acquire();
     if (stream->state == STREAM_IDLE) stream->state = STREAM_RUNNING;
-    if (stream->state != STREAM_RUNNING) return -1;
-    refill(stream);
-    return 0;
+    int running = stream->state == STREAM_RUNNING;
+    if (running) refill(stream);
+    xhci_lock_release();
+    return running ? 0 : -1;
 }
 
-int usb_stream_stop(usb_stream_t *stream) {
+static int stream_stop(usb_stream_t *stream) {
     if (stream->state != STREAM_RUNNING) return stream->state == STREAM_IDLE ? 0 : -1;
     stream->state = STREAM_STOPPING;   /* events during the commands still complete packets, but nothing is queued */
     int result = xhci_endpoint_stop(&stream->endpoint);
@@ -205,11 +207,20 @@ int usb_stream_stop(usb_stream_t *stream) {
     return result;
 }
 
+int usb_stream_stop(usb_stream_t *stream) {
+    xhci_lock_acquire();
+    int result = stream_stop(stream);
+    xhci_lock_release();
+    return result;
+}
+
+/* The drop detaches the event handler under the xHCI lock, so no callback runs once the stream is freed. */
 void usb_stream_close(usb_stream_t *stream) {
-    usb_stream_stop(stream);
-    if (stream->state == STREAM_IDLE || stream->state == STREAM_BROKEN) {
-        usb_interface_select_alternate(stream->device, stream->interface_number, 0);
-        if (xhci_endpoint_drop(&stream->endpoint) != 0) serial_puts("[USB] stream endpoint not dropped\n");
-    }
+    xhci_lock_acquire();
+    stream_stop(stream);
+    int configured = stream->state == STREAM_IDLE || stream->state == STREAM_BROKEN;
+    if (configured && xhci_endpoint_drop(&stream->endpoint) != 0) serial_puts("[USB] stream endpoint not dropped\n");
+    xhci_lock_release();
+    if (configured) usb_interface_select_alternate(stream->device, stream->interface_number, 0);
     stream_free(stream);
 }

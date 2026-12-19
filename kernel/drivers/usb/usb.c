@@ -19,6 +19,9 @@
 #define USB_HIGH_SPEED_PACKET_SIZE      64
 #define USB_FULL_SPEED_PACKET_SIZE      8
 #define USB_PACKET_SIZE_MASK            0x7FF
+#define USB_LANGUAGE_ENGLISH_US         0x0409
+#define USB_STRING_HEADER_SIZE          2
+#define USB_STRING_LENGTH_MAXIMUM       255
 #define USB_HIGH_BANDWIDTH_SHIFT        11      /* wMaxPacketSize bits 12:11: extra transactions per microframe */
 #define USB_HIGH_BANDWIDTH_MASK         0x3
 #define USB_COMPANION_SIZE              6
@@ -43,11 +46,40 @@ static const char *speed_name(uint8_t speed) {
     }
 }
 
+int usb_control_transfer_buffer(usb_device_t *device, const usb_control_request_t *request, uint64_t buffer_physical) {
+    sleep_lock_acquire(&device->control_lock);
+    int result = xhci_control_transfer(device->controller, device->slot_id, request->request_type, request->request,
+                                       request->value, request->index, buffer_physical, request->length);
+    sleep_lock_release(&device->control_lock);
+    return result;
+}
+
 int usb_control_transfer(usb_device_t *device, uint8_t request_type, uint8_t request,
                          uint16_t value, uint16_t index, uint16_t length) {
     if (length > USB_CONTROL_BUFFER_SIZE) return -1;
-    return xhci_control_transfer(device->controller, device->slot_id, request_type, request, value, index,
-                                 device->control_buffer_physical, length);
+    usb_control_request_t control = { request_type, request, value, index, length };
+    return usb_control_transfer_buffer(device, &control, device->control_buffer_physical);
+}
+
+/* The lock also covers the copy out of the shared control buffer. */
+int usb_string_read(usb_device_t *device, uint8_t index, char *text, uint32_t capacity) {
+    text[0] = 0;
+    if (!index || capacity < 2) return -1;
+    usb_control_request_t request = { USB_REQUEST_DIRECTION_IN | USB_REQUEST_RECIPIENT_DEVICE, USB_REQUEST_GET_DESCRIPTOR,
+                                      (uint16_t)(USB_DESCRIPTOR_STRING << 8 | index), USB_LANGUAGE_ENGLISH_US, USB_STRING_LENGTH_MAXIMUM };
+    sleep_lock_acquire(&device->control_lock);
+    int received = xhci_control_transfer(device->controller, device->slot_id, request.request_type, request.request,
+                                         request.value, request.index, device->control_buffer_physical, request.length);
+    const uint8_t *descriptor = device->control_buffer;
+    int valid = received >= USB_STRING_HEADER_SIZE && descriptor[1] == USB_DESCRIPTOR_STRING && descriptor[0] <= received;
+    uint32_t length = 0;
+    for (int offset = USB_STRING_HEADER_SIZE; valid && offset + 1 < descriptor[0] && length + 1 < capacity; offset += 2) {
+        uint16_t character = (uint16_t)(descriptor[offset] | descriptor[offset + 1] << 8);
+        text[length++] = character >= ' ' && character < 0x7F ? (char)character : '?';
+    }
+    sleep_lock_release(&device->control_lock);
+    text[length] = 0;
+    return valid ? 0 : -1;
 }
 
 int usb_endpoint_open(usb_device_t *device, const usb_endpoint_descriptor_t *descriptor) {
@@ -60,16 +92,11 @@ int usb_endpoint_open(usb_device_t *device, const usb_endpoint_descriptor_t *des
     return xhci_endpoint_configure(device->controller, device->slot_id, &configuration);
 }
 
-static int endpoint_matches(const usb_endpoint_descriptor_t *endpoint, uint8_t transfer_type, int direction_in) {
-    int is_in = (endpoint->endpoint_address & USB_ENDPOINT_DIRECTION_IN) != 0;
-    return (endpoint->attributes & USB_TRANSFER_TYPE_MASK) == transfer_type && is_in == !!direction_in;
-}
-
 const usb_endpoint_descriptor_t *usb_interface_find_endpoint(const usb_interface_t *interface,
                                                              uint8_t transfer_type, int direction_in) {
     for (int index = 0; index < interface->endpoint_count; index++) {
         const usb_endpoint_descriptor_t *endpoint = &interface->endpoints[index].descriptor;
-        if (endpoint_matches(endpoint, transfer_type, direction_in)) return endpoint;
+        if (usb_endpoint_matches(endpoint, transfer_type, direction_in)) return endpoint;
     }
     return NULL;
 }
@@ -135,29 +162,6 @@ static int control_packet_size_discover(usb_device_t *device) {
     return xhci_control_endpoint_update(device->controller, device->slot_id, packet_size);
 }
 
-static int endpoint_periodic(const usb_endpoint_t *endpoint) {
-    uint8_t transfer_type = endpoint->descriptor.attributes & USB_TRANSFER_TYPE_MASK;
-    return transfer_type == USB_TRANSFER_TYPE_ISOCHRONOUS || transfer_type == USB_TRANSFER_TYPE_INTERRUPT;
-}
-
-/* USB 2.0 section 9.6.6: a high-speed periodic endpoint may move up to 3 packets per microframe. */
-static void endpoint_parse(usb_endpoint_t *endpoint, const uint8_t *descriptor, uint8_t speed) {
-    usb_memory_copy(&endpoint->descriptor, descriptor, sizeof(usb_endpoint_descriptor_t));
-    uint16_t packet = endpoint->descriptor.max_packet_size;
-    int high_bandwidth = speed == XHCI_SPEED_HIGH && endpoint_periodic(endpoint);
-    endpoint->max_burst = high_bandwidth ? (uint8_t)((packet >> USB_HIGH_BANDWIDTH_SHIFT) & USB_HIGH_BANDWIDTH_MASK) : 0;
-    endpoint->mult = 0;
-    endpoint->bytes_per_interval = (uint32_t)(packet & USB_PACKET_SIZE_MASK) * (endpoint->max_burst + 1u);
-}
-
-/* USB 3.2 section 9.6.7: bMaxBurst, bmAttributes (Mult for isochronous) and wBytesPerInterval. */
-static void endpoint_companion_parse(usb_endpoint_t *endpoint, const uint8_t *descriptor) {
-    endpoint->max_burst = descriptor[2];
-    if ((endpoint->descriptor.attributes & USB_TRANSFER_TYPE_MASK) == USB_TRANSFER_TYPE_ISOCHRONOUS)
-        endpoint->mult = descriptor[3] & USB_COMPANION_MULT_MASK;
-    if (endpoint_periodic(endpoint)) endpoint->bytes_per_interval = (uint32_t)(descriptor[4] | descriptor[5] << 8);
-}
-
 static void interfaces_parse(usb_device_t *device, uint16_t total_length) {
     usb_interface_t *current = NULL;
     usb_endpoint_t *last_endpoint = NULL;
@@ -177,53 +181,15 @@ static void interfaces_parse(usb_device_t *device, uint16_t total_length) {
         } else if (descriptor[1] == USB_DESCRIPTOR_ENDPOINT && length >= sizeof(usb_endpoint_descriptor_t)
                    && current && current->endpoint_count < USB_MAXIMUM_INTERFACE_ENDPOINTS) {
             last_endpoint = &current->endpoints[current->endpoint_count++];
-            endpoint_parse(last_endpoint, descriptor, device->location.speed);
+            usb_endpoint_parse(last_endpoint, descriptor, device->location.speed);
         } else if (descriptor[1] == USB_DESCRIPTOR_SUPERSPEED_ENDPOINT_COMPANION && length >= USB_COMPANION_SIZE && last_endpoint) {
-            endpoint_companion_parse(last_endpoint, descriptor);
+            usb_endpoint_companion_parse(last_endpoint, descriptor);
         } else if (descriptor[1] == USB_DESCRIPTOR_HID && length >= USB_HID_DESCRIPTOR_SIZE && current) {
             // bcdHID, country, descriptor count, then (type, length) pairs; the first pair is the report descriptor.
             if (descriptor[6] == USB_DESCRIPTOR_HID_REPORT) current->hid_report_descriptor_length = (uint16_t)(descriptor[7] | descriptor[8] << 8);
         }
         offset += length;
     }
-}
-
-int usb_alternate_setting_find(const usb_device_t *device, uint8_t interface_number, uint8_t alternate,
-                               usb_descriptor_range_t *range) {
-    range->start = NULL;
-    range->speed = device->location.speed;
-    uint32_t offset = 0;
-    while (offset + 2 <= device->configuration_length) {
-        const uint8_t *descriptor = device->configuration + offset;
-        uint8_t length = descriptor[0];
-        if (length < 2 || offset + length > device->configuration_length) break;
-        int interface = descriptor[1] == USB_DESCRIPTOR_INTERFACE && length >= sizeof(usb_interface_descriptor_t);
-        if (range->start && (interface || descriptor[1] == USB_DESCRIPTOR_INTERFACE_ASSOCIATION)) break;
-        if (interface && descriptor[2] == interface_number && descriptor[3] == alternate) range->start = descriptor;
-        offset += length;
-        if (range->start) range->length = (uint16_t)(device->configuration + offset - range->start);
-    }
-    return range->start ? 0 : -1;
-}
-
-int usb_alternate_setting_endpoint(const usb_descriptor_range_t *range, uint8_t transfer_type, int direction_in,
-                                   usb_endpoint_t *endpoint) {
-    int found = 0;
-    for (uint32_t offset = 0; offset + 2 <= range->length; offset += range->start[offset]) {
-        const uint8_t *descriptor = range->start + offset;
-        if (descriptor[0] < 2 || offset + descriptor[0] > range->length) break;
-        if (found) {   /* a SuperSpeed companion directly follows its endpoint */
-            if (descriptor[1] == USB_DESCRIPTOR_SUPERSPEED_ENDPOINT_COMPANION && descriptor[0] >= USB_COMPANION_SIZE)
-                endpoint_companion_parse(endpoint, descriptor);
-            return 0;
-        }
-        if (descriptor[1] == USB_DESCRIPTOR_ENDPOINT && descriptor[0] >= sizeof(usb_endpoint_descriptor_t)
-            && endpoint_matches((const usb_endpoint_descriptor_t *)descriptor, transfer_type, direction_in)) {
-            endpoint_parse(endpoint, descriptor, range->speed);
-            found = 1;
-        }
-    }
-    return found ? 0 : -1;
 }
 
 int usb_interface_select_alternate(usb_device_t *device, uint8_t interface_number, uint8_t alternate) {
@@ -280,6 +246,7 @@ usb_device_t *usb_device_attach(xhci_controller_t *controller, usb_device_t *par
     device->controller = controller;
     device->parent = parent;
     device->port = port;
+    device->control_lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
     location_compute(device, speed);
 
     device->control_buffer = xhci_dma_allocate(controller, 1, &device->control_buffer_physical);

@@ -100,6 +100,34 @@ contents, for example `dd if=/dev/urandom of=stick-b.img bs=1M count=64` written
 3. Expected: reads through descriptor 3 and `cat /mnt/sdX/file` fail with `EIO`, `sync` reports no write to stick B, and
    `cmp` of stick B against `stick-b.img` on another machine finds no difference. Repeat with a USB hub and with a card reader.
 
+## USB headsets, microphones and DACs (H05) — PHYSICAL HARDWARE REQUIRED
+Hardware: a USB headset (UAC1, most cheap ones), a UAC2 DAC or interface with an asynchronous feedback endpoint, and a
+USB hub. QEMU covers UAC1 playback and, through usbredir test devices, UAC2 and capture; real devices add clock drift,
+implicit feedback and quirks.
+1. Plug the headset in: the log shows `[ALSA] card N: <product>, playback, capture, M mixer controls`. Run
+   `usb_audio_test` from `tools/test/hardware/usb/` (built with `gcc -static`) or `speaker-test -D hw:N -c 2` and
+   `arecord -D hw:N -f S16_LE -r 48000 -d 5 test.wav`: the tone is heard, the recording holds your voice.
+2. On the UAC2 DAC play 96 kHz 24-bit audio for 10 minutes (`aplay -D hw:N`): no click or XRUN. Feedback drift is
+   only visible on real hardware.
+3. Change `PCM Playback Volume` and `Switch` with `amixer -c N` and check that the device follows.
+4. Pull each device during playback and during recording: the program gets `ENODEV`, the log shows
+   `[ALSA] card N disconnected` and, after it exits, `freed`; plug it back in and it works again with the same index.
+
+## USB webcams (H06) — PHYSICAL HARDWARE REQUIRED
+Hardware: two USB webcams, one high-speed isochronous (most laptop-style UVC 1.0/1.1 cameras) and one with MJPEG at
+1280x720 or more, ideally one UVC 1.5 camera, and a USB hub. QEMU covers both transfer kinds, YUYV and MJPEG through
+usbredir test cameras; real cameras add bandwidth limits, their own descriptor quirks and real controls.
+1. Plug the camera in: the log shows `[V4L2] videoN: <product> (uvcvideo, usb-<path>)`. Run `v4l2_test /dev/videoN`
+   (`tools/test/hardware/usb/v4l2_test.c`, built with `gcc -static`): QUERYCAP and STREAM pass and the controls list.
+2. Stream 640x480 YUYV and 1280x720 MJPEG for 10 minutes each (`v4l2-ctl -d /dev/videoN --set-fmt-video=...
+   --stream-mmap --stream-count=18000`): the frame rate holds and no frame has `V4L2_BUF_FLAG_ERROR`. Save a JPEG
+   frame (`--stream-to=frame.jpg --stream-count=1`) and check that it shows the scene.
+3. Change brightness, contrast and the automatic white balance with `v4l2-ctl -c` while streaming: the picture follows.
+4. Stream from both cameras at once on one hub: both keep their frame rate, or the second `STREAMON` fails cleanly
+   when the bus has no bandwidth left.
+5. Pull each camera while it streams: the program's `DQBUF` fails with `EIO` or `ENODEV`, the log shows
+   `[V4L2] videoN disconnected` and, after it exits, `freed`; plug it back in and it streams again.
+
 ## System sleep: S3 and s2idle (PWR-6)
 PHYSICAL HARDWARE REQUIRED. QEMU covers S3 and s2idle on q35 (step 30, [drivers/sleep.md](drivers/sleep.md)); real
 firmware, chipsets and devices are not covered there.
@@ -127,4 +155,4 @@ if one is available. Attach a USB keyboard, a USB stick, the SATA disk, Ethernet
 ## Not checkable without hardware (summary)
 Intel HWP, AMD CPPC, `intel_idle` tables, real battery and lid behaviour, EC `_Qxx` events, PCI D3hot on igc and r8169 silicon,
 S3 and s2idle on real firmware with real devices, S0ix residency and EC wake events (PWR-6), io.weight and io.max on real disks, cpuset
-partitions and memory cgroups under real pressure (CGROUP-2).
+partitions and memory cgroups under real pressure (CGROUP-2), USB audio clock drift and real headsets (H05), real webcams and their controls (H06).

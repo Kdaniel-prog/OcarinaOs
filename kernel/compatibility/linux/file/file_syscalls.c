@@ -446,17 +446,15 @@ static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
 }
 
 static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
-    fd_table_t *table = current_files();
+    int32_t nonblocking;
     switch (request) {
-    case FIOCLEX:  fd_close_on_exec_set(table, (int)fd, 1); return 0;
-    case FIONCLEX: fd_close_on_exec_set(table, (int)fd, 0); return 0;
-    case FIONBIO: {
-        int32_t nonblocking;
+    case FIOCLEX:  fd_close_on_exec_set(current_files(), (int)fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(current_files(), (int)fd, 0); return 0;
+    case FIONBIO:
         if (get_user(nonblocking, argument) < 0) return -EFAULT;
         if (nonblocking) __atomic_fetch_or(&file->status_flags, O_NONBLOCK, __ATOMIC_RELAXED);
         else __atomic_fetch_and(&file->status_flags, ~(uint32_t)O_NONBLOCK, __ATOMIC_RELAXED);
         return 0;
-    }
     default:
         return file->operations->ioctl ? file->operations->ioctl(file, request, argument) : -ENOTTY;
     }

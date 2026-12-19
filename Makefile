@@ -38,7 +38,7 @@ include kernel/sources.mk
 
 include distribution/sources.mk
 
-.PHONY: all clean iso iso-test iso-tsc-test iso-wayland-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs
+.PHONY: all clean iso iso-test iso-tsc-test iso-wayland-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs fuzz-usb
 
 all: $(KERNEL) userspace
 
@@ -70,7 +70,7 @@ kernel/net/%.o:                 MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drivers/network/%.o kernel/drivers/bluetooth/%.o kernel/drivers/wifi/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/drivers/gpu/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
-kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
+kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o kernel/drivers/camera/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
 kernel/driver_compatibility/linux/%.o: MEMORY_TAG := MEMORY_TAG_LINUX_COMPATIBILITY
 
 %.o: %.c
@@ -178,10 +178,10 @@ analyze: $(XDG_SHELL_SERVER_HEADER) $(XDG_SHELL_CLIENT_HEADER) $(HARFBUZZ_SOURCE
 analyze-update: $(XDG_SHELL_SERVER_HEADER) $(XDG_SHELL_CLIENT_HEADER) $(HARFBUZZ_SOURCE)
 	@$(ANALYZE_COMMAND) --update
 
-# Fuzzing of the partition and filesystem parsers with libFuzzer + ASan + UBSan (docs/testing.md, "Fuzzing"): make fuzz-ext4 FUZZ_SECONDS=300.
+# Fuzzing of the partition, filesystem and USB descriptor parsers with libFuzzer + ASan + UBSan (docs/testing.md, "Fuzzing"): make fuzz-ext4 FUZZ_SECONDS=300.
 FUZZ_SECONDS ?= 30
 
-fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs:
+fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs fuzz-usb:
 	bash tools/fuzz/fuzz.sh $(patsubst fuzz-%,%,$@) $(FUZZ_SECONDS)
 
 fuzz-smoke:
