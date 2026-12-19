@@ -61,6 +61,7 @@ uefi_checks=(
     "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
+    "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once the DRM test has dropped it"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
@@ -356,8 +357,18 @@ panic_checks=(
 )
 wayland_checks=(
     "[wayland-test] window shown, frame callback received, keyboard focus and xkb keymap received|upstream libwayland client: xdg-shell window, frame callback, keyboard focus, xkb keymap"
+    "[wayland-test] idle for 3 s|Wayland test client waits while the desktop is idle"
     "[init] wayland-test exited with status 0|Wayland test client exits cleanly"
 )
+wayland_kms_checks=(
+    " on /dev/dri/card0 (KMS)|compositor output on virtio-gpu through KMS (two dumb buffers, page flips)"
+    "[wayland] KMS: atomic commits, hardware cursor plane|KMS: atomic commits and the virtio-gpu cursor plane"
+    "[wayland] KMS: DRM master acquired|KMS: the compositor holds DRM master"
+    "[wayland] listening on wayland-0|compositor started on KMS"
+    "${wayland_checks[@]}"
+)
+IDLE_FRAME_LIMIT=20       # frames the compositor may present in the client's 3 s idle wait (a slow shell start); a flip storm shows a hundred
+SCREEN_COLOR_MINIMUM=64   # distinct colours of a drawn desktop; a flat or blank screen has a handful
 machine_check_checks=(
     "[MCE] 10 banks, machine-check exception on|machine-check banks and CR4.MCE enabled at boot"
     "[PANIC] Kernel panic - not syncing: Fatal exception #MC Machine Check|an injected uncorrected error ends in the panic path"
@@ -474,6 +485,30 @@ power_checks=(
 
 expect_pattern() {        # expect_pattern <log> <extended regular expression> <test name>
     if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
+}
+
+# expect_idle_frames <log> <test name>: the compositor's two "frames presented" reports around the client's idle wait.
+expect_idle_frames() {
+    local counts
+    mapfile -t counts < <(grep -aoE '\[wayland\] frames presented: [0-9]+' "$1" | tail -2 | grep -oE '[0-9]+$')
+    if [ "${#counts[@]}" -eq 2 ] && [ $((counts[1] - counts[0])) -le "$IDLE_FRAME_LIMIT" ]; then
+        report PASS "$2 ($((counts[1] - counts[0])) frames in 3 s)"
+    else
+        report FAIL "$2 (reports: ${counts[*]:-none})"
+    fi
+}
+
+# expect_varied_screen <PPM screendump> <test name>: the screen shows a drawn desktop, not one flat colour.
+expect_varied_screen() {
+    local colors
+    colors=$(python3 - "$1" 2>/dev/null <<'PYTHON'
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(len({pixels[index:index + 3] for index in range(0, len(pixels), 3)}))
+PYTHON
+)
+    if [ "${colors:-0}" -ge "$SCREEN_COLOR_MINIMUM" ]; then report PASS "$2 ($colors colours)"; else report FAIL "$2 (${colors:-no} colours)"; fi
 }
 
 expect_period_interrupts() {  # expect_period_interrupts <log> <PCM node> <test name>
@@ -746,11 +781,17 @@ qmp_when_ready "$work_directory/machine_check.log" "$work_directory/machine_chec
     '{"execute": "human-monitor-command", "arguments": {"command-line": "mce 0 1 0xbd00000000000000 0x5 0x1000 0"}}' &
 EXPECT_PANIC=1 boot_until "$work_directory/machine_check.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/machine_check.expected" -- \
     -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none -qmp unix:"$work_directory/machine_check-qmp.socket",server,nowait &
-# Step 29: an upstream libwayland client on the compositor.
+# Step 29: an upstream libwayland client on the compositor: on /dev/fb0 (standard VGA), then on KMS (virtio-gpu) with a screendump.
 if [ "$wayland_test_available" -eq 1 ]; then
     write_expected_lines "$work_directory/wayland.expected" "${wayland_checks[@]}"
     boot_until "$work_directory/wayland.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wayland.expected" -- \
         -machine pc -cdrom ocarina-wayland-test.iso -m 512M -nic none &
+    write_expected_lines "$work_directory/wayland_kms.expected" "${wayland_kms_checks[@]}"
+    qmp_when_ready "$work_directory/wayland_kms.log" "$work_directory/wayland_kms-qmp.socket" "[wayland-test] window shown" 1 \
+        '{"execute": "screendump", "arguments": {"filename": "'"$work_directory/wayland_kms.ppm"'"}}' &
+    boot_until "$work_directory/wayland_kms.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wayland_kms.expected" -- \
+        -machine pc -cdrom ocarina-wayland-test.iso -m 512M -nic none -vga virtio \
+        -qmp unix:"$work_directory/wayland_kms-qmp.socket",server,nowait &
 fi
 wait
 
@@ -1176,13 +1217,18 @@ echo "== 28. Storage (QEMU: mounted USB disk unplugged and its slot reused)"
 cat "$work_directory/storage.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/storage.report")))
 
-echo "== 29. Wayland client (upstream libwayland client on the compositor)"
+echo "== 29. Wayland client (upstream libwayland client on the compositor: /dev/fb0, then KMS on virtio-gpu)"
 if [ "$wayland_test_available" -ne 1 ]; then
     report FAIL "Wayland test ISO build (make iso-wayland-test)"
     tail -5 "$work_directory/wayland_build.log"
 else
     report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
+    expect_idle_frames "$work_directory/wayland.log" "fbdev: no repaint while the desktop is idle"
     expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
+    report_checks "$work_directory/wayland_kms.log" "${wayland_kms_checks[@]}"
+    expect_idle_frames "$work_directory/wayland_kms.log" "KMS: page flips only on damage, none while the desktop is idle"
+    expect_varied_screen "$work_directory/wayland_kms.ppm" "KMS: the scanout shows the drawn desktop (QMP screendump)"
+    expect_no_crash "$work_directory/wayland_kms.log" "no CPU exception (Wayland on KMS)"
 fi
 
 echo "== 30. System sleep (q35, 4 CPUs: S3 and s2idle woken by the RTC alarm, QMP, a USB key and the power button)"
