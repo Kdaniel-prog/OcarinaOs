@@ -172,8 +172,12 @@ lines (UTF-8, one setting per line). The wizard runs in the live session, so the
 it types the name "kovacs anna" and a password, Tab and Enter; on the Apps page it unticks Steam and ticks
 LibreOffice), Install runs, Restart now reboots. The host then checks the GPT (`sgdisk -v`), the ext4 root
 (`e2fsck -fn`, clean), every answer file and the account in `/etc/passwd`, and boots the disk alone: the root is found
-by PARTUUID, init starts the compositor, the wizard does not start again, the power button powers off.
-`OCARINA_SETUP_SCREENSHOTS=<directory>` keeps a screenshot of every page for comparing with `docs/design`.
+by PARTUUID, init starts the compositor, the wizard does not start again, and the desktop takes over: the desktop and
+the taskbar map their layer surfaces, QMP taps the Windows key, moves the mouse over a Start tile and back (the screen above the
+taskbar must come back pixel for pixel, [damage](compositor.md#damage)), types "task", "file" and "sett" into Start, and
+Task Manager, File Explorer (at `/home/anna`) and Settings must start; Alt+F4 closes each, Win+S opens search, then the power button powers
+off. `OCARINA_SETUP_SCREENSHOTS=<directory>` keeps a screenshot of every page and of each desktop step for comparing
+with `docs/design`.
 
 ## Not done yet
 - Joining a Wi-Fi network from the Network page: the default kernel only detects Wi-Fi adapters; scanning and joining
