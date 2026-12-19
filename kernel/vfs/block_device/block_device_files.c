@@ -1,6 +1,7 @@
 /* kernel/vfs/block_device/block_device_files.c — /dev/sdX, /dev/sdXN, /dev/nvme0n1pN nodes with the Linux block ioctls. */
 #include "block_device_files.h"
 #include "block_passthrough.h"
+#include "vfs/notify.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/file/fd.h"
@@ -158,18 +159,24 @@ static int64_t block_device_file_ioctl(vnode_t *vn, uint64_t request, uint64_t a
     return result;
 }
 
-/* read and write without the kernel lock (KLOCK-1): no inotify access or modify events, which still need it; the position races like Linux's for block devices. */
+/* read and write without the kernel lock (KLOCK-1); the position races like Linux's for block devices. */
 static int64_t block_file_read(open_file_t *file, void *buffer, uint64_t count) {
     uint64_t position = __atomic_load_n(&file->position, __ATOMIC_RELAXED);
     int64_t result = vfs_read(file->vnode, buffer, position, count);
-    if (result > 0) __atomic_store_n(&file->position, position + (uint64_t)result, __ATOMIC_RELAXED);
+    if (result > 0) {
+        __atomic_store_n(&file->position, position + (uint64_t)result, __ATOMIC_RELAXED);
+        file_notify(file, VFS_NOTIFY_ACCESS);
+    }
     return result;
 }
 
 static int64_t block_file_write(open_file_t *file, const void *buffer, uint64_t count) {
     uint64_t position = (file->status_flags & O_APPEND) ? file->vnode->size : __atomic_load_n(&file->position, __ATOMIC_RELAXED);
     int64_t result = vfs_write(file->vnode, buffer, position, count);
-    if (result > 0) __atomic_store_n(&file->position, position + (uint64_t)result, __ATOMIC_RELAXED);
+    if (result > 0) {
+        __atomic_store_n(&file->position, position + (uint64_t)result, __ATOMIC_RELAXED);
+        file_notify(file, VFS_NOTIFY_MODIFY);
+    }
     return result;
 }
 
