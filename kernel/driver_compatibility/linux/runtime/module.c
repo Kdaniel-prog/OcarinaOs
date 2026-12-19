@@ -64,7 +64,8 @@ static void initcalls_run(void *argument)
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_address_self_test()
            ? "GEM lifetime, GPUVM ranges and execution locks" : "FAILED: GEM or GPUVM");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_memory_self_test()
-           ? "TTM system and VRAM placement, exhaustion and reuse" : "FAILED: TTM resource placement");
+           ? "TTM moved buffers through cached, write-combined, uncached and DMA-coherent pools, evicted and swapped them"
+           : "FAILED: TTM moves, page pools, eviction or swap-out");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_self_test()
            ? "DRM range, buddy, DMA reservation and scheduler job" : "FAILED: DRM memory, DMA reservation or scheduler");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_i2c_bit_self_test()

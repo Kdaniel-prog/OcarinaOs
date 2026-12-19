@@ -4,6 +4,8 @@
 #include <linux/ioport.h>
 #include <linux/device.h>
 #include <linux/string.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
 
 void __iomem *ioremap(resource_size_t physical_address, unsigned long size)
 {
@@ -13,6 +15,29 @@ void __iomem *ioremap(resource_size_t physical_address, unsigned long size)
 void __iomem *ioremap_wc(resource_size_t physical_address, unsigned long size)
 {
     return linux_compatibility_map_mmio(physical_address, size, 1);
+}
+
+/* TTM's write-back ioremap is safe only for RAM already mapped write-back by the kernel. */
+void __iomem *ioremap_cache(resource_size_t address, unsigned long size)
+{
+    if (!size || address > U64_MAX - size || size > U64_MAX - offset_in_page(address) - (PAGE_SIZE - 1))
+        return NULL;
+    unsigned long count = PFN_UP(size + offset_in_page(address));
+    if (count > UINT_MAX)
+        return NULL;
+    unsigned long *frames = kmalloc_array(count, sizeof(*frames), GFP_KERNEL);
+    if (!frames)
+        return NULL;
+    for (unsigned long index = 0; index < count; index++)
+        frames[index] = (address & PAGE_MASK) + index * PAGE_SIZE;
+    void *base = linux_compatibility_map_frames(frames, count, 0);
+    kfree(frames);
+    return base ? (unsigned char __iomem *)base + offset_in_page(address) : NULL;
+}
+
+void memset_io(volatile void __iomem *address, int value, size_t count)
+{
+    memset((void __force *)address, value, count);
 }
 
 void iounmap(volatile void __iomem *address)

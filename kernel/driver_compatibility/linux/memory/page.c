@@ -35,6 +35,33 @@ static struct page *pages_allocate(gfp_t flags, unsigned long page_count)
     return head;
 }
 
+DEFINE_STATIC_KEY_FALSE(init_on_free);
+
+/* asm/page_64.h calls these with the page in %rdi and only %rax, %rcx and %rdi clobbered, so they are assembly. */
+asm(".pushsection .text\n"
+    ".globl clear_page_orig, clear_page_rep, clear_page_erms\n"
+    "clear_page_orig:\nclear_page_rep:\nclear_page_erms:\n"
+    "    movl $" __stringify(PAGE_SIZE / 8) ", %ecx\n"
+    "    xorl %eax, %eax\n"
+    "    rep stosq\n"
+    "    ret\n"
+    ".popsection\n");
+
+void copy_page(void *destination, void *source)
+{
+    memcpy(destination, source, PAGE_SIZE);
+}
+
+/* mm/page_alloc.c split_page: a higher-order allocation becomes single pages, each freed by itself. */
+void split_page(struct page *page, unsigned int order)
+{
+    linux_compatibility_frames_split(page_address(page));
+    for (unsigned long index = 1; index < (1UL << order); index++) {
+        page[index].compound_head = 0;
+        set_page_count(page + index, 1);
+    }
+}
+
 struct page *__alloc_pages_noprof(gfp_t flags, unsigned int order, int preferred_node, nodemask_t *nodes)
 {
     (void)preferred_node;

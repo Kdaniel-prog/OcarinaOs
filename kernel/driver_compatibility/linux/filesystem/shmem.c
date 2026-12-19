@@ -104,6 +104,34 @@ struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index,
     return folio;
 }
 
+struct page *shmem_read_mapping_page_gfp(struct address_space *mapping, pgoff_t index, gfp_t flags)
+{
+    struct folio *folio = shmem_read_folio_gfp(mapping, index, flags);
+    return IS_ERR(folio) ? ERR_CAST(folio) : folio_file_page(folio, index);
+}
+
+/* There is no swap device behind shim pages: write-out fails and the caller keeps the page (and unlocks it). */
+int shmem_writeout(struct folio *folio, struct swap_iocb **plug, struct list_head *folio_list)
+{
+    (void)folio;
+    (void)plug;
+    (void)folio_list;
+    return -ENOSPC;
+}
+
+static DECLARE_WAIT_QUEUE_HEAD(folio_unlocked);
+
+void __folio_lock(struct folio *folio)
+{
+    wait_event(folio_unlocked, folio_trylock(folio));
+}
+
+void folio_unlock(struct folio *folio)
+{
+    clear_bit_unlock(PG_locked, folio_flags(folio, 0));
+    wake_up_all(&folio_unlocked);
+}
+
 /* Shim pages are never on an LRU list or written back, so accessed, dirty and unevictable marks change nothing. */
 void check_move_unevictable_folios(struct folio_batch *batch)
 {
@@ -119,6 +147,22 @@ bool folio_mark_dirty(struct folio *folio)
 {
     (void)folio;
     return false;
+}
+
+bool set_page_dirty(struct page *page)
+{
+    return folio_mark_dirty(page_folio(page));
+}
+
+bool folio_clear_dirty_for_io(struct folio *folio)
+{
+    (void)folio;
+    return false;
+}
+
+void mark_page_accessed(struct page *page)
+{
+    folio_mark_accessed(page_folio(page));
 }
 
 void __folio_batch_release(struct folio_batch *batch)

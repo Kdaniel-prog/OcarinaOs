@@ -15,7 +15,7 @@ after `make linux-compatibility-fetch`).
 
 The Linux compatibility ISO links Linux 6.18's DRM core (`drm.ko`'s files), the KMS helpers (`drm_kms_helper`),
 GEM shmem, drm_exec, GPUVM, drm_buddy, drm_mm, the VMA offset manager, dma-buf with sync_file, DMA fences (array,
-chain, unwrap), dma_resv, the DRM scheduler, the TTM system and range managers and parts of TTM buffers, and Linux's
+chain, unwrap), dma_resv, the DRM scheduler, all of TTM (`drivers/gpu/drm/ttm` without the AGP backend), and Linux's
 own `virtio_gpu` driver (`drivers/gpu/drm/virtio`), all unmodified (`upstream/upstream.mk`, GPU-1).
 
 **`ocarina.drm=linux`** (boot parameter; `make linux-compatibility-iso` also writes `ocarina-linux-graphics.iso`
@@ -29,13 +29,26 @@ card0 of Linux's DRM and runs its core KMS path there: connector probe, dumb buf
 The checks of `kernel/drm`'s own overlay planes and cursor timing run only on the native driver.
 
 After the initcalls, `graphics/graphics.c` also checks aligned address ranges, buddy blocks, waiting on a DMA
-reservation, a CPU completion through a DRM scheduler entity, private GEM objects under drm_exec, GPUVM reserved
-regions and lookups, and a 16-page logical TTM aperture (system accounting, bounded placements, exhaustion, reuse,
-`-EBUSY` eviction while a manager owns live resources). These checks use ordinary RAM: no hardware ring, no VRAM, no
-native firmware loading.
+reservation, a CPU completion through a DRM scheduler entity, private GEM objects under drm_exec, and GPUVM reserved
+regions and lookups. These checks use ordinary RAM: no hardware ring, no VRAM, no native firmware loading.
 
-TTM page mappings: cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers; the default
-allocator rejects external pages, noncached backing and coherent DMA pools. Swap and backup are unsupported.
+TTM (`graphics/graphics_memory.c` self-test): two test devices with `ttm_device_init`, a 16-page range manager whose
+"VRAM" is RAM (so every move can be checked byte by byte) and `ttm_bo_move_memcpy`. Objects move from VRAM to system
+memory and back through the page pool in cached, write-combined and uncached mode and through the DMA-coherent pool
+(`use_dma_alloc`), a fifth object evicts one of four that fill VRAM, and `ttm_device_swapout` copies a populated
+object to shmem and brings it back on its next mapping (`[linux] self-test: TTM moved buffers through cached,
+write-combined, uncached and DMA-coherent pools, evicted and swapped them`). What TTM needs from the shim:
+- `ttm_pool` caching: `set_pages_array_wc`/`uc` flush the caches (see "Write-combining"), `vmap` honours the
+  `pgprot`'s memory type, and DMA-coherent pages can be vmapped like shim pages.
+- Shrinkers (`memory/shrinker.c`): `shrinker_alloc`/`register`/`free` keep a list; OcarinaOs's system reclaim calls
+  `linux_compatibility_shrink` (`reclaim_set_cache_shrinker`) after the page cache, so TTM's pools give pages back under
+  memory pressure. A busy Linux lock skips the pass (`linux_compatibility_call_try_enter`): reclaim never waits for
+  Linux code that may itself wait for memory.
+- `split_page` (`pmm_split_block`), `si_meminfo`, folio locks, `shmem_read_mapping_page_gfp`, `clear_page_*`
+  (assembly: `asm/page_64.h` calls them with only `%rax`, `%rcx` and `%rdi` clobbered), `copy_page`, `memset_io`,
+  `vmf_insert_pfn_prot`, `drain_workqueue`, `queue_work_node`.
+- `shmem_writeout` fails: shim shmem pages have no swap device, so TTM's backup copies stay in RAM (they do leave the
+  GPU's pool, which is what `ttm_bo_shrink` needs). Swapping them out to zram is open.
 
 What is still open for GPU-1: Mesa virgl and Venus on Linux's driver (virgl, blob resources, `/sys` nodes of the
 card for libdrm's device discovery, syncobj and fence file descriptors under load), the driver-generic overlay and
@@ -219,13 +232,13 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` and any nonzero bus limit (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../kernel/memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
-| `pci_alloc_irq_vectors`, `pci_irq_vector`, `pci_enable_msi`, `pci_enable_msix_range`, `request_irq` | `pci_enable_msix` / `pci_enable_msi` with `idt_allocate_vector` per vector; without vectors `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=y`. INTx is `32 + device index`, message vector *n* is `4096 + 32 � device index + n`. See "Interrupts". |
+| `pci_alloc_irq_vectors`, `pci_irq_vector`, `pci_enable_msi`, `pci_enable_msix_range`, `request_irq` | `pci_enable_msix` / `pci_enable_msi` with `idt_allocate_vector` per vector; without vectors `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=y`. INTx is `32 + device index`, message vector *n* is `4096 + 32 × device index + n`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
 | `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the Linux lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
 | `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the Linux lock gives the mutual exclusion. |
 | RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
 | `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | A pending timer owns a node in an expiry-ordered `timerqueue` (O(log n) add and delete, O(1) earliest); `linux-events` runs the expired ones and sleeps until the earliest with one kernel timer event (`kernel/sched/timer.c`). Callbacks run on the `linux-events` thread. |
-| `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | Callbacks run at tick resolution (10 ms), enough for beacons (102.4 ms). Boot time = monotonic time; real time adds the CMOS offset. |
+| `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | `linux-events` sleeps until the earliest hrtimer's nanosecond deadline (`sched_block_current` on the one-shot LAPIC timer), so callbacks run on time instead of on the next 10 ms tick. Boot time = monotonic time; real time adds the CMOS offset. |
 | tasklets | queue run on `linux-events` | A tasklet scheduled while disabled is dropped. |
 | raw notifier chains | `notifier.c` | Priority-ordered, locked by their users (rtnl). |
 | `udelay`, `ndelay` (`__udelay`, `__const_udelay`, `__ndelay`) | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
@@ -478,13 +491,14 @@ framebuffer.
   - `drivers/dma-buf` (dma-fence, dma-resv, sync_file);
   - `drivers/gpu/drm` core (drm_drv, drm_file, drm_ioctl, GEM, PRIME, KMS atomic + helpers, drm_mm, drm_buddy, drm_exec,
     the scheduler);
-  - `drivers/gpu/drm/ttm`.
+  - `drivers/gpu/drm/ttm` (all of it since 2026-12-19, with the TTM self-test).
 - [ ] 2.2 **Shim API for that infrastructure:**
   - Locking and data structures: `ww_mutex`, `rbtree` + interval tree, `rhashtable`, real `struct page` array.
   - Memory: PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
     `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM. User mappings honour the driver's memory type and
     `set_pages_array_wc` flushes caches since 2026-12-19 (see "Write-combining"); the direct-map split is open.
-  - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
+  - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer (done 2026-12-19), `pm_runtime` stubs (the headers'
+    `CONFIG_PM=n` inlines).
   - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration. I2C adapters and
     `i2c-algo-bit` done 2026-12-19 (see "I2C and DDC").
 - [ ] 2.3 **`/dev/dri/card0` and `renderD128`.**

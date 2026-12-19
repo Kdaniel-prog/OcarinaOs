@@ -146,9 +146,9 @@ static struct task_struct *temporary_task_take(void)
     return NULL;
 }
 
-struct task_struct *linux_compatibility_call_enter(void)
+/* The caller holds the Linux lock; the lock is dropped again when no task can be found. */
+static struct task_struct *call_enter_locked(void)
 {
-    linux_compatibility_lock();
     struct task_struct *task = linux_compatibility_thread_task();
     if (!task)
         task = temporary_task_take();
@@ -159,6 +159,17 @@ struct task_struct *linux_compatibility_call_enter(void)
     shim_task_of(task)->call_depth++;
     this_cpu_write(current_task, task);
     return task;
+}
+
+struct task_struct *linux_compatibility_call_enter(void)
+{
+    linux_compatibility_lock();
+    return call_enter_locked();
+}
+
+struct task_struct *linux_compatibility_call_try_enter(void)
+{
+    return linux_compatibility_try_lock() ? call_enter_locked() : NULL;
 }
 
 void linux_compatibility_call_leave(struct task_struct *task)
@@ -214,11 +225,11 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
     return &shim->task;
 }
 
-/* Gives up the Linux lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
-static void task_block(unsigned long wake_tick)
+/* Gives up the Linux lock until woken or until monotonic nanosecond wake_time (0 = none); "current" is ours again afterwards. */
+static void task_block(u64 wake_time)
 {
     WARN_ONCE(preempt_count(), "BUG: scheduling while atomic: %s/0x%08x\n", current->comm, preempt_count());
-    linux_compatibility_thread_block(wake_tick);
+    linux_compatibility_thread_block(wake_time);
     linux_compatibility_current_refresh();
 }
 
@@ -243,13 +254,18 @@ long schedule_timeout(long timeout)
         return timeout;
     }
     unsigned long expires = jiffies + timeout;
+    linux_compatibility_schedule_until((u64)expires * TICK_NSEC);
+    long remaining = (long)(expires - jiffies);
+    return remaining < 0 ? 0 : remaining;
+}
+
+void linux_compatibility_schedule_until(u64 deadline)
+{
     if (READ_ONCE(current->__state) == TASK_RUNNING)
         task_yield();
     else
-        task_block(expires);
+        task_block(deadline);
     __set_current_state(TASK_RUNNING);
-    long remaining = (long)(expires - jiffies);
-    return remaining < 0 ? 0 : remaining;
 }
 
 long schedule_timeout_uninterruptible(long timeout)

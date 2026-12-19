@@ -133,6 +133,18 @@ bool queue_work_on(int cpu, struct workqueue_struct *queue, struct work_struct *
     return workqueue_insert(queue, work);
 }
 
+bool queue_work_node(int node, struct workqueue_struct *queue, struct work_struct *work)
+{
+    (void)node;
+    return queue_work_on(WORK_CPU_UNBOUND, queue, work);
+}
+
+/* Work that requeues itself keeps the queue busy, so waiting for an idle queue also drains it. */
+void drain_workqueue(struct workqueue_struct *queue)
+{
+    __flush_workqueue(queue);
+}
+
 bool cancel_work(struct work_struct *work)
 {
     if (!test_and_clear_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(work)))

@@ -13,11 +13,19 @@
 
 struct cpuinfo_x86 boot_cpu_data;
 
+/* arch/x86/lib/cpu.c x86_family: family 15 adds the extended family field. */
+static u8 processor_family(u32 signature)
+{
+    u8 family = (signature >> 8) & 0xf;
+    return family == 0xf ? family + ((signature >> 20) & 0xff) : family;
+}
+
 /* Only features whose Linux code needs no FPU state: the kernel runs without SSE, so SSE paths must stay off. */
 void linux_compatibility_processor_initialize(void)
 {
     u32 eax, ebx, ecx, edx;
     cpuid(CPUID_PROCESSOR_INFORMATION, &eax, &ebx, &ecx, &edx);
+    boot_cpu_data.x86 = processor_family(eax);   // ttm_prot_from_caching maps uncached only on family > 3
     if (edx & BIT(X86_FEATURE_CLFLUSH % 32))
         set_cpu_cap(&boot_cpu_data, X86_FEATURE_CLFLUSH);
     boot_cpu_data.x86_clflush_size = ((ebx >> CLFLUSH_LINE_SHIFT) & CLFLUSH_LINE_MASK) * CLFLUSH_LINE_UNIT;

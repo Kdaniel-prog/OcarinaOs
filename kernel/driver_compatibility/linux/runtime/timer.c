@@ -6,6 +6,7 @@
 #include <linux/list.h>
 #include <linux/slab.h>
 #include <linux/timerqueue.h>
+#include <linux/timekeeping.h>
 #include <linux/bug.h>
 #include "driver_compatibility/linux/kernel_bridge.h"
 #include "driver_compatibility/linux/internal.h"
@@ -110,14 +111,14 @@ static struct timer_list *timer_take_expired(void)
     return timer;
 }
 
-/* Tick at which the event thread must run next: the earliest timer or hrtimer, 0 when none is queued. */
-static unsigned long next_event_tick(void)
+/* Monotonic nanoseconds at which the event thread must run next: the earliest timer or hrtimer, 0 when none is queued. */
+static u64 next_event_deadline(void)
 {
     struct timerqueue_node *earliest = timerqueue_getnext(&pending_timers);
-    unsigned long next = earliest ? (unsigned long)earliest->expires : 0;
-    unsigned long hrtimer_tick = linux_compatibility_hrtimers_next_tick();
-    if (hrtimer_tick && (!next || time_before(hrtimer_tick, next)))
-        next = hrtimer_tick;
+    u64 next = earliest ? (u64)(unsigned long)earliest->expires * TICK_NSEC : 0;
+    u64 hrtimer_deadline = linux_compatibility_hrtimers_next_deadline();
+    if (hrtimer_deadline && (!next || hrtimer_deadline < next))
+        next = hrtimer_deadline;
     return next;
 }
 
@@ -141,11 +142,11 @@ static void event_thread_main(void *argument)
             __set_current_state(TASK_RUNNING);
             continue;
         }
-        unsigned long next = next_event_tick();
+        u64 next = next_event_deadline();
         if (!next)
             schedule();
-        else if (time_after(next, jiffies))
-            schedule_timeout((long)(next - jiffies));
+        else if (next > (u64)ktime_get())
+            linux_compatibility_schedule_until(next);
         __set_current_state(TASK_RUNNING);
     }
 }

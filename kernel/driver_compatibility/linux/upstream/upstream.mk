@@ -12,8 +12,10 @@ LINUX_UPSTREAM_PREPARED := $(LINUX_UPSTREAM_OUTPUT)/include/generated/autoconf.h
 
 LINUX_SCHEDULER_PATH := drivers/gpu/drm/scheduler
 LINUX_TTM_PATH := drivers/gpu/drm/ttm
-LINUX_TTM_BUFFER_SOURCES := $(addprefix $(LINUX_TTM_PATH)/,ttm_tt.c ttm_bo_util.c)
-LINUX_TTM_BUFFER_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_TTM_BUFFER_SOURCES))
+# All of TTM as drivers/gpu/drm/ttm/Makefile lists it (without the AGP backend).
+LINUX_TTM_SOURCES := $(addprefix $(LINUX_TTM_PATH)/,ttm_tt.c ttm_bo.c ttm_bo_util.c ttm_bo_vm.c ttm_module.c \
+                     ttm_execbuf_util.c ttm_range_manager.c ttm_resource.c ttm_pool.c ttm_device.c ttm_sys_manager.c \
+                     ttm_backup.c)
 # The DRM core (drm.o), the KMS helpers (drm_kms_helper.o) and the virtio-gpu driver, as drivers/gpu/drm/Makefile lists them (GPU-1).
 LINUX_DRM_PATH := drivers/gpu/drm
 LINUX_DRM_CORE_SOURCES := $(addprefix $(LINUX_DRM_PATH)/, drm_atomic.c drm_atomic_uapi.c drm_auth.c drm_blend.c \
@@ -36,12 +38,12 @@ LINUX_DRM_SOURCES := $(LINUX_DRM_CORE_SOURCES) $(LINUX_DRM_KMS_HELPER_SOURCES) $
                      drivers/dma-buf/dma-buf.c drivers/dma-buf/sync_file.c drivers/virtio/virtio_dma_buf.c drivers/video/hdmi.c \
                      drivers/i2c/algos/i2c-algo-bit.c
 LINUX_GRAPHICS_SOURCES := $(LINUX_DRM_SOURCES) \
-                          $(addprefix $(LINUX_TTM_PATH)/,ttm_resource.c ttm_range_manager.c ttm_sys_manager.c) \
+                          $(LINUX_TTM_SOURCES) \
                           $(addprefix $(LINUX_SCHEDULER_PATH)/,sched_main.c sched_entity.c sched_fence.c) \
                           drivers/dma-buf/dma-resv.c drivers/dma-buf/dma-fence-unwrap.c \
                           drivers/dma-buf/dma-fence.c drivers/dma-buf/dma-fence-array.c drivers/dma-buf/dma-fence-chain.c
 LINUX_UPSTREAM_SPARSE_PATHS := $(addprefix /,$(LINUX_GRAPHICS_SOURCES)) '/$(LINUX_DRM_PATH)/*.h' /$(LINUX_DRM_PATH)/virtio/ \
-                               $(addprefix /,$(LINUX_TTM_BUFFER_SOURCES)) /$(LINUX_TTM_PATH)/ttm_bo_internal.h /$(LINUX_TTM_PATH)/ttm_module.h \
+                               /$(LINUX_TTM_PATH)/ \
                                /$(LINUX_SCHEDULER_PATH)/sched_internal.h /$(LINUX_SCHEDULER_PATH)/gpu_scheduler_trace.h \
                                /drivers/dma-buf/dma-buf-sysfs-stats.h /drivers/dma-buf/sync_debug.h \
                                /COPYING /Makefile /include/ /arch/x86/include/ \
@@ -74,16 +76,15 @@ LINUX_MAC80211_SOURCES := $(addprefix net/mac80211/, main.c status.c driver-ops.
 LINUX_WIRELESS_SOURCES := $(LINUX_CFG80211_SOURCES) $(LINUX_MAC80211_SOURCES) drivers/net/wireless/virtual/mac80211_hwsim.c
 LINUX_WIRELESS_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_WIRELESS_SOURCES))
 LINUX_UPSTREAM_OBJECTS := $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_UPSTREAM_SOURCES))
-LINUX_UPSTREAM_OBJECTS += $(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o
 LINUX_UPSTREAM_COMBINED := $(LINUX_UPSTREAM_OUTPUT)/linux.o
 LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/, \
             $(addprefix runtime/, string.o format.o printk.o random.o scheduling.o rcu.o timer.o workqueue.o time.o firmware.o \
                 hw_random.o notifier.o crypto.o module.o kthread.o seq_file.o processor.o) \
-            $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o mapping.o user_memory.o) \
+            $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o mapping.o user_memory.o shrinker.o) \
             $(addprefix device/, device.o pci.o pci_vectors.o interrupt.o i2c.o i2c_bit_self_test.o) \
             $(addprefix filesystem/, file.o shmem.o) \
             $(addprefix network/, skbuff.o netdevice.o napi.o netlink.o) \
-            $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o graphics_backing.o))
+            $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o))
 
 # Search order of Kbuild's LINUXINCLUDE; the shim's include/ comes first so it can replace single arch headers.
 LINUX_UPSTREAM_INCLUDE_DIRECTORIES := $(LINUX_UPSTREAM_SOURCE)/arch/x86/include \
@@ -105,15 +106,6 @@ LINUX_UPSTREAM_CFLAGS  := $(LINUX_UPSTREAM_BASE_CFLAGS) -Wall -Wno-pointer-sign 
             $(addprefix -I,$(LINUX_UPSTREAM_INCLUDE_DIRECTORIES)) $(LINUX_UPSTREAM_FORCED_INCLUDES)
 
 .PHONY: linux-compatibility-fetch linux-compatibility-iso
-
-# Use upstream translation-table allocation and CPU buffer mappings without Linux swap or shmem.
-LINUX_TTM_BUFFER_API := ttm_tt_create ttm_tt_destroy ttm_tt_init ttm_sg_tt_init ttm_mem_io_reserve ttm_mem_io_free \
-    ttm_bo_vmap ttm_bo_vunmap ttm_bo_kmap ttm_bo_kunmap ttm_io_prot
-$(LINUX_TTM_BUFFER_OBJECTS): LINUX_EXTRA_CFLAGS = -ffunction-sections -fdata-sections
-$(LINUX_UPSTREAM_OUTPUT)/ttm_buffers.o: $(LINUX_TTM_BUFFER_OBJECTS) $(LINUX_COMPATIBILITY_DIRECTORY)/upstream/upstream.mk
-	$(LD) -r --gc-sections $(addprefix --undefined=,$(LINUX_TTM_BUFFER_API)) -o $@.whole $(LINUX_TTM_BUFFER_OBJECTS)
-	x86_64-linux-gnu-objcopy --strip-unneeded $@.whole $@
-	rm $@.whole
 
 # Real Wi-Fi drivers, all linked into the ISO; kbuild_objects.sh reads their Kbuild Makefiles.
 LINUX_LINKED_WIFI_DRIVER_DIRECTORIES := drivers/net/wireless/realtek/rtw88 drivers/net/wireless/realtek/rtw89 \
@@ -158,6 +150,7 @@ $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_DRM_CORE_SOURCES)): LINUX_MO
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_DRM_KMS_HELPER_SOURCES)): LINUX_MODULE_NAME = drm_kms_helper
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_VIRTIO_GPU_SOURCES)): LINUX_MODULE_NAME = virtio_gpu
 $(LINUX_UPSTREAM_OUTPUT)/$(LINUX_DRM_PATH)/drm_gem_shmem_helper.o: LINUX_MODULE_NAME = drm_shmem_helper
+$(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_TTM_SOURCES)): LINUX_MODULE_NAME = ttm
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_CFG80211_SOURCES)): LINUX_MODULE_NAME = cfg80211
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_MAC80211_SOURCES)): LINUX_MODULE_NAME = mac80211
 $(patsubst %.c,$(LINUX_UPSTREAM_OUTPUT)/%.o,$(LINUX_MAC80211_SOURCES)): LINUX_EXTRA_CFLAGS = -DDEBUG
@@ -169,7 +162,7 @@ $(LINUX_UPSTREAM_OUTPUT)/%.o: $(LINUX_UPSTREAM_SOURCE)/%.c $(LINUX_UPSTREAM_PREP
 		-DKBUILD_BASENAME='"$(subst -,_,$(basename $(notdir $<)))"' -DKBUILD_MODFILE='"$(LINUX_MODULE_NAME)"' -c $< -o $@
 	@echo "[CC] $< (Linux $(LINUX_UPSTREAM_TAG))"
 
--include $(LINUX_TTM_BUFFER_OBJECTS:.o=.d) $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
+-include $(LINUX_SHIM_OBJECTS:.o=.d) $(LINUX_UPSTREAM_OBJECTS:.o=.d) $(LINUX_WIRELESS_OBJECTS:.o=.d) \
          $(LINUX_LINKED_WIFI_DRIVER_OBJECTS:.o=.d)
 
 # Shim and upstream objects become one relocatable object whose symbols cannot collide with the kernel's.

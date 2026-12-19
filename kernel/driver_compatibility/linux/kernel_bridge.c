@@ -20,6 +20,7 @@
 #include "compatibility/linux/network/netlink/generic_netlink.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "core/boot_parameters.h"
+#include "mm/reclaim/reclaim.h"
 
 #define PAGE_BYTES            4096ULL
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
@@ -110,6 +111,26 @@ unsigned long linux_compatibility_frames_free(void *address) {
     return pmm_page_tag(virt_to_phys(address)) == MEMORY_TAG_LINUX_PAGES ? pmm_free_block(virt_to_phys(address)) : 0;
 }
 
+void linux_compatibility_frames_split(void *address) {
+    pmm_split_block(virt_to_phys(address));
+}
+
+void linux_compatibility_memory_pages(unsigned long *total_pages, unsigned long *free_pages) {
+    *total_pages = pmm_total_pages();
+    *free_pages = pmm_free_pages();
+}
+
+/* Weak: the default kernel links the bridge without the shim, and then never registers it. */
+#pragma weak linux_compatibility_shrink
+
+static uint64_t linux_reclaim_shrink(uint64_t target) {
+    return linux_compatibility_shrink(target);
+}
+
+void linux_compatibility_reclaim_register(void) {
+    reclaim_set_cache_shrinker(linux_reclaim_shrink);
+}
+
 void linux_compatibility_pages_free(void *address, unsigned long page_count) {
     pmm_free_contiguous((void *)virt_to_phys(address), page_count);
 }
@@ -133,10 +154,12 @@ unsigned long linux_compatibility_kernel_physical_base(void) {
     return entry ? (*entry & VMM_ADDRESS_MASK) : 0;
 }
 
-void *linux_compatibility_map_frames(const unsigned long *frames, unsigned int count) {
-    for (unsigned int index = 0; index < count; index++)
-        if (pmm_page_tag(frames[index]) != MEMORY_TAG_LINUX_PAGES) return NULL;
-    return vmm_map_page_array(frames, count);
+void *linux_compatibility_map_frames(const unsigned long *frames, unsigned int count, unsigned long memory_type) {
+    for (unsigned int index = 0; index < count; index++) {
+        memory_tag_t tag = pmm_page_tag(frames[index]);   // shim pages or coherent DMA pages (TTM's DMA pool maps those too)
+        if (tag != MEMORY_TAG_LINUX_PAGES && tag != MEMORY_TAG_LINUX_COMPATIBILITY) return NULL;
+    }
+    return vmm_map_page_array(frames, count, memory_type);
 }
 
 unsigned long linux_compatibility_mapped_frame(const void *address) {
@@ -200,6 +223,18 @@ void linux_compatibility_lock(void) {
     linux_lock_depth = 1;
 }
 
+int linux_compatibility_try_lock(void) {
+    thread_t *self = sched_current();
+    if (__atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == self) {
+        linux_lock_depth++;
+        return 1;
+    }
+    if (!sleep_lock_try_acquire(&linux_lock)) return 0;
+    __atomic_store_n(&linux_lock_owner, self, __ATOMIC_RELAXED);
+    linux_lock_depth = 1;
+    return 1;
+}
+
 void linux_compatibility_unlock(void) {
     if (--linux_lock_depth) return;
     __atomic_store_n(&linux_lock_owner, (thread_t *)0, __ATOMIC_RELAXED);
@@ -248,9 +283,9 @@ void *linux_compatibility_thread_task(void) { return sched_current()->linux_comp
 void linux_compatibility_thread_set_task(void *task) { sched_current()->linux_compatibility_task = task; }
 
 /* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/kernel/scheduler.md). */
-void linux_compatibility_thread_block(unsigned long wake_tick) {
+void linux_compatibility_thread_block(unsigned long long wake_time) {
     uint32_t depth = linux_lock_drop();
-    sched_block_current(wake_tick ? wake_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK : 0);
+    sched_block_current(wake_time);
     linux_lock_restore(depth);
 }
 

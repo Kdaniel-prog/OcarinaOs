@@ -140,14 +140,10 @@ void linux_compatibility_hrtimers_run(void)
     }
 }
 
-/* The first tick at or after the earliest hrtimer, 0 when none is queued. */
-unsigned long linux_compatibility_hrtimers_next_tick(void)
+u64 linux_compatibility_hrtimers_next_deadline(void)
 {
     struct timerqueue_node *node = timerqueue_getnext(&pending_hrtimers);
-    if (!node)
-        return 0;
-    ktime_t remaining = node->expires - ktime_get();
-    return jiffies + (remaining > 0 ? DIV_ROUND_UP_ULL((u64)remaining, TICK_NSEC) : 0);
+    return node ? (u64)max_t(ktime_t, node->expires, 1) : 0;
 }
 
 unsigned int jiffies_to_usecs(const unsigned long ticks)

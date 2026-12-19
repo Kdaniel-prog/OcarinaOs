@@ -70,9 +70,21 @@ int set_pages_array_wc(struct page **pages, int count)
     return 0;
 }
 
+int set_pages_array_uc(struct page **pages, int count)
+{
+    return set_pages_array_wc(pages, count);
+}
+
 int set_pages_array_wb(struct page **pages, int count)
 {
     (void)pages;
+    (void)count;
+    return 0;
+}
+
+int set_pages_wb(struct page *page, int count)
+{
+    (void)page;
     (void)count;
     return 0;
 }
@@ -104,6 +116,12 @@ static vm_fault_t frame_record(struct vm_area_struct *area, unsigned long addres
 vm_fault_t vmf_insert_pfn(struct vm_area_struct *area, unsigned long address, unsigned long frame)
 {
     return frame_record(area, address, frame, area->vm_page_prot);
+}
+
+vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *area, unsigned long address, unsigned long frame,
+                               pgprot_t protection)
+{
+    return frame_record(area, address, frame, protection);
 }
 
 /* A remap of the whole area is one number; smaller ones are recorded page by page. */

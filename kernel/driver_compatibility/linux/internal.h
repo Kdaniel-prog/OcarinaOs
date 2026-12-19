@@ -15,6 +15,8 @@ void linux_compatibility_task_main(void *argument);
 struct task_struct *linux_compatibility_current_refresh(void);
 /* Brackets a call from OcarinaOs into Linux code; a thread without a task gets one until the matching leave. NULL when out of memory. */
 struct task_struct *linux_compatibility_call_enter(void);
+/* As linux_compatibility_call_enter, but NULL at once when another thread holds the Linux lock (memory reclaim). */
+struct task_struct *linux_compatibility_call_try_enter(void);
 void linux_compatibility_call_leave(struct task_struct *task);
 /* set_current_state with a real memory barrier, for sleepers that check a condition another CPU sets. */
 void linux_compatibility_set_current_state(unsigned int state);
@@ -23,7 +25,10 @@ void linux_compatibility_event_thread_wake(void);
 bool linux_compatibility_rcu_callbacks_pending(void);
 void linux_compatibility_rcu_callbacks_run(void);
 void linux_compatibility_hrtimers_run(void);
-unsigned long linux_compatibility_hrtimers_next_tick(void);
+/* Monotonic nanoseconds of the earliest hrtimer, 0 when none is queued. */
+u64  linux_compatibility_hrtimers_next_deadline(void);
+/* schedule_timeout to a monotonic nanosecond deadline, so hrtimers wake their thread on time, not on the next tick. */
+void linux_compatibility_schedule_until(u64 deadline);
 bool linux_compatibility_tasklets_pending(void);
 void linux_compatibility_tasklets_run(void);
 bool linux_compatibility_napi_pending(void);

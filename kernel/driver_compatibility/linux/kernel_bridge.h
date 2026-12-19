@@ -25,6 +25,11 @@ void          linux_compatibility_block_free(void *address);
 /* Page-API frames (struct page owned by the Linux refcount): a block below address_limit, NULL when none is free; free returns the block length, 0 for other memory. */
 void         *linux_compatibility_frames_allocate(unsigned long page_count, unsigned long long address_limit);
 unsigned long linux_compatibility_frames_free(void *address);
+void          linux_compatibility_frames_split(void *address);
+void          linux_compatibility_memory_pages(unsigned long *total_pages, unsigned long *free_pages);
+/* System reclaim calls linux_compatibility_shrink (shim, memory/shrinker.c) from now on. */
+void          linux_compatibility_reclaim_register(void);
+unsigned long linux_compatibility_shrink(unsigned long target);
 /* Block, frame and DMA allocations also map the vmemmap pages that cover them; the array reserves its virtual range at boot. */
 unsigned long linux_compatibility_vmemmap_base(void);
 unsigned long linux_compatibility_vmemmap_backing_pages(void);
@@ -35,9 +40,10 @@ void          linux_compatibility_pages_free(void *address, unsigned long page_c
 void         *linux_compatibility_dma_pages_allocate(unsigned long page_count, unsigned long long address_limit);
 unsigned long linux_compatibility_direct_map_offset(void);
 unsigned long linux_compatibility_kernel_physical_base(void);
-/* Uncached, or write-combining when write_combining != 0; NULL when the window or memory is exhausted. */
-void         *linux_compatibility_map_frames(const unsigned long *frames, unsigned int count);
+/* Shim pages mapped with memory_type's PTE bits (_PAGE_CACHE_MASK of a pgprot; 0 = write-back). */
+void         *linux_compatibility_map_frames(const unsigned long *frames, unsigned int count, unsigned long memory_type);
 unsigned long linux_compatibility_mapped_frame(const void *address);
+/* Uncached, or write-combining when write_combining != 0; NULL when the window or memory is exhausted. */
 void         *linux_compatibility_map_mmio(unsigned long physical_address, unsigned long size, int write_combining);
 void          linux_compatibility_unmap_mmio(volatile void *address);
 
@@ -60,8 +66,10 @@ void          linux_compatibility_thread_set_task(void *task);
 /* The Linux lock: held while Linux code runs, recursive per thread; shim threads hold it from their start. */
 void          linux_compatibility_lock(void);
 void          linux_compatibility_unlock(void);
-/* Sleeps until woken or until tick wake_tick (0 = none); the Linux lock is dropped meanwhile, so other Linux code runs. */
-void          linux_compatibility_thread_block(unsigned long wake_tick);
+/* Takes the Linux lock only if no other thread holds it; 1 when taken. */
+int           linux_compatibility_try_lock(void);
+/* Sleeps until woken or until monotonic nanosecond wake_time (0 = none); the Linux lock is dropped meanwhile, so other Linux code runs. */
+void          linux_compatibility_thread_block(unsigned long long wake_time);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);
 /* Nice value -20..19 of a thread (EEVDF weight; there are no real-time classes). */
