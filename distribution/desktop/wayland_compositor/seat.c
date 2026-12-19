@@ -9,6 +9,8 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
+#include "wlr-layer-shell-unstable-v1-server-protocol.h"
+#include "xdg-shell-server-protocol.h"
 
 #define SEAT_VERSION          7
 #define INPUT_DIRECTORY       "/dev/input"
@@ -21,6 +23,7 @@
 #define CURSOR_HOTSPOT_Y      3
 #define CURSOR_FILL_COLOR     0xFFFFFFFFu
 #define CURSOR_OUTLINE_COLOR  0xFF101010u
+#define SNAP_EDGE             1        /* pixels from a screen edge where a dragged window snaps */
 
 typedef struct {
     compositor_t *compositor;
@@ -40,30 +43,25 @@ static int resource_belongs_to(struct wl_resource *resource, surface_t *surface)
 
 /* ── Cursor ────────────────────────────────────────────────────────────── */
 
-static void seat_cursor_rectangle(compositor_t *compositor, pixman_box32_t *box) {
+static box_t seat_cursor_box(compositor_t *compositor) {
     seat_t *seat = &compositor->seat;
     int32_t width = CURSOR_SIZE, height = CURSOR_SIZE;
     if (seat->cursor_surface) { width = seat->cursor_surface->width; height = seat->cursor_surface->height; }
-    box->x1 = (int32_t)seat->pointer_x - seat->cursor_hotspot_x;
-    box->y1 = (int32_t)seat->pointer_y - seat->cursor_hotspot_y;
-    box->x2 = box->x1 + width;
-    box->y2 = box->y1 + height;
+    return (box_t){ (int32_t)seat->pointer_x - seat->cursor_hotspot_x, (int32_t)seat->pointer_y - seat->cursor_hotspot_y, width, height };
 }
 
 static void seat_damage_cursor(compositor_t *compositor) {
-    pixman_box32_t box;
-    seat_cursor_rectangle(compositor, &box);
-    output_damage_rectangle(compositor, &box);
+    box_t box = seat_cursor_box(compositor);
+    output_damage_box(compositor, &box);
 }
 
 void seat_draw_cursor(compositor_t *compositor) {
     seat_t *seat = &compositor->seat;
     if (seat->cursor_hidden) return;
-    pixman_box32_t box;
-    seat_cursor_rectangle(compositor, &box);
-    if (seat->cursor_surface) { surface_composite(seat->cursor_surface, compositor->output.screen, box.x1, box.y1); return; }
+    box_t box = seat_cursor_box(compositor);
+    if (seat->cursor_surface) { surface_composite(seat->cursor_surface, compositor->output.screen, box.x, box.y); return; }
     pixman_image_composite32(PIXMAN_OP_OVER, compositor->default_cursor, NULL, compositor->output.screen, 0, 0, 0, 0,
-                             box.x1, box.y1, CURSOR_SIZE, CURSOR_SIZE);
+                             box.x, box.y, CURSOR_SIZE, CURSOR_SIZE);
 }
 
 void seat_cursor_committed(compositor_t *compositor) {
@@ -90,7 +88,7 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     seat_t *seat = &compositor->seat;
     if (!resource_belongs_to(resource, seat->pointer_focus)) return;
     surface_t *surface = surface_resource ? surface_from_resource(surface_resource) : NULL;
-    if (surface && surface->window) { wl_resource_post_error(resource, WL_POINTER_ERROR_ROLE, "the surface has a role"); return; }
+    if (surface && (surface->window || surface->layer)) { wl_resource_post_error(resource, WL_POINTER_ERROR_ROLE, "the surface has a role"); return; }
     seat_damage_cursor(compositor);
     if (seat->cursor_surface) seat->cursor_surface->is_cursor = 0;
     seat->cursor_surface = surface;
@@ -143,25 +141,12 @@ static void seat_set_pointer_focus(compositor_t *compositor, surface_t *surface,
         }
 }
 
-static void seat_pointer_moved(compositor_t *compositor, double x, double y) {
+static void pointer_focus_update(compositor_t *compositor) {
     seat_t *seat = &compositor->seat;
-    output_t *output = &compositor->output;
-    double previous_x = seat->pointer_x, previous_y = seat->pointer_y;
-    seat_damage_cursor(compositor);
-    seat->pointer_x = x < 0 ? 0 : x > output->width - 1 ? output->width - 1 : x;
-    seat->pointer_y = y < 0 ? 0 : y > output->height - 1 ? output->height - 1 : y;
-    seat_damage_cursor(compositor);
-    if (seat->moving_window) {
-        window_damage(seat->moving_window);
-        seat->moving_window->x += (int32_t)(seat->pointer_x - previous_x);
-        seat->moving_window->y += (int32_t)(seat->pointer_y - previous_y);
-        window_damage(seat->moving_window);
-        return;
-    }
     position_t local = { 0, 0 };
-    window_t *window = window_at(compositor, (position_t){ seat->pointer_x, seat->pointer_y }, &local);
-    seat_set_pointer_focus(compositor, window ? window->surface : NULL, local.x, local.y);
-    if (!window) return;
+    surface_t *surface = scene_surface_at(compositor, (position_t){ seat->pointer_x, seat->pointer_y }, &local);
+    seat_set_pointer_focus(compositor, surface, local.x, local.y);
+    if (!surface) return;
     struct wl_resource *pointer;
     wl_resource_for_each(pointer, &seat->pointers)
         if (resource_belongs_to(pointer, seat->pointer_focus)) {
@@ -170,12 +155,88 @@ static void seat_pointer_moved(compositor_t *compositor, double x, double y) {
         }
 }
 
+void seat_pointer_refresh(compositor_t *compositor) {
+    if (compositor->seat.grab == GRAB_NONE) pointer_focus_update(compositor);
+}
+
+/* The placement a move ends in when the button is let go here: the left or right edge halves the screen, the top edge maximizes. */
+static window_placement_t snap_at(const compositor_t *compositor, double x, double y) {
+    const output_t *output = &compositor->output;
+    if (x <= SNAP_EDGE) return WINDOW_SNAPPED_LEFT;
+    if (x >= output->width - 1 - SNAP_EDGE) return WINDOW_SNAPPED_RIGHT;
+    if (y <= SNAP_EDGE) return WINDOW_MAXIMIZED;
+    return WINDOW_NORMAL;
+}
+
+static void snap_preview_set(compositor_t *compositor, window_placement_t placement) {
+    seat_t *seat = &compositor->seat;
+    if (seat->snap_preview == placement) return;
+    box_t old = window_placement_box(compositor, seat->snap_preview), new = window_placement_box(compositor, placement);
+    if (seat->snap_preview != WINDOW_NORMAL) output_damage_box(compositor, &old);
+    if (placement != WINDOW_NORMAL) output_damage_box(compositor, &new);
+    seat->snap_preview = placement;
+}
+
+static void grab_motion(compositor_t *compositor, double delta_x, double delta_y) {
+    seat_t *seat = &compositor->seat;
+    window_t *window = seat->grab_window;
+    if (seat->grab == GRAB_RESIZE) {
+        window_resize_motion(window, (position_t){ seat->pointer_x, seat->pointer_y }, seat->grab_start);
+        return;
+    }
+    window_damage(window);
+    window->x += (int32_t)delta_x;
+    window->y += (int32_t)delta_y;
+    window->target.x += (int32_t)delta_x;
+    window->target.y += (int32_t)delta_y;
+    window_damage(window);
+    snap_preview_set(compositor, snap_at(compositor, seat->pointer_x, seat->pointer_y));
+}
+
+static void seat_pointer_moved(compositor_t *compositor, double x, double y) {
+    seat_t *seat = &compositor->seat;
+    output_t *output = &compositor->output;
+    double previous_x = seat->pointer_x, previous_y = seat->pointer_y;
+    seat_damage_cursor(compositor);
+    seat->pointer_x = x < 0 ? 0 : x > output->width - 1 ? output->width - 1 : x;
+    seat->pointer_y = y < 0 ? 0 : y > output->height - 1 ? output->height - 1 : y;
+    seat_damage_cursor(compositor);
+    if (seat->grab != GRAB_NONE) { grab_motion(compositor, seat->pointer_x - previous_x, seat->pointer_y - previous_y); return; }
+    pointer_focus_update(compositor);
+}
+
+static void grab_end(compositor_t *compositor) {
+    seat_t *seat = &compositor->seat;
+    window_t *window = seat->grab_window;
+    grab_kind_t grab = seat->grab;
+    seat->grab = GRAB_NONE;
+    seat->grab_window = NULL;
+    if (grab == GRAB_RESIZE) {
+        window->resizing = 0;
+        window_send_configure(window, window->activated);
+    } else if (seat->snap_preview != WINDOW_NORMAL) {
+        window_placement_t placement = seat->snap_preview;
+        snap_preview_set(compositor, WINDOW_NORMAL);
+        window_set_placement(window, placement);
+    }
+    pointer_focus_update(compositor);
+}
+
+/* A click focuses what it lands on: a window, or a layer surface that takes the keyboard on demand. */
+static void click_focus(compositor_t *compositor) {
+    surface_t *surface = compositor->seat.pointer_focus;
+    if (!surface) return;
+    if (surface->window) seat_focus_window(compositor, surface->window);
+    else if (surface->layer && surface->layer->current.keyboard_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND)
+        seat_focus_surface(compositor, surface);
+}
+
 static void seat_pointer_button(compositor_t *compositor, uint32_t button, int pressed) {
     seat_t *seat = &compositor->seat;
     if (pressed) seat->buttons_down++;
     else if (seat->buttons_down) seat->buttons_down--;
-    if (!pressed && !seat->buttons_down) seat->moving_window = NULL;
-    if (pressed && seat->pointer_focus && seat->pointer_focus->window) seat_focus_window(compositor, seat->pointer_focus->window);
+    if (!pressed && !seat->buttons_down && seat->grab != GRAB_NONE) grab_end(compositor);
+    if (pressed) click_focus(compositor);
     uint32_t serial = wl_display_next_serial(compositor->display);
     struct wl_resource *pointer;
     wl_resource_for_each(pointer, &seat->pointers)
@@ -197,8 +258,28 @@ static void seat_pointer_wheel(compositor_t *compositor, int32_t notches) {
         }
 }
 
-void seat_begin_move(compositor_t *compositor, window_t *window) {
-    if (compositor->seat.buttons_down) compositor->seat.moving_window = window;
+/* A maximized or snapped window dragged by its title bar gets its old size back under the pointer, at the same share of its width. */
+static void move_unsnap(compositor_t *compositor, window_t *window) {
+    seat_t *seat = &compositor->seat;
+    if (window->placement == WINDOW_NORMAL) return;
+    double share = window->surface->width > 0 ? (seat->pointer_x - window->x) / window->surface->width : 0.5;
+    int32_t offset_y = (int32_t)seat->pointer_y - window->y;
+    window_set_placement(window, WINDOW_NORMAL);
+    window->target.x = (int32_t)(seat->pointer_x - share * window->request_width);
+    window->target.y = (int32_t)seat->pointer_y - offset_y;
+}
+
+void seat_begin_grab(compositor_t *compositor, window_t *window, grab_kind_t grab) {
+    seat_t *seat = &compositor->seat;
+    if (!seat->buttons_down || seat->grab != GRAB_NONE) return;
+    seat->grab = grab;
+    seat->grab_window = window;
+    seat->grab_start = (position_t){ seat->pointer_x, seat->pointer_y };
+    if (grab == GRAB_MOVE) { move_unsnap(compositor, window); return; }
+    window->resizing = 1;
+    window->request_width = window->surface->width;
+    window->request_height = window->surface->height;
+    window_send_configure(window, window->activated);
 }
 
 /* ── Keyboard ──────────────────────────────────────────────────────────── */
@@ -213,10 +294,8 @@ static void keyboard_send_enter(seat_t *seat, struct wl_resource *keyboard, uint
     keyboard_send_modifiers(seat, keyboard, serial);
 }
 
-void seat_focus_window(compositor_t *compositor, window_t *window) {
+static void keyboard_focus_set(compositor_t *compositor, surface_t *surface) {
     seat_t *seat = &compositor->seat;
-    surface_t *surface = window ? window->surface : NULL;
-    if (window) window_raise(window);
     if (seat->keyboard_focus == surface) return;
     uint32_t serial = wl_display_next_serial(compositor->display);
     struct wl_resource *keyboard;
@@ -229,13 +308,94 @@ void seat_focus_window(compositor_t *compositor, window_t *window) {
     if (!surface) return;
     wl_resource_for_each(keyboard, &seat->keyboards)
         if (resource_belongs_to(keyboard, surface)) keyboard_send_enter(seat, keyboard, serial);
-    window_send_configure(window, 1);
+    if (surface->window) window_send_configure(surface->window, 1);
+}
+
+void seat_focus_surface(compositor_t *compositor, surface_t *surface) {
+    layer_surface_t *exclusive = layer_surface_exclusive(compositor);
+    if (exclusive && surface != exclusive->surface) return;
+    keyboard_focus_set(compositor, surface);
+}
+
+void seat_focus_window(compositor_t *compositor, window_t *window) {
+    if (window) window_raise(window);
+    seat_focus_surface(compositor, window ? window->surface : NULL);
+}
+
+/* The keyboard goes to the exclusive layer surface; when none is left, a panel that had it gives it back to the top window. */
+void seat_keyboard_exclusive_changed(compositor_t *compositor) {
+    seat_t *seat = &compositor->seat;
+    layer_surface_t *exclusive = layer_surface_exclusive(compositor);
+    if (exclusive) { keyboard_focus_set(compositor, exclusive->surface); return; }
+    surface_t *focus = seat->keyboard_focus;
+    int panel = focus && focus->layer && focus->layer->current.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP &&
+                focus->layer->current.keyboard_interactivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+    if (focus && !panel) return;
+    window_t *top = scene_top_window(compositor);
+    keyboard_focus_set(compositor, top ? top->surface : NULL);
+}
+
+/* The taskbar gets the keyboard and the key: a tap of the Windows key alone opens Start, Win+S the Search key opens search. */
+static void taskbar_key_send(compositor_t *compositor, uint32_t key) {
+    seat_t *seat = &compositor->seat;
+    layer_surface_t *taskbar = layer_surface_named(compositor, "taskbar");
+    if (!taskbar || taskbar->current.keyboard_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) return;
+    seat_focus_surface(compositor, taskbar->surface);
+    if (seat->keyboard_focus != taskbar->surface) return;
+    struct wl_resource *keyboard;
+    wl_resource_for_each(keyboard, &seat->keyboards) {
+        if (!resource_belongs_to(keyboard, taskbar->surface)) continue;
+        wl_keyboard_send_key(keyboard, wl_display_next_serial(compositor->display), compositor_time_milliseconds(), key, WL_KEYBOARD_KEY_STATE_PRESSED);
+        wl_keyboard_send_key(keyboard, wl_display_next_serial(compositor->display), compositor_time_milliseconds(), key, WL_KEYBOARD_KEY_STATE_RELEASED);
+    }
+}
+
+/* Remembers a Windows key pressed alone; any other key in between makes it a shortcut (Win+Space), not a tap. */
+static int logo_track(seat_t *seat, uint32_t key, int pressed) {
+    int logo = key == KEY_LEFTMETA || key == KEY_RIGHTMETA;
+    if (pressed) { seat->logo_key = logo ? key : 0; return 0; }
+    int tapped = logo && seat->logo_key == key;
+    seat->logo_key = 0;
+    return tapped;
+}
+
+/* Win+Left and Win+Right snap to a half (and back from the other half), Win+Up maximizes, Win+Down restores and then minimizes. */
+static void placement_shortcut(window_t *window, uint32_t key) {
+    window_placement_t placement = window->placement;
+    if (key == KEY_LEFT) window_set_placement(window, placement == WINDOW_SNAPPED_RIGHT ? WINDOW_NORMAL : WINDOW_SNAPPED_LEFT);
+    else if (key == KEY_RIGHT) window_set_placement(window, placement == WINDOW_SNAPPED_LEFT ? WINDOW_NORMAL : WINDOW_SNAPPED_RIGHT);
+    else if (key == KEY_UP) window_set_placement(window, WINDOW_MAXIMIZED);
+    else if (placement != WINDOW_NORMAL) window_set_placement(window, WINDOW_NORMAL);
+    else window_set_minimized(window, 1);
+}
+
+/* The window shortcuts of Windows on the focused window: Alt+F4 asks it to close, Win+arrows place it; returns 1 when it took the key. */
+static int window_shortcut(compositor_t *compositor, uint32_t key, int pressed) {
+    seat_t *seat = &compositor->seat;
+    window_t *window = seat->keyboard_focus ? seat->keyboard_focus->window : NULL;
+    if (!pressed || !window || !window->toplevel) return 0;
+    if (key == KEY_F4 && xkb_state_mod_name_is_active(seat->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) {
+        xdg_toplevel_send_close(window->toplevel);
+        return 1;
+    }
+    if ((key == KEY_LEFT || key == KEY_RIGHT || key == KEY_UP || key == KEY_DOWN) &&
+        xkb_state_mod_name_is_active(seat->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) {
+        placement_shortcut(window, key);
+        return 1;
+    }
+    return 0;
 }
 
 static void seat_key(compositor_t *compositor, uint32_t key, int pressed) {
     seat_t *seat = &compositor->seat;
+    int tapped = logo_track(seat, key, pressed);
     if (keyboard_layout_key(compositor, key, pressed)) return;
     enum xkb_state_component changed = xkb_state_update_key(seat->xkb_state, key + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+    if (window_switcher_key(compositor, key, pressed) || window_shortcut(compositor, key, pressed)) return;
+    if (pressed && key == KEY_S && xkb_state_mod_name_is_active(seat->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) {
+        taskbar_key_send(compositor, KEY_SEARCH);
+        return;
+    }
     uint32_t serial = wl_display_next_serial(compositor->display);
     struct wl_resource *keyboard;
     wl_resource_for_each(keyboard, &seat->keyboards) {
@@ -244,6 +404,7 @@ static void seat_key(compositor_t *compositor, uint32_t key, int pressed) {
                              pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
         if (changed) keyboard_send_modifiers(seat, keyboard, serial);
     }
+    if (tapped) taskbar_key_send(compositor, key);
 }
 
 /* ── wl_seat ───────────────────────────────────────────────────────────── */
@@ -292,16 +453,19 @@ void seat_surface_destroyed(compositor_t *compositor, surface_t *surface) {
     if (seat->keyboard_focus == surface) seat->keyboard_focus = NULL;
 }
 
-/* The window left the screen: drop its grabs and give the keyboard to the next window. */
-void seat_window_unmapped(compositor_t *compositor, window_t *window) {
+void seat_surface_hidden(compositor_t *compositor, surface_t *surface) {
     seat_t *seat = &compositor->seat;
-    if (seat->moving_window == window) seat->moving_window = NULL;
-    if (seat->pointer_focus == window->surface) seat_set_pointer_focus(compositor, NULL, 0, 0);
-    if (seat->keyboard_focus != window->surface) return;
+    if (seat->grab_window && seat->grab_window->surface == surface) {
+        snap_preview_set(compositor, WINDOW_NORMAL);
+        seat->grab = GRAB_NONE;
+        seat->grab_window = NULL;
+    }
+    if (seat->pointer_focus == surface) seat_set_pointer_focus(compositor, NULL, 0, 0);
+    if (seat->keyboard_focus != surface) return;
     seat->keyboard_focus = NULL;
-    window_t *next;
-    wl_list_for_each(next, &compositor->windows, link)
-        if (next != window && next->mapped) { seat_focus_window(compositor, next); return; }
+    layer_surface_t *exclusive = layer_surface_exclusive(compositor);
+    window_t *top = scene_top_window(compositor);
+    keyboard_focus_set(compositor, exclusive ? exclusive->surface : top ? top->surface : NULL);
 }
 
 /* ── evdev devices ─────────────────────────────────────────────────────── */

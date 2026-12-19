@@ -69,8 +69,21 @@ static void surface_frame(struct wl_client *client, struct wl_resource *resource
     wl_list_insert(surface->pending.frame_callbacks.prev, wl_resource_get_link(callback));
 }
 
-static void surface_set_region(struct wl_client *client, struct wl_resource *resource, struct wl_resource *region) {
-    (void)client; (void)resource; (void)region;   /* opaque and input regions: the whole surface for now */
+static void surface_set_opaque_region(struct wl_client *client, struct wl_resource *resource, struct wl_resource *region) {
+    (void)client; (void)resource; (void)region;   /* every surface is blended: an opaque hint saves nothing on the pixman path */
+}
+
+static void surface_set_input_region(struct wl_client *client, struct wl_resource *resource, struct wl_resource *region) {
+    (void)client;
+    surface_t *surface = surface_from_resource(resource);
+    surface->pending.input_changed = 1;
+    surface->pending.input_everywhere = region == NULL;
+    if (region) pixman_region32_copy(&surface->pending.input, wl_resource_get_user_data(region));
+}
+
+int surface_accepts_input(const surface_t *surface, position_t local) {
+    if (local.x < 0 || local.y < 0 || local.x >= surface->width || local.y >= surface->height) return 0;
+    return surface->input_everywhere || pixman_region32_contains_point(&surface->input, (int)local.x, (int)local.y, NULL);
 }
 
 static void buffer_destroyed(struct wl_listener *listener, void *data) {
@@ -107,14 +120,21 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
     compositor_t *compositor = surface->compositor;
     if (surface->pending.buffer_attached) {
         if (surface->window && surface->buffer) window_damage(surface->window);   /* the old size */
+        if (surface->layer && surface->layer->mapped) output_damage_box(compositor, &surface->layer->box);
         surface_buffer_replace(surface, surface->pending.buffer);
         surface->pending.buffer_attached = 0;
         pixman_region32_union_rect(&surface->pending.damage, &surface->pending.damage, 0, 0,
                                    (uint32_t)surface->width, (uint32_t)surface->height);
     }
+    if (surface->pending.input_changed) {
+        surface->input_everywhere = surface->pending.input_everywhere;
+        pixman_region32_copy(&surface->input, &surface->pending.input);
+        surface->pending.input_changed = 0;
+    }
     wl_list_insert_list(&compositor->frame_callbacks, &surface->pending.frame_callbacks);
     wl_list_init(&surface->pending.frame_callbacks);
     if (surface->window) window_surface_committed(surface->window, &surface->pending.damage);
+    else if (surface->layer) layer_surface_committed(surface->layer, &surface->pending.damage);
     else if (surface->is_cursor) seat_cursor_committed(compositor);
     pixman_region32_clear(&surface->pending.damage);
     surface->pending.offset_x = surface->pending.offset_y = 0;
@@ -141,7 +161,7 @@ static void surface_offset(struct wl_client *client, struct wl_resource *resourc
 
 static const struct wl_surface_interface surface_implementation = {
     .destroy = resource_destroy, .attach = surface_attach, .damage = surface_damage, .frame = surface_frame,
-    .set_opaque_region = surface_set_region, .set_input_region = surface_set_region, .commit = surface_commit,
+    .set_opaque_region = surface_set_opaque_region, .set_input_region = surface_set_input_region, .commit = surface_commit,
     .set_buffer_transform = surface_set_buffer_transform, .set_buffer_scale = surface_set_buffer_scale,
     .damage_buffer = surface_damage, .offset = surface_offset,
 };
@@ -149,11 +169,14 @@ static const struct wl_surface_interface surface_implementation = {
 static void surface_resource_destroyed(struct wl_resource *resource) {
     surface_t *surface = surface_from_resource(resource);
     if (surface->window) window_surface_destroyed(surface->window);
+    if (surface->layer) layer_surface_destroyed(surface->layer);
     seat_surface_destroyed(surface->compositor, surface);
     if (surface->buffer) wl_list_remove(&surface->buffer_destroy_listener.link);
     struct wl_resource *callback, *next;
     wl_resource_for_each_safe(callback, next, &surface->pending.frame_callbacks) wl_resource_destroy(callback);
     pixman_region32_fini(&surface->pending.damage);
+    pixman_region32_fini(&surface->pending.input);
+    pixman_region32_fini(&surface->input);
     free(surface);
 }
 
@@ -180,6 +203,9 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     if (!surface->resource) { free(surface); wl_client_post_no_memory(client); return; }
     surface->compositor = wl_resource_get_user_data(resource);
     pixman_region32_init(&surface->pending.damage);
+    pixman_region32_init(&surface->pending.input);
+    pixman_region32_init(&surface->input);
+    surface->input_everywhere = surface->pending.input_everywhere = 1;
     wl_list_init(&surface->pending.frame_callbacks);
     wl_resource_set_implementation(surface->resource, &surface_implementation, surface, surface_resource_destroyed);
 }
