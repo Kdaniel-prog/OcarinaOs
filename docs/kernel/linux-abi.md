@@ -273,7 +273,11 @@ The core runs under its own cgroup lock, not the kernel lock (scheduler.md, ["Cg
     to 8 ms for the cgroup just served (BFQ's `slice_idle`, a timer, no polling): another cgroup's request waits only if its start
     tag is not below the start tag the served cgroup's next request will get, ties going to the served one, so a synchronous reader keeps its share. Block transfers on disks that cannot overlap requests (the ATA PIO
     path holds the CPU for the whole transfer) gain nothing from queueing; only a disk whose requests really overlap (virtio-blk,
-    NVMe, AHCI) shows the ratios.
+    NVMe, AHCI) shows the ratios. **Locking:** the hooks run without the kernel lock. One sleeping lock (`io_lock`) covers
+    every cgroup's io entries, every disk's fair queue and the load of `process->cgroup`; it is dropped before any sleep for
+    a slot or the disk. A weighted request counts in its cgroup's `io.requests` instead of taking a cgroup reference, and a
+    freed cgroup (`cgroup_io_release`) waits until that count is 0; a later request cannot name it, because it loads
+    `process->cgroup` under `io_lock` and the migration away happened before the cgroup's last reference went.
 - **Namespace creation:** `clone` and `unshare` with `CLONE_NEWCGROUP` (`CAP_SYS_ADMIN`, else `EPERM`); `unshare` with
   any other flag, and `clone` with any other namespace flag, is `EINVAL` as on a Linux built without those namespaces.
 - **Gaps:** `setns` for cgroup namespaces and `/proc/<pid>/ns/cgroup` (nsfs exposes UTS and IPC), the mount view of a cgroup namespace

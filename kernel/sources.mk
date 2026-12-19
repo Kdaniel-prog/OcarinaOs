@@ -82,10 +82,12 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/camera/uvc/uvc_format.c kernel/drivers/camera/uvc/uvc_stream.c \
             kernel/drivers/camera/video4linux/video_device.c kernel/drivers/camera/video4linux/video_queue.c \
             kernel/drivers/storage/ata/ata.c \
-            kernel/drivers/storage/ahci/ahci.c \
+            kernel/drivers/storage/ahci/ahci.c kernel/drivers/storage/ahci/ahci_command.c kernel/drivers/storage/ahci/ahci_error.c \
+            kernel/drivers/storage/ahci/ahci_hotplug.c kernel/drivers/storage/ahci/ahci_sysfs.c \
             kernel/drivers/storage/nvme/nvme.c \
             kernel/drivers/storage/virtio/virtio_block.c \
             kernel/block/block.c \
+            kernel/block/queue/request_queue.c \
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
             kernel/lib/checksum/crc32.c \
@@ -185,7 +187,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/vfs/pseudo_filesystems/sysfs/sysfs.c \
             kernel/vfs/mount/disk_mount.c \
             kernel/vfs/mount/root_mount.c \
-            kernel/vfs/block_device_files.c \
+            kernel/vfs/block_device/block_device_files.c \
+            kernel/vfs/block_device/block_passthrough.c \
             kernel/vfs/disk_filesystems/ext4/ext2.c \
             kernel/vfs/disk_filesystems/fat/fat.c \
             kernel/vfs/disk_filesystems/exfat/exfat.c \

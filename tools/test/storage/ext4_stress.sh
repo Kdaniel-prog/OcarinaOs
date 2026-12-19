@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 gcc -std=c11 -O2 -Wall -Wextra -Werror -DMEMORY_TAG=0 -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Ikernel \
-    tools/test/storage/block_timeout_test.c kernel/block/block.c -o "$work/block-timeout"
+    tools/test/storage/block_timeout_test.c kernel/block/queue/request_queue.c -o "$work/block-timeout"
 "$work/block-timeout"
 report PASS "delayed timer, missed device interrupt and stuck device"
 mkdir "$work/root"

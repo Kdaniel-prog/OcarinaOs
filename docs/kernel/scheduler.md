@@ -93,7 +93,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `getpriority`, `setpriority`, `sched_setaffinity`, `sched_getaffinity`, `get_robust_list`, `sysinfo` | the process lock for the target thread lookup, its credentials and the process table; the nice value and CPU mask change under the run queue locks |
 | `adjtimex`, `clock_adjtime`, `clock_settime`, `settimeofday` | `clock_lock` |
 | `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
-| `reboot`, `kexec_load` | the shutdown claims itself atomically and each step locks for itself (network lock, VFS lock, block bounce-buffer lock, hot-plug lock); `kexec_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` share Linux's `kexec_trylock` (`kexec_busy`), so the image cannot change once a kexec reboot has started |
+| `reboot`, `kexec_load` | the shutdown claims itself atomically and each step locks for itself (network lock, VFS lock, the block request queues, hot-plug lock); `kexec_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` share Linux's `kexec_trylock` (`kexec_busy`), so the image cannot change once a kexec reboot has started |
 | `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
 | `clone`, `clone3`, `fork`, `vfork` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) is copied without the kernel lock: the address-space copy holds the parent's space exclusively and may reclaim (stage 8), the cwd is copied under the VFS lock that `chdir` changes it under, and a failed child's teardown drops atomic references. `CLONE_CHILD_SETTID` writes into the child's space under that space's lock. Inherited groups, limits and the terminal are read under the process lock, and `CLONE_PARENT`'s parent link in the hold that publishes the child |
 | `exit`, `exit_group` | the process lock counts live threads, kills the others, reparents, marks the zombie and notifies the parent; the terminal lock hangs up a session leader's terminal ("Terminal locks"); the cgroup lock moves the zombie. File teardown takes the kernel lock in `fd_table_release`, io_uring cancellation in `io_uring_task_cancel` (only for a process that submitted), and the PI lock hands on the priority-inheritance futexes an exiting thread holds |
@@ -144,7 +144,7 @@ Rules for a lock-free call:
   kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
   sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection),
-  pseudoterminal masters and slaves ("Terminal locks"). Every other file takes the kernel lock in the lookup, until its
+  pseudoterminal masters and slaves ("Terminal locks"), block device files (the request queues and drivers). Every other file takes the kernel lock in the lookup, until its
   stage converts it.
 
 ### Terminal locks
@@ -253,7 +253,7 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    and nesting lock, close_range's unshare under `files_lock`, and the last release of the files whose
    operations set `release_lock_free` ("Files without the kernel lock"; `CREATE-SCALING`) (`OCARINA-SCHED-FILE-CALL-RACES`).
 7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
-   Each driver gets its own lock and its files become `lock_free`. Done: evdev.
+   Each driver gets its own lock and its files become `lock_free`. Done: evdev; block device files (the request queues, the storage drivers and the cgroup io controller lock for themselves, [storage.md](../drivers/storage.md#request-queues-h25)).
 8. ✅ Memory reclaim (memory.md, "Reclaim"): the reclaim thread starts without the kernel lock (`kernel_thread_start_lock_free`), and it and direct reclaim walk
    the processes under the process lock (the cgroup lock first for a cgroup's reclaim), holding each address space by
    an atomic reference while they scan it; execve and exit swap `process->address_space` under the process lock. Page
@@ -521,7 +521,7 @@ Take locks in this order; never the reverse.
    the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
-   **terminal locks** (one terminal at a time, "Terminal locks"), the **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). The **file-lock table lock**
+   **terminal locks** (one terminal at a time, "Terminal locks"), the **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the storage drivers' sleeping locks (AHCI port error lock, NVMe admin and recovery locks, the ATA channel lock, the cgroup `io_lock`, then the block registry lock; all sleeping, thread context only). `block_file_lock` is a leaf spinlock; the block request queues take no lock of their own beyond atomics and wait queues ([storage.md](../drivers/storage.md#request-queues-h25)). The **file-lock table lock**
    (linux-abi.md, "File locks") and each timerfd's **settime lock** are sleeping leaves: only spinlocks and the timer
    queue are taken under them. Sleeping drops the kernel lock but keeps the others, so a page fault
    that takes only an address-space lock never waits for the kernel lock while it holds one, and a file page fault
@@ -532,7 +532,7 @@ Take locks in this order; never the reverse.
    lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
    "Locking").
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash,
-   `counts_lock` for the per-user counts).
+   `counts_lock` for the per-user counts, the AHCI port lock and NVMe queue locks, which interrupt handlers take with interrupts off).
 3. **Wait queue lock** (`wait_queue_t.lock`).
 4. **Run queue locks**. Two at once are taken by address order (`run_queue_lock_pair`).
 5. **Timer queue lock** (per CPU). Two at once (CPU offline) are taken by address order.
@@ -578,8 +578,8 @@ On resume the bootstrap CPU's clock is re-based (`system_timer_resume`) before a
   does not carry its history, so the new CPU ramps up over a few tens of milliseconds.
 - Storage drivers sleep on interrupts, so the kernel lock is dropped in the middle of a disk request. The shared
   buffers have their own sleeping locks (`kernel/lib/locks/sleep_lock.h`): one per mounted ext4, FAT and exFAT volume (held
-  for a whole VFS operation, NTFS has one too), and one on the block layer's bounce buffer (innermost: taken inside a
-  volume lock, never the other way round). The dentry cache is guarded by the VFS lock, which stays held across those sleeps; the page cache uses a spinlock. virtio-gpu commands sleep on the
+  for a whole VFS operation, NTFS has one too); each block request carries its own bounce pages, so the block layer
+  needs no buffer lock ([storage.md](../drivers/storage.md#request-queues-h25)). The dentry cache is guarded by the VFS lock, which stays held across those sleeps; the page cache uses a spinlock. virtio-gpu commands sleep on the
   queue interrupt too; each has its own command slot, so they need no lock of their own (the kernel lock guards the
   free slots and the ring). DRM takes its own sleep locks (per-file `context_lock`, device `mode_lock`) and
   reference-counts GEM objects across every sleep ([drivers/graphics.md](../drivers/graphics.md))..

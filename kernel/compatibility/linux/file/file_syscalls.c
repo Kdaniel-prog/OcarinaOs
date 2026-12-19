@@ -55,7 +55,7 @@ static void bounce_free(uint8_t *bounce, const uint8_t *small_buffer) {
 static int64_t chunk_read(open_file_t *file, uint8_t *bounce, uint64_t chunk, int64_t *offset) {
     if (*offset < 0) return file->operations->read(file, bounce, chunk);
     int64_t result = vfs_read(file->vnode, bounce, (uint64_t)*offset, chunk);
-    if (result > 0) { *offset += result; file_notify(file, VFS_NOTIFY_ACCESS); }
+    if (result > 0) { *offset += result; if (!file->operations->lock_free) file_notify(file, VFS_NOTIFY_ACCESS); }   /* inotify needs the kernel lock */
     return result;
 }
 
@@ -63,7 +63,7 @@ static int64_t chunk_write(open_file_t *file, const uint8_t *bounce, uint64_t ch
     if (*offset < 0) return file->operations->write(file, bounce, chunk);
     if (file->status_flags & O_APPEND) *offset = (int64_t)file->vnode->size;   /* Linux pwrite appends on O_APPEND */
     int64_t result = vfs_write(file->vnode, bounce, (uint64_t)*offset, chunk);
-    if (result > 0) { *offset += result; file_notify(file, VFS_NOTIFY_MODIFY); }
+    if (result > 0) { *offset += result; if (!file->operations->lock_free) file_notify(file, VFS_NOTIFY_MODIFY); }
     return result;
 }
 

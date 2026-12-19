@@ -3,18 +3,18 @@
 #include <string.h>
 #include <sys/mman.h>
 
-static int memory_disk_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    if (first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
-    memcpy((void *)(uintptr_t)buffer_physical_address, (uint8_t *)device->driver_data + first_sector * MEMORY_DISK_SECTOR_SIZE,
-           (size_t)sector_count * MEMORY_DISK_SECTOR_SIZE);
-    return 0;
-}
-
-static int memory_disk_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    if (first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
-    memcpy((uint8_t *)device->driver_data + first_sector * MEMORY_DISK_SECTOR_SIZE, (const void *)(uintptr_t)buffer_physical_address,
-           (size_t)sector_count * MEMORY_DISK_SECTOR_SIZE);
-    return 0;
+/* Synchronous like a driver without interrupts: the request is complete when this returns. */
+static void memory_disk_submit(block_device_t *device, block_request_t *request) {
+    uint8_t *sectors = (uint8_t *)device->driver_data + request->first_sector * MEMORY_DISK_SECTOR_SIZE;
+    void *buffer = (void *)(uintptr_t)request->buffer_physical_address;
+    size_t bytes = (size_t)request->sector_count * MEMORY_DISK_SECTOR_SIZE;
+    if (request->first_sector > device->sector_count || request->sector_count > device->sector_count - request->first_sector) {
+        block_request_complete(request, -1);
+        return;
+    }
+    if (request->operation == BLOCK_OPERATION_READ) memcpy(buffer, sectors, bytes);
+    if (request->operation == BLOCK_OPERATION_WRITE) memcpy(sectors, buffer, bytes);
+    block_request_complete(request, 0);
 }
 
 block_device_t *memory_disk_register(const uint8_t *image, size_t size, size_t minimum_bytes) {
@@ -25,7 +25,7 @@ block_device_t *memory_disk_register(const uint8_t *image, size_t size, size_t m
     memcpy(sectors, image, size);
     block_device_t description = {
         .name = "fuzz0", .driver_name = "fuzz", .sector_size = MEMORY_DISK_SECTOR_SIZE, .sector_count = sector_count,
-        .read = memory_disk_read, .write = memory_disk_write, .driver_data = sectors,
+        .submit = memory_disk_submit, .driver_data = sectors,
     };
     block_device_t *device = block_device_register(&description);
     if (!device) munmap(sectors, sector_count * MEMORY_DISK_SECTOR_SIZE);

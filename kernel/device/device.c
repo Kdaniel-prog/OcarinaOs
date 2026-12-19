@@ -259,15 +259,16 @@ int driver_register(device_driver_t *driver) {
 
 /* ── Device lifetime ─────────────────────────────────────────────────── */
 
-void device_retain(device_t *device) { device->reference_count++; }
+/* Atomic: block requests retain their disk on every CPU at once, without the kernel lock. */
+void device_retain(device_t *device) { __atomic_add_fetch(&device->reference_count, 1, __ATOMIC_RELAXED); }
 
 void device_release(device_t *device) {
-    if (--device->reference_count == 0 && device->release) device->release(device);
+    if (__atomic_sub_fetch(&device->reference_count, 1, __ATOMIC_ACQ_REL) == 0 && device->release) device->release(device);
 }
 
 int device_add(device_t *device) {
     hotplug_lock();
-    device->reference_count++;
+    device_retain(device);
     device->registered = 1;
     if (device->parent) {
         device_retain(device->parent);
