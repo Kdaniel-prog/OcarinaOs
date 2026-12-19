@@ -2,6 +2,7 @@
 #include "kmsg.h"
 #include "compatibility/linux/process/task.h"
 #include "core/log/log.h"
+#include "lib/locks/sleep_lock.h"
 #include "lib/text/format.h"
 #include "mm/heap/heap.h"
 #include "mm/virtual/user_memory.h"
@@ -130,6 +131,9 @@ void kmsg_device_create(vnode_t *device_directory) {
 
 /* ── syslog(2) ───────────────────────────────────────────────────────── */
 
+/* The syslog and clear readers and the line buffers; ranks before the address-space lock, since lines are copied out under it. */
+static sleep_lock_t syslog_lock = SLEEP_LOCK_INITIALIZER;
+
 /* Bytes the syslog lines from reader to the newest record take. */
 static uint64_t syslog_bytes_after(log_reader_t reader) {
     static char text[LOG_TEXT_MAXIMUM];
@@ -178,21 +182,26 @@ static int64_t syslog_read_all(uint64_t destination, uint64_t capacity, int clea
     return copied;
 }
 
-static int64_t syslog_read(uint64_t destination, uint64_t capacity) {
-    while (!log_reader_pending(&syslog_reader, 1)) {
-        if (linux_wait_queue_sleep(&log_wait_queue, 0) == WAIT_INTERRUPTED) return -ERESTARTSYS;
-    }
-    return syslog_copy_lines(&syslog_reader, destination, capacity);
+static int syslog_pending(void *unused) {
+    (void)unused;
+    return log_reader_pending(&syslog_reader, 1);
 }
 
-static int64_t sys_syslog(uint64_t action, uint64_t buffer, uint64_t length) {
-    int64_t capacity = (int64_t)(int32_t)length;
-    int reads = action == SYSLOG_ACTION_READ || action == SYSLOG_ACTION_READ_ALL || action == SYSLOG_ACTION_READ_CLEAR;
-    if (reads && (capacity < 0 || (capacity && !user_range_valid(buffer, (uint64_t)capacity)))) return -EINVAL;
+static int64_t syslog_read(uint64_t destination, uint64_t capacity) {
+    for (;;) {
+        sleep_lock_acquire(&syslog_lock);
+        int64_t copied = syslog_pending(NULL) ? syslog_copy_lines(&syslog_reader, destination, capacity) : -EAGAIN;
+        sleep_lock_release(&syslog_lock);
+        if (copied != -EAGAIN) return copied;
+        if (linux_wait_queue_sleep_unless(&log_wait_queue, 0, syslog_pending, NULL) == WAIT_INTERRUPTED) return -ERESTARTSYS;
+    }
+}
+
+/* Every action but the blocking read, under the syslog lock. */
+static int64_t syslog_action(uint64_t action, uint64_t buffer, int64_t capacity) {
     switch (action) {
     case SYSLOG_ACTION_CLOSE:
     case SYSLOG_ACTION_OPEN:         return 0;
-    case SYSLOG_ACTION_READ:         return capacity ? syslog_read(buffer, (uint64_t)capacity) : 0;
     case SYSLOG_ACTION_READ_ALL:     return syslog_read_all(buffer, (uint64_t)capacity, 0);
     case SYSLOG_ACTION_READ_CLEAR:   return syslog_read_all(buffer, (uint64_t)capacity, 1);
     case SYSLOG_ACTION_CLEAR:        log_reader_end(&clear_reader); return 0;
@@ -209,6 +218,17 @@ static int64_t sys_syslog(uint64_t action, uint64_t buffer, uint64_t length) {
     case SYSLOG_ACTION_SIZE_BUFFER:  return LOG_BUFFER_SIZE;
     default:                         return -EINVAL;
     }
+}
+
+static int64_t sys_syslog(uint64_t action, uint64_t buffer, uint64_t length) {
+    int64_t capacity = (int64_t)(int32_t)length;
+    int reads = action == SYSLOG_ACTION_READ || action == SYSLOG_ACTION_READ_ALL || action == SYSLOG_ACTION_READ_CLEAR;
+    if (reads && (capacity < 0 || (capacity && !user_range_valid(buffer, (uint64_t)capacity)))) return -EINVAL;
+    if (action == SYSLOG_ACTION_READ) return capacity ? syslog_read(buffer, (uint64_t)capacity) : 0;
+    sleep_lock_acquire(&syslog_lock);
+    int64_t result = syslog_action(action, buffer, capacity);
+    sleep_lock_release(&syslog_lock);
+    return result;
 }
 
 void linux_register_log_syscalls(syscall_fn_t *table) {

@@ -243,8 +243,12 @@ int kexec_image_load(uint64_t entry, const kexec_segment_t *segments, uint64_t s
     return result;
 }
 
-int kexec_image_loaded(void) {
-    return loaded_image != NULL;
+/* Linux kexec_trylock in reboot(2): kept for good, so no kexec_load can swap or free the image any more. */
+int kexec_reboot_claim(void) {
+    if (__atomic_exchange_n(&kexec_busy, 1, __ATOMIC_ACQUIRE)) return -EBUSY;
+    if (loaded_image) return 0;
+    __atomic_store_n(&kexec_busy, 0, __ATOMIC_RELEASE);
+    return -EINVAL;
 }
 
 /* machine_shutdown + machine_kexec: other CPUs parked, bus mastering off, then relocate_kernel from the control page. */

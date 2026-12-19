@@ -63,8 +63,10 @@ static const uint16_t lock_free_syscalls[] = {
     96,  /* gettimeofday */
     97,  /* getrlimit */
     98,  /* getrusage */
+    99,  /* sysinfo */
     100, /* times */
     102, /* getuid */
+    103, /* syslog */
     104, /* getgid */
     105, /* setuid */
     106, /* setgid */
@@ -93,23 +95,32 @@ static const uint16_t lock_free_syscalls[] = {
     129, /* rt_sigqueueinfo */
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
+    140, /* getpriority */
+    141, /* setpriority */
     157, /* prctl */
     158, /* arch_prctl */
+    159, /* adjtimex */
     160, /* setrlimit */
+    164, /* settimeofday */
+    169, /* reboot */
     170, /* sethostname */
     171, /* setdomainname */
     186, /* gettid */
     200, /* tkill */
     201, /* time */
     202, /* futex */
+    203, /* sched_setaffinity */
+    204, /* sched_getaffinity */
     213, /* epoll_create */
     218, /* set_tid_address */
+    227, /* clock_settime */
     228, /* clock_gettime */
     229, /* clock_getres */
     230, /* clock_nanosleep */
     231, /* exit_group */
     232, /* epoll_wait */
     234, /* tgkill */
+    246, /* kexec_load */
     247, /* waitid */
     257, /* openat */
     262, /* newfstatat */
@@ -117,6 +128,7 @@ static const uint16_t lock_free_syscalls[] = {
     269, /* faccessat */
     271, /* ppoll */
     273, /* set_robust_list */
+    274, /* get_robust_list */
     281, /* epoll_pwait */
     282, /* signalfd */
     284, /* eventfd */
@@ -128,11 +140,13 @@ static const uint16_t lock_free_syscalls[] = {
     297, /* rt_tgsigqueueinfo */
     299, /* recvmmsg */
     302, /* prlimit64 */
+    305, /* clock_adjtime */
     307, /* sendmmsg */
     308, /* setns */
     309, /* getcpu */
     318, /* getrandom */
     332, /* statx */
+    400, /* shm_create */
     435, /* clone3 */
     439, /* faccessat2 */
     441, /* epoll_pwait2 */
@@ -145,12 +159,8 @@ static int interrupted_result(int64_t result) {
 
 /* A lock-free call returns straight to user mode unless signals, a stop, a freeze, io_uring work or a restart wait. */
 static void return_from_lock_free_call(linux_thread_t *thread, trap_frame_t *frame) {
-    if (kernel_lock_held() || interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) {
-        kernel_lock_acquire();
-        linux_return_from_syscall(frame);
-        return;
-    }
-    accounting_user_return(thread);
+    if (interrupted_result((int64_t)frame->rax) || linux_return_work_pending(thread, frame)) linux_return_from_syscall(frame);
+    else accounting_user_return(thread);
 }
 
 void syscall_handle(trap_frame_t *frame) {

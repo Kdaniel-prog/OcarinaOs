@@ -13,6 +13,8 @@ struct thread;
 
 /* Starts entry as a kernel thread in its own kernel-personality process; NULL when out of memory. */
 struct thread *kernel_thread_start(void (*entry)(void));
+/* The same for a thread whose work takes its own locks only (docs/kernel/scheduler.md, "Removing the kernel lock"). */
+struct thread *kernel_thread_start_lock_free(void (*entry)(void));
 
 void kernel_services_start(void);
 /* Interrupt-safe: records the requested services and wakes the service thread. */

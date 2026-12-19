@@ -650,10 +650,11 @@ static void schedule(void) {
     kernel_lock_reacquire(previous, kernel_lock_depth);
 }
 
-/* First code of every new thread (called from thread_entry_trampoline): finish the switch, take the kernel lock. */
+/* First code of every new thread (called from thread_entry_trampoline): finish the switch; kernel threads take the kernel lock. */
 void sched_thread_start(void) {
     finish_switch(current_run_queue());
-    kernel_lock_reacquire(sched_current(), 1);
+    thread_t *thread = sched_current();
+    if (!thread->starts_without_kernel_lock) kernel_lock_reacquire(thread, 1);
     __asm__ volatile("sti");
 }
 
@@ -926,7 +927,6 @@ void sched_user_interrupt_return(trap_frame_t *frame) {
     thread_t *thread = sched_current();
     if (is_idle_thread(thread) || !user_return_pending || !user_return_pending(thread)) return;
     __asm__ volatile("sti");
-    kernel_lock_acquire();
     user_return_work(frame);
     __asm__ volatile("cli");
 }

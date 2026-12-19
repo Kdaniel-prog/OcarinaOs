@@ -106,8 +106,15 @@ its value, `ETIMEDOUT` at the absolute `CLOCK_MONOTONIC` or `CLOCK_REALTIME` dea
   sleeping (Linux `futex_get_value_locked`); a fault there is resolved with the locks dropped and the call runs again.
 - A woken waiter's `bucket` pointer is cleared last, after `sched_wake`; `futex_waiter_unqueue` waits on the bucket
   lock while it is set, so the woken thread cannot return and exit while the waker still uses it (Linux `wake_q`).
-- A wake or requeue that meets a priority-inheritance waiter returns `-EINVAL`, as on Linux. The priority-inheritance
-  commands still take the kernel lock, which guards their `futex_pi_state_t` lists.
+- A wake or requeue that meets a priority-inheritance waiter returns `-EINVAL`, as on Linux.
+- The priority-inheritance commands run under the **PI lock** (one sleeping mutex in `futex_priority_inheritance.c`).
+  It guards every `futex_pi_state_t`, the owners' `pi_states` lists, and PI waiters leaving their bucket: a PI waiter
+  sleeps without it and takes it again before it unqueues, so a waiter that `UNLOCK_PI` picked stays queued until the
+  hand-off. Bucket lists are still read under the bucket spinlock, since plain waiters change them at any time.
+- An owner is looked up by TID under the process lock. The exit hand-over (`futex_release_pi_states`) marks the
+  thread `pi_states_closed` in the same PI-lock hold, so a locker either attaches before it (and is handed the word)
+  or finds the owner gone: then it reads the word again and retries if the robust-list exit changed it, else returns
+  `ESRCH` (Linux `handle_exit_race`; glibc asserts on `ESRCH` for a robust mutex, so this order matters).
 
 **Priority-inheritance futexes** (glibc `PTHREAD_PRIO_INHERIT` mutexes, PipeWire). The word holds the owner's TID,
 `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`, as on Linux. A contended word gets a `futex_pi_state_t` (Linux
