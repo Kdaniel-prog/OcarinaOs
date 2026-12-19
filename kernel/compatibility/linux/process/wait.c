@@ -162,7 +162,7 @@ void linux_wait_queue_destroy(linux_wait_queue_t *queue) {
     if (queue->deferred_events) deferred_unlink(queue);
     queue->deferred_events = 0;
     spinlock_release_restore(&deferred_lock, flags);
-    wait_queue_wait(&deferred_done, deferred_wake_finished, queue);
+    if (!deferred_wake_finished(queue)) wait_queue_wait(&deferred_done, deferred_wake_finished, queue);
 }
 
 static linux_wait_queue_t *deferred_take(int *events) {

@@ -42,6 +42,7 @@ typedef struct posix_waiter {
 /* Guards the table, every context and the wait-for graph (docs/kernel/scheduler.md, "Lock order"); never held across a user copy. */
 static sleep_lock_t    lock_table_lock = SLEEP_LOCK_INITIALIZER;
 static lock_context_t *lock_table[LOCK_TABLE_BUCKETS];
+static uint32_t        context_count;   /* atomic: a last close skips the table lock while no file has locks */
 static posix_waiter_t *posix_waiters;
 
 /* Pipes and sockets have no vnode: the object both ends share stands in for the inode. */
@@ -70,6 +71,7 @@ static lock_context_t *context_find_or_create(const void *inode) {
     lock_context_t **bucket = bucket_of(inode);
     context->next = *bucket;
     *bucket = context;
+    __atomic_add_fetch(&context_count, 1, __ATOMIC_RELEASE);
     return context;
 }
 
@@ -79,6 +81,7 @@ static void context_release_if_unused(lock_context_t *context) {
     while (*link != context) link = &(*link)->next;
     *link = context->next;
     kfree(context);
+    __atomic_sub_fetch(&context_count, 1, __ATOMIC_RELEASE);
 }
 
 static void context_wake(lock_context_t *context) {
@@ -430,7 +433,9 @@ void file_lock_release_process_locks(open_file_t *file, fd_table_t *table) {
     sleep_lock_release(&lock_table_lock);
 }
 
+/* A file's own locks were placed while it was referenced, so they happen before its last release reads the count. */
 void file_lock_release_description_locks(open_file_t *file) {
+    if (!__atomic_load_n(&context_count, __ATOMIC_ACQUIRE)) return;
     sleep_lock_acquire(&lock_table_lock);
     lock_context_t *context = context_find(inode_of(file));
     int removed = context && remove_owner_locks(&context->range_locks, file);
