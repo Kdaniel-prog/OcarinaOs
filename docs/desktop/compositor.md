@@ -38,7 +38,9 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   are tested against the last frame's regions (at most 128, scanned from the top) and only a change of the hovered
   region redraws. A press and release on the same region activates it. Tab and Shift+Tab move the keyboard focus
   over focusable regions, Enter and Space activate the focused one, the focus ring shows only after keyboard use (like
-  Windows). Typed text goes to a focused text field; other keys go to the application's `key` handler. The wheel moves
+  Windows). When a page puts the first focus (`first_focus`) on its chosen item, such as the chosen keyboard layout,
+  that item takes Space but leaves Enter to the page's `key` handler (Next in setup) until Tab or a click moves the
+  focus, as Enter on a chosen list item or radio button presses the default button in Windows. Typed text goes to a focused text field; other keys go to the application's `key` handler. The wheel moves
   the offset of the scrollable region under the pointer, and so does a press that moves 10 px up or down inside it (a
   finger on a touch screen): it scrolls and presses nothing. Keys repeat from a timerfd at the compositor's rate.
   Regions recorded while a clip is set are cut to it, so a row scrolled half out of a list takes clicks only where it

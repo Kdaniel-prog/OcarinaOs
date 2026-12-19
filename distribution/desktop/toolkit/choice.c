@@ -169,8 +169,8 @@ uint32_t toolkit_card(toolkit_canvas_t *canvas, const toolkit_card_t *card) {
     int disabled = (card->flags & TOOLKIT_CARD_DISABLED) != 0, grouped = card->style == TOOLKIT_CARD_CHOICE ? card->group : 0;
     toolkit_next_t next = toolkit_next_take(canvas);
     if (next.role == TOOLKIT_ROLE_NONE) next.role = grouped ? TOOLKIT_ROLE_RADIO : TOOLKIT_ROLE_BUTTON;
-    uint32_t state = (card->flags & TOOLKIT_CARD_STATIC) ? 0 : toolkit_region_with(canvas, &(toolkit_region_t){ card->area, region_flags(disabled, grouped && card->chosen), NULL, grouped },
-                                         &next, card->chosen && !grouped ? "selected" : NULL);
+    uint32_t state = (card->flags & TOOLKIT_CARD_STATIC) ? 0 : toolkit_region_with(canvas, &(toolkit_region_t){ card->area, region_flags(disabled, card->chosen), NULL, grouped },
+                                         &next, NULL);
     float radius = card->radius > 0 ? card->radius : CARD_RADIUS;
     if (card->chosen && !disabled) card_chosen(canvas, card, radius, state);
     else {

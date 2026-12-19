@@ -98,6 +98,7 @@ typedef struct {
     float drag_start_y, drag_last_y;
     int   pending_step;                         /* arrow key for the focused adjustable region */
     int   first_focus_open;                     /* toolkit_focus_reset ran and no region took the focus yet */
+    int   focus_initial;                        /* first_focus put the focus on the chosen item, no Tab or click since: Enter is the page's */
     int   focus_moved;                          /* the keyboard moved the focus: read it and scroll it into view */
     int   read_after_activation;                /* Enter or Space changed the focused widget: read its new state */
     int   moved_area_frames;                    /* frames left in which toolkit_focus_moved_area offers moved_area */

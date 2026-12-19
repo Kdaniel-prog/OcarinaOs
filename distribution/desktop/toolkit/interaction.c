@@ -132,10 +132,13 @@ uint32_t toolkit_region_with(toolkit_canvas_t *canvas, const toolkit_region_t *r
     interaction->regions[index] = (toolkit_recorded_region_t){ area, region->flags, region->scroll_offset != NULL, region->group };
     interaction->recording_count++;
     if (region->flags & TOOLKIT_REGION_DISABLED) return 0;
-    if (next->first_focus && interaction->first_focus_open && interaction->focused == TOOLKIT_NO_REGION) interaction->focused = index;
+    if (next->first_focus && interaction->first_focus_open && interaction->focused == TOOLKIT_NO_REGION) {
+        interaction->focused = index;
+        interaction->focus_initial = (region->flags & TOOLKIT_REGION_CHECKED) != 0;
+    }
     if (interaction->focus_requested && (region->flags & TOOLKIT_REGION_FOCUSABLE)) {
         interaction->focused = index;
-        interaction->focus_requested = 0;
+        interaction->focus_requested = interaction->focus_initial = 0;
     }
     if (index == interaction->focused) focused_region_recorded(interaction, region, next, spoken_state);
     uint32_t state = 0;
@@ -160,7 +163,7 @@ void toolkit_focus_reset(toolkit_canvas_t *canvas) {
     toolkit_interaction_t *interaction = &canvas->window->interaction;
     interaction->focused = interaction->pressed = interaction->activated = TOOLKIT_NO_REGION;
     interaction->first_focus_open = 1;
-    interaction->focus_moved = interaction->moved_area_frames = 0;
+    interaction->focus_moved = interaction->moved_area_frames = interaction->focus_initial = 0;
     toolkit_dropdown_close(canvas->window);
 }
 
@@ -251,7 +254,7 @@ void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed) {
     interaction->drag_start_y = window->input.pointer_y;
     if (pressed) {
         interaction->pressed = hovered;
-        interaction->focus_visible = 0;
+        interaction->focus_visible = interaction->focus_initial = 0;
         if (hovered != TOOLKIT_NO_REGION && (interaction->regions[hovered].flags & TOOLKIT_REGION_FOCUSABLE))
             interaction->focused = hovered;
     } else {
@@ -306,7 +309,11 @@ static void focus_move(toolkit_interaction_t *interaction, int step) {
     uint32_t groups = groups_with_choice(interaction);
     for (int tried = 0; tried < count; tried++) {
         index = (index + step + count) % count;
-        if (tab_stop(&interaction->regions[index], groups)) { interaction->focused = index; interaction->focus_moved = 1; return; }
+        if (!tab_stop(&interaction->regions[index], groups)) continue;
+        interaction->focused = index;
+        interaction->focus_moved = 1;
+        interaction->focus_initial = 0;
+        return;
     }
 }
 
@@ -359,6 +366,7 @@ static int default_key(toolkit_interaction_t *interaction, const toolkit_key_t *
         return 1;
     case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_space:
         if (interaction->focused == TOOLKIT_NO_REGION || focused_takes_text(interaction)) return 0;
+        if (interaction->focus_initial && key->keysym != XKB_KEY_space) return 0;   /* Enter stays the page's default button */
         interaction->activated = interaction->focused;
         interaction->read_after_activation = 1;
         return 1;

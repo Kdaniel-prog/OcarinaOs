@@ -308,7 +308,7 @@ void toolkit_draw_wallpaper(toolkit_canvas_t *canvas, const toolkit_rectangle_t 
 enum {
     TOOLKIT_REGION_FOCUSABLE  = 1u << 0,   /* Tab reaches it; Enter and Space activate it */
     TOOLKIT_REGION_TEXT_INPUT = 1u << 1,   /* typed text goes to it while focused */
-    TOOLKIT_REGION_CHECKED    = 1u << 2,   /* the chosen member of its group: Tab stops only here */
+    TOOLKIT_REGION_CHECKED    = 1u << 2,   /* chosen (read as "selected"); in a group Tab stops only here */
     TOOLKIT_REGION_DISABLED   = 1u << 3,   /* shown but inert: never hovered, pressed, focused or activated */
     TOOLKIT_REGION_ADJUSTABLE = 1u << 4,   /* Left and Right (Up and Down) step its value while focused */
     TOOLKIT_REGION_MENU_ITEM  = 1u << 5,   /* in a group: the arrow keys move the focus to it without choosing it */
@@ -342,7 +342,7 @@ typedef enum {
 /* Options for the next widget or region drawn; they apply to it alone (immediate mode, docs/desktop/compositor.md#read-aloud). */
 typedef struct {
     const char    *name;                   /* read aloud when the keyboard focus reaches it, then the role and the state ("On") */
-    int            first_focus;            /* takes the focus when nothing has it after toolkit_focus_reset */
+    int            first_focus;            /* takes the focus when nothing has it after toolkit_focus_reset; on a chosen item Enter stays the page's (docs/desktop/compositor.md#toolkit) */
     toolkit_role_t role;
 } toolkit_next_t;
 

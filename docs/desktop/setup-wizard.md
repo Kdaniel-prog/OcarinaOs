@@ -39,6 +39,8 @@ requested during a frame (`wizard->requested_step`) and applied before the next 
 
 Keys: the page's `key` hook sees every key the toolkit did not use first; then Enter is Next (when allowed) and
 Ctrl+Alt+R reads the page aloud. A text field does not take Enter, so typing a name and pressing Enter goes on.
+Nor does the chosen item a page focuses first (the chosen keyboard layout) until Tab or a click moves the
+focus, so Enter on the Keyboard page just opened is Next ([compositor.md](compositor.md#toolkit)).
 
 ### Footer styles
 `setup_page_t.footer`: `SETUP_FOOTER_BACK_NEXT` (the default), `SETUP_FOOTER_INSTALL` (Summary: "Install" opens the
