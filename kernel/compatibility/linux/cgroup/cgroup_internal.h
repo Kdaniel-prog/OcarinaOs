@@ -153,9 +153,6 @@ extern const cgroup_controller_t *const cgroup_controllers[CGROUP_CONTROLLER_COU
 extern const cgroup_file_t cgroup_core_files[];
 extern const uint32_t      cgroup_core_file_count;
 cgroup_t *cgroup_root(void);
-/* The cgroup lock (docs/kernel/scheduler.md, "Cgroup lock"): the hierarchy, membership, counts, references and freezer. */
-void      cgroup_lock_acquire(void);
-void      cgroup_lock_release(void);
 void      cgroup_get(cgroup_t *cgroup);
 void      cgroup_put(cgroup_t *cgroup);
 cgroup_t *cgroup_child_find(cgroup_t *parent, const char *name);

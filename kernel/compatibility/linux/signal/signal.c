@@ -634,10 +634,9 @@ static int exception_signal(uint64_t vector, int32_t *code) {
     }
 }
 
-static page_fault_t page_fault_of(const trap_frame_t *frame, uint64_t address, int no_wait) {
+static page_fault_t page_fault_of(const trap_frame_t *frame, uint64_t address) {
     return (page_fault_t){ .address = address, .write = (frame->error_code & PAGE_FAULT_WRITE) != 0,
-                           .instruction_fetch = (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0,
-                           .no_wait = (uint8_t)no_wait };
+                           .instruction_fetch = (frame->error_code & PAGE_FAULT_INSTRUCTION) != 0 };
 }
 
 /* A kernel-mode page fault on user memory: demand paging or copy-on-write for the user-copy helpers. Anything else
@@ -648,35 +647,42 @@ static int kernel_fault_allowed(const linux_thread_t *thread, const trap_frame_t
     return !user_access_smap_enabled || (frame->rflags & RFLAGS_ALIGNMENT_CHECK) != 0;   /* SMAP: only inside the helpers */
 }
 
-/* The shared path first; else the kernel lock, which a lock-free system call does not hold yet. With interrupts off
-   the fault must not sleep, so without the kernel lock it fails like Linux's pagefault_disable (docs/kernel/memory.md). */
+/* A page fault of thread's own space, without the kernel lock; it may sleep. 0 or the SEGV_* code. */
+static int fault_resolve(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
+    address_space_t *space = thread->process->address_space;
+    if (!space || address >= USER_SPACE_END) return SEGV_MAPERR;
+    uint64_t swap_ins = __atomic_load_n(&space->swap_in_count, __ATOMIC_RELAXED);
+    page_fault_t fault = page_fault_of(frame, address);
+    int result = address_space_handle_fault(space, &fault);
+    if (result == 0) accounting_fault(thread, __atomic_load_n(&space->swap_in_count, __ATOMIC_RELAXED) - swap_ins);
+    return result;
+}
+
+/* With interrupts off the fault must not sleep, so only what needs no wait is resolved, like Linux's pagefault_disable
+   (futex reads under a bucket lock); see docs/kernel/memory.md. */
 static int kernel_fault_on_user_memory(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
     int interrupts_on = (frame->rflags & RFLAGS_INTERRUPT_ENABLE) != 0;
     if (interrupts_on) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);
     if (!kernel_fault_allowed(thread, frame, address)) return 0;
-    int take_lock = !kernel_lock_held();
-    if (take_lock && !interrupts_on) return 0;   /* Linux pagefault_disable: futex reads under a bucket lock */
-    address_space_t *space = thread->process->address_space;
-    page_fault_t fault = page_fault_of(frame, address, !interrupts_on);
-    if (address_space_fault_shared(space, &fault)) {
-        accounting_fault(thread, 0);
-        return 1;
-    }
-    if (take_lock) kernel_lock_acquire();
-    uint64_t swap_ins = space->swap_in_count;
-    int resolved = address_space_handle_fault(space, &fault) == 0;
-    if (resolved) accounting_fault(thread, space->swap_in_count - swap_ins);
-    if (take_lock) kernel_lock_release_all();
-    return resolved;
+    if (interrupts_on) return fault_resolve(thread, frame, address) == 0;
+    page_fault_t fault = page_fault_of(frame, address);
+    if (!address_space_fault_without_waiting(thread->process->address_space, &fault)) return 0;
+    accounting_fault(thread, 0);
+    return 1;
 }
 
-/* Most user page faults (anonymous memory, copy-on-write) end here, with no kernel lock and other CPUs faulting at once. */
-static int user_fault_shared(linux_thread_t *thread, const trap_frame_t *frame, uint64_t address) {
-    address_space_t *space = thread->process->address_space;
-    page_fault_t fault = page_fault_of(frame, address, 0);
-    if (!space || address >= USER_SPACE_END || !address_space_fault_shared(space, &fault)) return 0;
-    accounting_fault(thread, 0);
-    accounting_user_return(thread);
+/* User page faults run without the kernel lock on every CPU at once; the return path runs only when work waits. */
+static int user_page_fault(linux_thread_t *thread, trap_frame_t *frame, uint64_t address) {
+    int result = fault_resolve(thread, frame, address);
+    if (result == 0 && !linux_return_work_pending(thread, frame)) {
+        accounting_user_return(thread);
+        return 1;
+    }
+    if (result != 0 && !signal_fatal_pending(thread)) {   /* the OOM killer's victim dies by SIGKILL, not by the failed fault */
+        signal_information_t information = { .code = result, .address = address };
+        signal_force(thread, SIGSEGV, &information);
+    }
+    linux_return_to_user(frame);
     return 1;
 }
 
@@ -685,50 +691,27 @@ static int handle_exception(trap_frame_t *frame, uint64_t fault_address) {
     // NT and Mach have no signals or exception ports: exception_dispatch ends their process (SEC-4).
     if (!thread) return 0;
     if (!TRAP_FRAME_USER_MODE(frame)) return kernel_fault_on_user_memory(thread, frame, fault_address);
-    signal_information_t information = { 0 };
-    int signal;
-    if (frame->vector == EXCEPTION_PAGE_FAULT) {
-        linux_process_t *process = thread->process;
-        uint64_t swap_ins = process->address_space ? process->address_space->swap_in_count : 0;
-        page_fault_t fault = page_fault_of(frame, fault_address, 0);
-        int result = process->address_space && fault_address < USER_SPACE_END
-            ? address_space_handle_fault(process->address_space, &fault) : SEGV_MAPERR;
-        if (result == 0) {
-            accounting_fault(thread, process->address_space->swap_in_count - swap_ins);
-            accounting_user_return(thread);
-            return 1;
-        }
-        if (signal_fatal_pending(thread)) {   /* the OOM killer's victim: die by SIGKILL, not by the failed fault */
-            linux_return_to_user(frame);
-            return 1;
-        }
-        signal = SIGSEGV;
-        information.code = result;
-        information.address = fault_address;
-    } else {
-        if (frame->vector == EXCEPTION_GENERAL_PROTECTION && umip_emulate(frame)) {
-            linux_return_to_user(frame);
-            return 1;
-        }
-        signal = exception_signal(frame->vector, &information.code);
-        information.address = frame->rip;
-        if (frame->vector == EXCEPTION_GENERAL_PROTECTION) information.address = 0;
+    if (frame->vector == EXCEPTION_GENERAL_PROTECTION && umip_emulate(frame)) {
+        linux_return_to_user(frame);
+        return 1;
     }
+    signal_information_t information = { 0 };
+    int signal = exception_signal(frame->vector, &information.code);
+    information.address = frame->vector == EXCEPTION_GENERAL_PROTECTION ? 0 : frame->rip;
     signal_force(thread, signal, &information);
     linux_return_to_user(frame);
     return 1;
 }
 
-/* A user-mode exception is kernel time of its thread from here to the return; only a page fault the shared path
-   cannot resolve takes the kernel lock (docs/kernel/scheduler.md, "Removing the kernel lock"). */
+/* A user-mode exception is kernel time of its thread from here to the return; none takes the kernel lock
+   (docs/kernel/scheduler.md, "Removing the kernel lock"). */
 static int linux_exception_hook(trap_frame_t *frame, uint64_t fault_address) {
     linux_thread_t *thread = linux_current_thread();
     int user_mode = TRAP_FRAME_USER_MODE(frame);
     if (thread && user_mode) accounting_kernel_enter(thread);
     if (user_mode) interrupts_restore(RFLAGS_INTERRUPT_ENABLE);   /* user mode runs with interrupts on; TLB shootdowns need them */
     if (user_mode && frame->vector == EXCEPTION_PAGE_FAULT) {
-        if (thread && user_fault_shared(thread, frame, fault_address)) return 1;
-        kernel_lock_acquire();
+        if (thread) return user_page_fault(thread, frame, fault_address);
     }
     return handle_exception(frame, fault_address);
 }

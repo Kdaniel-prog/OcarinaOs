@@ -264,6 +264,7 @@ scheduler_checks=(
     "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
     "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
     "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
+    "OCARINA-SCHED-RECLAIM-RACES-OK|reclaim and file, swap and low-memory faults without the kernel lock: 4 threads fault anonymous, ext4 file and mlock'ed pages in a cgroup at memory.max 4 MiB while reclaim swaps them out, msync meanwhile; data intact, no OOM kill"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"

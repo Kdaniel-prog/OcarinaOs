@@ -22,7 +22,7 @@ static const char *const event_names[MEMORY_EVENT_COUNT] = { "low", "high", "max
 
 static id_table_t   owners = ID_TABLE_INITIALIZER(1);   /* owner id -> cgroup, for the frames and swap slots charged to it */
 static spinlock_t   owners_lock = SPINLOCK_INITIALIZER;
-static cgroup_t    *dying_list;                         /* removed cgroups that still have charges; touched under the kernel lock */
+static cgroup_t    *dying_list;                         /* removed cgroups that still have charges; under the cgroup lock */
 static uint32_t     protected_cgroups;                  /* cgroups with memory.min or memory.low set */
 static wait_queue_t throttle_wait = WAIT_QUEUE_INITIALIZER;
 

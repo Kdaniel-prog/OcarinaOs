@@ -7,6 +7,11 @@ struct linux_thread;
 struct cgroup;
 struct thread;
 
+/* The cgroup lock (docs/kernel/scheduler.md, "Cgroup lock"): the hierarchy, membership, counts, references, freezer
+   and process->cgroup. Recursive; ranks after the address-space, VFS and volume locks and before the process lock. */
+void cgroup_lock_acquire(void);
+void cgroup_lock_release(void);
+
 /* Builds the root cgroup and mounts it at /sys/fs/cgroup. */
 void cgroup_initialize(void);
 

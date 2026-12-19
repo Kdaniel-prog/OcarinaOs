@@ -8,7 +8,6 @@
 #include "compatibility/linux/process/credentials/user_counts.h"
 #include "hal/platform/serial.h"
 #include "sched/sched.h"
-#include "sched/kernel_lock.h"
 #include "vfs/vfs_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "mm/heap/heap.h"
@@ -186,10 +185,19 @@ static int process_may_lock_memory(linux_process_t *process) {
     return !credentials || credentials_capable(credentials, CAP_IPC_LOCK);
 }
 
-/* The limits and credentials are read under the process lock; faults read the space's copy under the space lock. */
+address_space_t *linux_process_address_space_hold(linux_process_t *process) {
+    process_lock_acquire();
+    address_space_t *space = process->zombie ? NULL : process->address_space;
+    if (space) address_space_retain(space);
+    process_lock_release();
+    return space;
+}
+
+/* The limits and credentials are read under the process lock; faults read the space's copy under the space lock. The
+   space is held by a reference, because another process's execve may replace it meanwhile (prlimit). */
 void linux_process_apply_memory_limits(linux_process_t *process) {
     process_lock_acquire();
-    address_space_t *space = process->address_space;
+    address_space_t *space = linux_process_address_space_hold(process);
     address_space_limits_t limits = {
         .stack = process->resource_limits[RLIMIT_STACK].rlim_cur,
         .data = process->resource_limits[RLIMIT_DATA].rlim_cur,
@@ -201,6 +209,7 @@ void linux_process_apply_memory_limits(linux_process_t *process) {
     address_space_exclusive_acquire(space);
     space->limits = limits;
     address_space_exclusive_release(space);
+    address_space_release(space);
 }
 
 /* Under the process lock: a sibling thread may call setsid, setpgid, prlimit or PR_SET_NAME meanwhile. */
@@ -229,9 +238,11 @@ linux_process_t *linux_process_create(linux_process_t *parent) {
         inherit_process_state(linux, parent);
         terminal_process_forked(linux, parent);
         linux->umask          = __atomic_load_n(&parent->umask, __ATOMIC_RELAXED);
+        vfs_lock_acquire();   /* chdir in a sibling thread swaps the cwd under it */
         string_copy(linux->current_directory, parent->current_directory, VFS_PATH_MAX);
         linux->working_directory = parent->working_directory;
         if (linux->working_directory) dentry_retain(linux->working_directory);
+        vfs_lock_release();
         string_copy(linux->executable_path, parent->executable_path, VFS_PATH_MAX);
     } else {
         linux->process_group  = linux_pid(linux);
@@ -528,7 +539,7 @@ void linux_thread_release_user_memory(linux_thread_t *thread, int thread_exits) 
     if (process->address_space) futex_release_robust_list(thread, (int32_t)thread->thread->tid);
     futex_release_pi_states(thread, thread_exits);
     if (!process->address_space) return;
-    if (!clear_child_tid || (process->live_threads <= 1 && process->address_space->reference_count <= 1)) return;
+    if (!clear_child_tid || (process->live_threads <= 1 && !address_space_shared_by_others(process->address_space))) return;
     if (put_user((int32_t)0, clear_child_tid) == 0) futex_wake_address(clear_child_tid, 1);
 }
 

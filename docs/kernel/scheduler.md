@@ -25,7 +25,7 @@ first step that the Linux, Windows and macOS personalities need, because their t
 address spaces, `kernel/compatibility/linux/process/wait.c`) have no locks of their own (the PMM, the heap's slab caches and the page cache
 have spinlocks).
 - Taken by `syscall_handle` for every Linux system call that is not lock-free (below; NT and Mach calls never take it),
-  by a page fault the address-space lock cannot resolve alone (docs/kernel/memory.md, "Address-space lock"), by
+  by
   io_uring task work on the way to user mode, and when a kernel thread starts (`sched_thread_start`; user threads,
   NT and Mach threads and those started by `kernel_thread_start_lock_free` set `starts_without_kernel_lock`).
 - Dropped at every return to ring 3 (`trap_return` → `scheduler_return_to_user`, `linux_enter_userspace`).
@@ -84,7 +84,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `memfd_create` | `fd_install_current`; the calls hold the timerfd by a reference, its spinlock guards the expiration fields and a settime lock orders the cancel and the re-arm of two `timerfd_settime` calls |
 | `select`, `pselect6` | like `poll`; the table size is read from a referenced table |
 | `epoll_ctl` | the target held by a reference, the instance's mutex, a spinlock for each file's list of interests, and the nesting lock for adding an epoll file (linux-abi.md, "epoll") |
-| `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup |
+| `mmap`, `munmap`, `mprotect`, `brk`, `mremap`, `madvise`, `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall`, `msync` | the address-space lock, exclusive (memory.md, "Address-space lock"); swap slots go through the swap lock; a driver's mmap operation takes the kernel lock in the descriptor lookup. `mlock` faults pages in like a page fault, `msync` writes back under the file's own lock (memory.md, "Reclaim") |
 | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `arch_prctl`, `set_tid_address`, `getpgrp`, `umask`, `getrandom` | none: the calling thread's own credentials, FS and GS base and clear-tid address; `umask` is an atomic exchange; the random generator has its pool lock |
 | `pipe`, `pipe2`, `eventfd`, `eventfd2`, `epoll_create`, `epoll_create1` | the new file is installed with `fd_install_current`, which holds the descriptor table by a reference (`OCARINA-SCHED-CREATE-SCALING`) |
 | `rt_sigprocmask`, `rt_sigpending`, `sigaltstack`, `rt_sigreturn`, `rt_sigsuspend`, `pause` | none: only the thread writes its own mask and alternate stack; senders read the mask atomically. A process-wide signal the thread starts to block while it is pending is handed to another thread under the process lock (Linux `retarget_shared_pending`) |
@@ -95,23 +95,23 @@ read is an emulated device access that takes QEMU's own global lock.
 | `syslog` | the syslog lock (a sleeping lock for the syslog readers and line buffers, ranked before the address-space lock); a blocking read waits outside it |
 | `reboot`, `kexec_load` | the shutdown claims itself atomically and each step locks for itself (network lock, VFS lock, block bounce-buffer lock, hot-plug lock); `kexec_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` share Linux's `kexec_trylock` (`kexec_busy`), so the image cannot change once a kexec reboot has started |
 | `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
-| `clone`, `clone3`, `fork`, `vfork` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) takes the kernel lock only for its copy (`child_process_create_locked`: the address-space copy allocates with reclaim, `chdir` changes the cwd under it) and for a failed child's teardown; `CLONE_CHILD_SETTID` writes into the child's space under it. Inherited groups, limits and the terminal are read under the process lock, and `CLONE_PARENT`'s parent link in the hold that publishes the child |
+| `clone`, `clone3`, `fork`, `vfork` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) is copied without the kernel lock: the address-space copy holds the parent's space exclusively and may reclaim (stage 8), the cwd is copied under the VFS lock that `chdir` changes it under, and a failed child's teardown drops atomic references. `CLONE_CHILD_SETTID` writes into the child's space under that space's lock. Inherited groups, limits and the terminal are read under the process lock, and `CLONE_PARENT`'s parent link in the hold that publishes the child |
 | `exit`, `exit_group` | the process lock counts live threads, kills the others, reparents, marks the zombie and notifies the parent; the terminal lock hangs up a session leader's terminal ("Terminal locks"); the cgroup lock moves the zombie. File teardown takes the kernel lock in `fd_table_release`, io_uring cancellation in `io_uring_task_cancel` (only for a process that submitted), and the PI lock hands on the priority-inheritance futexes an exiting thread holds |
 | `wait4`, `waitid` | the process lock for the search, the report and its consumption (a collected zombie is claimed with `reap_pending` and is collectable only once `exit_notified` is set); the reap runs after it (process-management.md) |
 | `getppid`, `getpgid`, `getsid`, `setpgid`, `setsid`, `prctl`, `getrusage`, `times` | the process lock for the parent link, groups and sessions (`setsid` drops the controlling terminal in the same hold), the subreaper flag, the command name, the thread list and the reaped-children totals; every `prctl` option changes only the caller's own state |
 | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`, `capget`, `capset` | the calling thread's own credentials, swapped under the process lock; `capget` of another thread reads them under it; the memory limits are computed under the process lock and stored under the space's exclusive lock |
-| `getrlimit`, `setrlimit`, `prlimit64` | the process lock for the lookup, the permission check and the limits; the target is held by a reference; another process's address space is updated under the kernel lock, which its `execve` holds |
+| `getrlimit`, `setrlimit`, `prlimit64` | the process lock for the lookup, the permission check and the limits; the target is held by a reference; another process's address space is held by a reference while its limits change, since that process's `execve` may replace it |
 
 Rules for a lock-free call:
 - **Return path:** `linux_return_work_pending` reads, without the lock, whether a signal, a stop, a freeze, io_uring
   work, a CPU-time limit or a bad register state waits; only then it runs the normal return path, which takes no
   kernel lock either: delivery, group stops and exits use the process lock, the freezer the cgroup lock, and only
   io_uring task work still takes the kernel lock. A signal sent just after that check is delivered at the next kernel
-  entry, as for a thread in user mode. User-mode exceptions and interrupt returns run the same path without the
-  kernel lock; only a page fault the shared path cannot resolve takes it (stage 8).
-- **Faults on user memory:** a fault in `copy_to_user` tries the address-space lock alone first; a file, swap or
-  low-memory fault takes the kernel lock for itself (`kernel_fault_on_user_memory`). With interrupts off and no kernel
-  lock the fault fails with `-EFAULT`, like Linux's `pagefault_disable`.
+  entry, as for a thread in user mode. User-mode exceptions, page faults and interrupt returns run the same path without
+  the kernel lock.
+- **Faults on user memory:** a fault in `copy_to_user` runs like a user page fault, without the kernel lock
+  (`kernel_fault_on_user_memory`). With interrupts off it only resolves what needs no sleep and otherwise fails with
+  `-EFAULT`, like Linux's `pagefault_disable`.
 - **Slow cases:** a call may take the kernel lock for a rare case; the return path drops it.
 - **Restarts:** a lock-free call that returns `-EINTR`, `-ERESTARTSYS` or `-ERESTARTNOINTR` always takes the normal
   return path, which restarts it or delivers the signal.
@@ -254,8 +254,17 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    operations set `release_lock_free` ("Files without the kernel lock"; `CREATE-SCALING`) (`OCARINA-SCHED-FILE-CALL-RACES`).
 7. Device files: DRM and fbdev, ALSA, evdev, USB, block device files, Bluetooth sockets and netlink (the Wi-Fi shim).
    Each driver gets its own lock and its files become `lock_free`. Done: evdev.
-8. Memory reclaim: the reclaim thread and direct reclaim under their own lock, the rest of the page cache, the locked
-   fault path (file pages, swap-in, low memory), `mlock` and `msync`, the OOM killer.
+8. ✅ Memory reclaim (memory.md, "Reclaim"): the reclaim thread starts without the kernel lock (`kernel_thread_start_lock_free`), and it and direct reclaim walk
+   the processes under the process lock (the cgroup lock first for a cgroup's reclaim), holding each address space by
+   an atomic reference while they scan it; execve and exit swap `process->address_space` under the process lock. Page
+   faults no longer take the kernel lock: file pages, swap-in and low memory sleep under the shared space lock, a
+   file read takes its filesystem's own lock (or the kernel lock for a disk filesystem that is not `lock_free`), and
+   page-cache write-back does the same. `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2` and `msync` are
+   lock-free. The OOM killer chooses and kills under the cgroup and process locks. `OCARINA-SCHED-RECLAIM-RACES` runs
+   2 threads through 4 MiB of anonymous memory each in a cgroup at `memory.max` 4 MiB, so reclaim swaps their pages to
+   zram while they fault them back, a third compares an ext4 file mapping with the file while dropping its pages, and a
+   fourth mlocks, msyncs and munlocks; every page must keep its data and nothing may be OOM-killed. Left: the
+   `memory.*` limit writes keep the kernel lock of their cgroupfs operation, and `swapoff` stays a locked call.
 9. ✅ Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
    (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
    `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
@@ -272,10 +281,10 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     `setpgid`, `setsid`, `getsid`, `getrusage` and `times` (table above, `OCARINA-SCHED-PROCESS-RACES`); io_uring
     cancellation at exit takes the kernel lock for itself (`OCARINA-SCHED-IOURING-EXIT-RACES`). Left, still under the
     kernel lock:
-    - `execve` and `execveat`: the path walk and ELF reads go through filesystems that are not all `lock_free`, the new
-      address space is filled with reclaiming allocations (stage 8), and the image swap (files, signal handlers, the
-      command name) is read under the kernel lock by `/proc` and `prlimit`;
-    - the address-space copy of a new process, for the same reclaim reason;
+    - `execve` and `execveat`: the image swap (files, signal handlers, the command name) is read under the kernel lock
+      by `/proc`, and `exec_in_progress` is tested and set under it. The new address space is built without the kernel
+      lock (`exec_build_without_kernel_lock`, stage 8): it is private to the call and file reads take their
+      filesystem's own lock;
     - io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`, the ring files and task work): its operations
       call files that are not all `lock_free`, so a ring lock would rank after the kernel lock they take; per-ring
       locks follow once the device files are converted, and then the `needs_kernel_lock` wait entries go away;
@@ -283,8 +292,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
     (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it, as do
     the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). Left: the
-    services thread's reaper and sound work (process teardown, stage 10; the card list, stage 7), reclaim (stage 8)
-    and the driver threads of stage 7.
+    services thread's reaper and sound work (process teardown, stage 10; the card list, stage 7) and the driver threads
+    of stage 7. The reclaim thread starts lock-free (stage 8).
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
     tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
@@ -515,7 +524,11 @@ Take locks in this order; never the reverse.
    **terminal locks** (one terminal at a time, "Terminal locks"), the **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the **block bounce-buffer lock** (all sleeping, thread context only). The **file-lock table lock**
    (linux-abi.md, "File locks") and each timerfd's **settime lock** are sleeping leaves: only spinlocks and the timer
    queue are taken under them. Sleeping drops the kernel lock but keeps the others, so a page fault
-   that takes only an address-space lock never waits for the kernel lock while it holds one. NT and Mach calls add no
+   that takes only an address-space lock never waits for the kernel lock while it holds one, and a file page fault
+   may take the kernel lock for a filesystem that is not `lock_free` while it holds its space lock. Reclaim adds no
+   lock: an allocation may reclaim under an address-space, VFS or volume lock, and reclaim then takes the cgroup lock
+   (a cgroup's reclaim, the OOM killer), the process lock (the process walk), only try-locks address spaces and drops
+   both before it scans or frees one (memory.md, "Reclaim"). NT and Mach calls add no
    lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
    "Locking").
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash,
@@ -574,6 +587,3 @@ On resume the bootstrap CPU's clock is re-based (`system_timer_resume`) before a
   dropped while a PCM call waits for a period), and each HDA controller one for its verbs (innermost, taken inside the
   card lock) ([drivers/audio.md](../drivers/audio.md)).
 - Serial output from several CPUs can interleave (interrupt and exception paths print without the kernel lock).
-- An address space's reference count is not atomic yet, so every drop must hold the kernel lock: the last thread's
-  release drops it on the services thread, and `linux_process_destroy` finds a space only for a child that never ran,
-  which `fork`'s failure path frees under the kernel lock. Making it atomic belongs to stage 8 (reclaim retains spaces).

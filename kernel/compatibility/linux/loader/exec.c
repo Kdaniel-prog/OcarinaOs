@@ -6,6 +6,7 @@
 #include "elf_loader.h"
 #include "hal/cpu/gdt.h"
 #include "sched/sched.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
 #include "mm/physical/pmm.h"
 #include <stddef.h>
@@ -275,6 +276,16 @@ static int exec_build(exec_plan_t *plan, vnode_t *file, const char *const *envp)
     return plan->stack_pointer < 0 ? (int)plan->stack_pointer : 0;
 }
 
+/* The new space is private to this call and file reads take their filesystem's own lock, so the build may run on
+   every CPU at once; dropping the kernel lock here is no different from the build's own sleeps on disk I/O. */
+static int exec_build_without_kernel_lock(exec_plan_t *plan, vnode_t *file, const char *const *envp) {
+    int held = kernel_lock_held();
+    if (held) kernel_lock_release();
+    int result = exec_build(plan, file, envp);
+    if (held) kernel_lock_acquire();
+    return result;
+}
+
 static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_pointer) {
     memory_set(frame, 0, sizeof(*frame));
     frame->rip    = entry;
@@ -344,7 +355,7 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
                                           &plan.credentials);
     plan.execution_domain = process->execution_domain &
                             (plan.credentials.clear_personality ? ~(uint32_t)PER_CLEAR_ON_SETID : ~0U);
-    if (result == 0) result = exec_build(&plan, file, envp);
+    if (result == 0) result = exec_build_without_kernel_lock(&plan, file, envp);
     vnode_release(file);
     if (result == 0 && is_current) result = stop_other_threads(process);
     if (result < 0) return exec_fail(&plan, result);

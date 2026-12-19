@@ -28,8 +28,8 @@ int64_t reclaim_swappiness = 60;
 
 static uint64_t     watermark_minimum, watermark_low, watermark_high;
 static wait_queue_t reclaim_wait = WAIT_QUEUE_INITIALIZER;
-static volatile int reclaim_requested;
-static volatile int reclaim_failures;           /* futile passes in a row; the thread gives up until direct reclaim works */
+static int          reclaim_requested;          /* atomic, like the failure count: allocating threads set and clear them */
+static int          reclaim_failures;           /* futile passes in a row; the thread gives up until direct reclaim works */
 static void       (*address_space_scanner)(reclaim_scan_t *scan);
 static int        (*out_of_memory_handler)(void);
 
@@ -102,23 +102,25 @@ uint64_t reclaim_group(void *group, uint64_t target) {
 
 static int reclaim_needed(void *context) {
     (void)context;
-    return reclaim_requested && pmm_free_pages() < watermark_high;
+    return __atomic_load_n(&reclaim_requested, __ATOMIC_ACQUIRE) && pmm_free_pages() < watermark_high;
 }
 
-/* Sleeps until an allocation finds free memory below low, then reclaims up to high (Linux kswapd). */
+/* Sleeps until an allocation finds free memory below low, then reclaims up to high (Linux kswapd). Like direct reclaim
+   it runs without the kernel lock (docs/kernel/memory.md, "Reclaim"). */
 static void reclaim_thread(void) {
     for (;;) {
         wait_queue_wait(&reclaim_wait, reclaim_needed, NULL);
         uint64_t freed = 0;
-        while (pmm_free_pages() < watermark_high && (freed = reclaim_batch())) reclaim_failures = 0;
-        if (!freed && pmm_free_pages() < watermark_high) reclaim_failures++;
-        reclaim_requested = 0;
+        while (pmm_free_pages() < watermark_high && (freed = reclaim_batch()))
+            __atomic_store_n(&reclaim_failures, 0, __ATOMIC_RELAXED);
+        if (!freed && pmm_free_pages() < watermark_high) __atomic_add_fetch(&reclaim_failures, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&reclaim_requested, 0, __ATOMIC_RELEASE);
     }
 }
 
 static void reclaim_wake(void) {
-    if (reclaim_requested || reclaim_failures >= RECLAIM_FAILURES_MAXIMUM) return;
-    reclaim_requested = 1;
+    if (__atomic_load_n(&reclaim_failures, __ATOMIC_RELAXED) >= RECLAIM_FAILURES_MAXIMUM) return;
+    if (__atomic_exchange_n(&reclaim_requested, 1, __ATOMIC_ACQ_REL)) return;
     wait_queue_wake_all(&reclaim_wait);
 }
 
@@ -127,7 +129,7 @@ static uint64_t direct_reclaim(void) {
     pressure_stall_begin();
     uint64_t freed = reclaim_batch();
     pressure_stall_end();
-    if (freed) reclaim_failures = 0;
+    if (freed) __atomic_store_n(&reclaim_failures, 0, __ATOMIC_RELAXED);
     return freed;
 }
 
@@ -172,5 +174,5 @@ void reclaim_initialize(void) {
     serial_puts(" kB, high ");
     serial_put_decimal(watermark_high * KILOBYTES_PER_PAGE);
     serial_puts(" kB\n");
-    kernel_thread_start(reclaim_thread);
+    kernel_thread_start_lock_free(reclaim_thread);
 }

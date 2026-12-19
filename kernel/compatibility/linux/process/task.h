@@ -81,7 +81,7 @@ typedef struct linux_process {
     int                     unkillable;        /* init: signals with the default action are dropped (Linux SIGNAL_UNKILLABLE) */
     int                     executed;          /* called execve since fork: setpgid from the parent fails (Linux !PF_FORKNOEXEC) */
     uint32_t                exit_uid;          /* real UID of the last thread, for the parent's SIGCHLD and waitid */
-    address_space_t        *address_space;
+    address_space_t        *address_space;   /* replaced under the process lock (execve, exit) */
     fd_table_t             *files;
     spinlock_t              files_lock;        /* keeps files stable for lock-free descriptor lookups (unshare swaps it) */
     struct io_uring_task   *io_uring_task;     /* io_uring requests it submitted; NULL until the first */
@@ -157,6 +157,7 @@ typedef struct linux_thread {
     linux_wait_entry_t    wait_entry;              /* used while sleeping on a linux_wait_queue_t */
     futex_waiter_t        futex_waiter;            /* used while in FUTEX_WAIT and the PI futex calls */
     struct futex_pi_state *pi_states;              /* contended PI words this thread owns, handed over at exit */
+    address_space_t       *space_faulting;         /* a fault that may reclaim holds this space's lock; its reclaim scans it as is */
     int                   pi_states_closed;        /* handed over at exit: no new PI state names it as owner (Linux FUTEX_STATE_DEAD) */
 } linux_thread_t;
 
@@ -175,6 +176,8 @@ linux_thread_t  *linux_thread_find(int32_t tid);
 linux_process_t *linux_process_table(void);
 /* Processes created since boot, failed forks included. */
 uint64_t         linux_processes_created(void);
+/* The address space of a live process with a reference (address_space_release drops it), else NULL. Process lock. */
+address_space_t *linux_process_address_space_hold(linux_process_t *process);
 /* Hands the memory limits (RLIMIT_STACK, DATA, AS, MEMLOCK) of process to its address space. */
 void             linux_process_apply_memory_limits(linux_process_t *process);
 int32_t          linux_pid(const linux_process_t *process);
