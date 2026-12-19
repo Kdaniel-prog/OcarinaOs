@@ -56,6 +56,10 @@ typedef struct {
     uint8_t  multiple_transaction_translators;
 } xhci_device_location_t;
 
+/* Every xHCI call takes the xHCI lock; callbacks run under it. Recursive, and dropped while its holder sleeps (docs/drivers/usb.md "Locking"). */
+void xhci_lock_acquire(void);
+void xhci_lock_release(void);
+
 /* power: the USB core's suspend and resume for every controller. */
 int  xhci_initialize(const device_power_operations_t *power);
 /* The controller's PCI device and its USB bus number (1 for the first controller). */
@@ -100,11 +104,14 @@ int xhci_transfer_submit(xhci_controller_t *controller, uint8_t slot_id, uint8_t
                          uint64_t buffer_physical, uint32_t length, xhci_transfer_callback_t callback, void *context);
 int xhci_transfer_wait(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address,
                        uint64_t buffer_physical, uint32_t length);
+/* Ends a pending asynchronous transfer (its callback may still run once with a stop code): 0, or XHCI_TRANSFER_STUCK when the buffer is lost. */
+int xhci_transfer_cancel(const xhci_endpoint_reference_t *endpoint);
 /* Clears a halt after a failed asynchronous transfer; it waits, so never call it from a transfer callback. */
 int xhci_endpoint_recover(xhci_controller_t *controller, uint8_t slot_id, uint8_t endpoint_address);
 
 /* Waits for *flag to become non-zero while processing events; returns 0, or -1 after timeout_ticks (100 Hz). */
 int xhci_wait_for_flag(volatile int *flag, uint64_t timeout_ticks);
+/* Sleeps without the xHCI lock, then takes it back at the depth the caller held it. */
 void xhci_sleep_ticks(uint64_t ticks);
 /* USB thread: sleeps until an xHCI interrupt arrives or some waiter processed events. */
 void xhci_wait_for_work(void);

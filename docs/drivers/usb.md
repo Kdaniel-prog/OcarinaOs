@@ -1,13 +1,15 @@
 # USB and Bluetooth (phase H2)
 
 USB is how keyboards and mice reach modern PCs, many of which have no PS/2 port.
-The stack is an xHCI host controller driver, a small USB core, and class drivers for HID, hubs, mass storage and
-Bluetooth.
+The stack is an xHCI host controller driver, a small USB core, and class drivers for HID, hubs, mass storage,
+Bluetooth, audio ([audio.md](audio.md)) and video ([camera.md](camera.md)).
 
 | File | Role |
 |------|------|
 | `kernel/drivers/usb/host/xhci.c/h` | xHCI host controller: rings, slots, root ports, transfers |
 | `kernel/drivers/usb/usb.c/h` | USB core: enumeration, configuration, class driver dispatch, hotplug, the USB thread |
+| `kernel/drivers/usb/usb_descriptors.c` | descriptor walking for the core and class drivers: alternate settings, endpoints, SuperSpeed companions (untrusted input, fuzzed) |
+| `kernel/drivers/usb/stream/usb_stream.c/h` | isochronous streams (below); used by USB audio and UVC cameras |
 | `kernel/drivers/usb/hid/usb_hid.c/h` | HID: boot protocol keyboards and mice, report protocol devices (gamepads, tablets) |
 | `kernel/drivers/usb/hid/hid_report.c/h` | HID report descriptor parser and evdev mapping ([input.md](input.md)) |
 | `kernel/drivers/usb/usb_hub.c/h` | USB 2 and USB 3 hubs |
@@ -27,6 +29,33 @@ same queue with its timeout as the deadline. Transfer callbacks run from event p
 controller without any interrupt sets `polling_needed`, and then every waiter wakes once per tick instead.
 
 An idle bus causes no wakeups: a HID device that sends nothing completes no transfer, so the controller stays quiet.
+
+## Locking
+The xHCI driver does not rely on the kernel lock (KLOCK-1, [../kernel/scheduler.md](../kernel/scheduler.md)). One
+**xHCI lock** (`xhci_lock_acquire`, a recursive sleeping lock) guards every controller, slot, ring and endpoint: each
+public `xhci_*` call takes it, and event processing runs under it, so transfer and isochronous callbacks run under it
+too and may call `xhci_transfer_submit` and `usb_stream_start` (recursion). Every sleep inside the driver (command and
+transfer waits, port reset delays, `xhci_sleep_ticks`, the USB thread's idle wait) drops it at its depth and takes it
+back, like the kernel lock across `schedule()`, so state must be read again after a sleep (as the code already does
+for slots an unplug may free). The interrupt handler takes no lock; it only acknowledges and wakes `event_wait_queue`.
+
+Endpoint 0 of each device takes one request at a time under the device's `control_lock` (a sleeping lock taken
+before the xHCI lock); `usb_control_transfer` uses the shared control buffer under it, and
+`usb_control_transfer_buffer` the caller's own DMA buffer, so class drivers may send class requests from several
+threads (an ALSA ioctl and the USB thread). Lock order: a class driver's own lock (ALSA card lock, V4L2 device lock),
+then the device's control lock, then the xHCI lock. Callbacks never take a class driver's sleeping lock. A class driver
+that keeps an asynchronous transfer in flight ends it with `xhci_transfer_cancel` (UVC bulk cameras); its callback may
+still run once with a stop code meanwhile, and `XHCI_TRANSFER_STUCK` means the buffer must never be reused.
+
+The device tree (`devices[]`, hubs, ports, class driver binding and `disconnect`) belongs to the USB thread alone:
+enumeration, hub status changes, unplug and the class drivers' `poll` hooks all run there, so it needs no lock of its
+own. The one exception is resume from S3: the controller's power callback parks the USB thread first (`thread_pause`)
+and re-enumerates in the sleep thread while it stays parked ("System sleep"). `xhci_controller_suspend` and
+`xhci_controller_resume` take the xHCI lock like every other xHCI call; a reinitialized controller frees each slot
+with `DEVICE_GONE` to its endpoints, so an open isochronous stream ends as on unplug and issues no more commands. Fields a callback shares with the thread are read under the xHCI lock (HID's restart state in `hid_poll`). Files
+on a USB device hold their class driver's references (ALSA card, V4L2 device), so an unplug that races an open file
+only marks it disconnected; the memory goes with the last reference. The evdev event ring has its own irqsave
+spinlock, because HID callbacks and ACPI events fill it from any thread while a reader drains it.
 
 ## xHCI driver
 
@@ -187,7 +216,8 @@ without `CNR` or `HCE`, the thread just goes on. Otherwise (always after S3) it 
 scratchpad memory programmed again, every slot is freed, devices behind hubs are detached, and every root-port device
 is reset and checked against its saved device descriptor. A match gets `SET_CONFIGURATION` and each interface driver's
 `reset_resume` (HID: boot protocol, idle rate and the interrupt endpoint; hub: port power and a fresh look at every port;
-mass storage: bulk endpoints and `TEST UNIT READY`), keeping its `/dev` nodes. A mismatch or a failure detaches the
+mass storage: bulk endpoints and `TEST UNIT READY`), keeping its `/dev` nodes. USB audio and UVC cameras have no `reset_resume` yet: they are
+detached (their ALSA card or `/dev/video` node reports a disconnect) and enumerated again. A mismatch or a failure detaches the
 device and enumerates the port as new, which also finds devices plugged in while asleep. Step 30 checks both
 ([sleep.md](sleep.md)).
 
@@ -197,4 +227,7 @@ The xHCI streaming path queues periodic packets, delivers completions in order a
 cancels outstanding transfers on stop or disconnect. Run `make iso` followed by
 `bash tools/test/hardware/usb_stream.sh` for QEMU usb-audio OUT. The test crosses the transfer
 ring twice, checks stop, a short packet and underrun, and unplugs the device under load.
-It does not validate IN streams on real devices, a USB audio class driver or a webcam.
+USB audio (`kernel/drivers/audio/usb/`, [audio.md](audio.md#usb-audio-usb-ticket-h05)) streams OUT, IN and feedback
+endpoints on it, and smoke step 31 checks IN streams through a usbredir device; UVC cameras
+([camera.md](camera.md)) stream video IN on it (smoke step 32). `usb_stream_close` drops the endpoint
+under the xHCI lock, which also detaches its event handler, so no callback runs after the stream is freed.

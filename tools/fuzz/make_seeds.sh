@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 seeds=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$seeds"/{partition,ext4,fat,exfat,ntfs}
+mkdir -p "$seeds"/{partition,ext4,fat,exfat,ntfs,usb}
 
 bash tools/test/storage/make_filesystem_disks.sh "$work" >"$work/disks.log" 2>&1 || { tail -5 "$work/disks.log"; exit 1; }
 head_of() {  # head_of <image> <first sector> <sector count> <seed file>: the first 1 MiB of one partition (or disk)
@@ -33,4 +33,13 @@ dd if=/dev/zero of="$seeds/partition/gpt-3" bs=512 seek=1 count=1 conv=notrunc s
 truncate -s 512K "$seeds/partition/mbr"
 printf 'label: dos\nstart=8, size=64, type=83\nstart=80, size=900, type=5\nstart=88, size=100, type=83\nstart=200, size=100, type=83\n' |
     /usr/sbin/sfdisk -q "$seeds/partition/mbr" >/dev/null
+# USB configuration descriptors: the UAC1, UAC2 and UVC devices of the usb-redir test device.
+python3 - "$seeds/usb" <<'PYTHON'
+import sys
+sys.path.insert(0, "tools/test/hardware/usb")
+import usb_redirect_device
+for name, (create, *_) in usb_redirect_device.PERSONALITIES.items():
+    with open(f"{sys.argv[1]}/{name}", "wb") as seed:
+        seed.write(create(lambda line: None).descriptors())
+PYTHON
 touch "$seeds/.complete"
