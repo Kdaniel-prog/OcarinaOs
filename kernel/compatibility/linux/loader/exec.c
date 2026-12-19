@@ -276,8 +276,7 @@ static int exec_build(exec_plan_t *plan, vnode_t *file, const char *const *envp)
     return plan->stack_pointer < 0 ? (int)plan->stack_pointer : 0;
 }
 
-/* The new space is private to this call and file reads take their filesystem's own lock, so the build may run on
-   every CPU at once; dropping the kernel lock here is no different from the build's own sleeps on disk I/O. */
+/* The new space is private to this call and file reads lock for themselves (docs/kernel/scheduler.md, stage 8). */
 static int exec_build_without_kernel_lock(exec_plan_t *plan, vnode_t *file, const char *const *envp) {
     int held = kernel_lock_held();
     if (held) kernel_lock_release();
