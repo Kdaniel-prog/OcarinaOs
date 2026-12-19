@@ -234,8 +234,10 @@ $(KEYMAP_ARCHIVE): $(KEYMAP_FILES) $(KEYBOARD_LAYOUT_TABLE) tools/cpio_archive.p
 # After make iso: the release ISO plus the upstream-libwayland test client as a service (make test step 29, docs/desktop/compositor.md).
 WAYLAND_TEST_ISO := ocarina-wayland-test.iso
 
+# Without the DRM self-test: it would hold DRM master while step 29 measures the idle KMS desktop.
 iso-wayland-test: $(WAYLAND_TEST_ELF)
 	rm -rf iso-wayland-test && cp -r iso iso-wayland-test
+	sed -i '\|boot():/services/drm_test|,+1d' iso-wayland-test/boot/limine/limine.conf
 	cp $(WAYLAND_TEST_ELF) iso-wayland-test/usr/bin/wayland_test
 	cp tools/test/services/wayland-test.service iso-wayland-test/services/wayland-test
 	$(call iso_add_module,iso-wayland-test,/usr/bin/wayland_test,/usr/bin/wayland_test)

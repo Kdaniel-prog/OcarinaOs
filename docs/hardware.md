@@ -20,7 +20,7 @@ model, PCI or USB ID, firmware and result in the [hardware checklist](hardware-t
 | Display | Firmware framebuffer (Limine GOP/VBE) | ✅ | |
 | Display | Bochs BGA (QEMU `-vga std`) | ✅ | |
 | Display | VirtIO-GPU 2D (QEMU `-vga virtio`) | ✅ | modern + legacy transport, firmware framebuffer scanout. UEFI needs `virtio-vga`. Bare `virtio-gpu-pci` gives OVMF no framebuffer ([drivers/graphics.md](drivers/graphics.md)) |
-| Display | DRM/KMS `/dev/dri/card0` + `renderD128` | ✅ | Linux DRM ABI: dumb buffers, SETCRTC, ADDFB/ADDFB2, PAGE_FLIP events, DIRTYFB, PRIME, virtgpu ioctls. No atomic, planes or cursor yet |
+| Display | DRM/KMS `/dev/dri/card0` + `renderD128` | ✅ | Linux DRM ABI: dumb buffers, SETCRTC, ADDFB/ADDFB2, PAGE_FLIP events, DIRTYFB, PRIME, virtgpu ioctls, atomic commits, primary, overlay and cursor planes; the compositor drives it through KMS |
 | Display | VirtIO-GPU 3D: virgl (OpenGL) | ✅ | unmodified Mesa renders OpenGL ES through virgl (step 13); up to 16 commands in flight, completed by interrupt; fences still synchronous |
 | Display | VirtIO-GPU 3D: Venus (Vulkan) | ✅ | Mesa's Venus ICD renders and reads back a Vulkan triangle in step 13; host needs QEMU 9.2+ with `venus=true` and virglrenderer 1.0+ built with Venus and its render server (`virgl_render_server`) |
 | Display | Firmware DRM/KMS | ✅ | QEMU standard VGA, fixed XRGB8888 boot mode, dumb buffers, dirty rectangles, page flips and console restore. No render node. |

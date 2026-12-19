@@ -93,6 +93,10 @@ static void layers_arrange(compositor_t *compositor) {
     windows_usable_area_changed(compositor);
 }
 
+void layer_shell_output_resized(compositor_t *compositor) {
+    layers_arrange(compositor);
+}
+
 layer_surface_t *layer_surface_named(compositor_t *compositor, const char *name_space) {
     layer_surface_t *layer;
     for (int index = 0; index < LAYER_COUNT; index++)

@@ -43,29 +43,47 @@ static int resource_belongs_to(struct wl_resource *resource, surface_t *surface)
 
 /* ── Cursor ────────────────────────────────────────────────────────────── */
 
-static box_t seat_cursor_box(compositor_t *compositor) {
+box_t seat_cursor_box(compositor_t *compositor) {
     seat_t *seat = &compositor->seat;
     int32_t width = CURSOR_SIZE, height = CURSOR_SIZE;
     if (seat->cursor_surface) { width = seat->cursor_surface->width; height = seat->cursor_surface->height; }
     return (box_t){ (int32_t)seat->pointer_x - seat->cursor_hotspot_x, (int32_t)seat->pointer_y - seat->cursor_hotspot_y, width, height };
 }
 
+/* A hardware cursor needs no repaint of the frame under it. */
 static void seat_damage_cursor(compositor_t *compositor) {
+    if (compositor->output.hardware_cursor) return;
     box_t box = seat_cursor_box(compositor);
     output_damage_box(compositor, &box);
 }
 
-void seat_draw_cursor(compositor_t *compositor) {
+static void seat_cursor_changed(compositor_t *compositor) {
+    seat_damage_cursor(compositor);
+    output_cursor_update(compositor, 1);
+}
+
+void seat_cursor_paint(compositor_t *compositor, pixman_image_t *destination, int32_t x, int32_t y) {
     seat_t *seat = &compositor->seat;
-    if (seat->cursor_hidden) return;
+    if (seat->cursor_surface) { surface_composite(seat->cursor_surface, destination, x, y); return; }
+    pixman_image_composite32(PIXMAN_OP_OVER, compositor->default_cursor, NULL, destination, 0, 0, 0, 0, x, y, CURSOR_SIZE, CURSOR_SIZE);
+}
+
+void seat_draw_cursor(compositor_t *compositor) {
+    if (compositor->seat.cursor_hidden || compositor->output.hardware_cursor) return;
     box_t box = seat_cursor_box(compositor);
-    if (seat->cursor_surface) { surface_composite(seat->cursor_surface, compositor->output.screen, box.x, box.y); return; }
-    pixman_image_composite32(PIXMAN_OP_OVER, compositor->default_cursor, NULL, compositor->output.screen, 0, 0, 0, 0,
-                             box.x, box.y, CURSOR_SIZE, CURSOR_SIZE);
+    seat_cursor_paint(compositor, compositor->output.screen, box.x, box.y);
 }
 
 void seat_cursor_committed(compositor_t *compositor) {
-    seat_damage_cursor(compositor);
+    seat_cursor_changed(compositor);
+}
+
+void seat_output_resized(compositor_t *compositor) {
+    seat_t *seat = &compositor->seat;
+    const output_t *output = &compositor->output;
+    if (seat->pointer_x > output->width - 1) seat->pointer_x = output->width - 1;
+    if (seat->pointer_y > output->height - 1) seat->pointer_y = output->height - 1;
+    output_cursor_update(compositor, 0);
 }
 
 /* The Fluent arrow: the filled icon in white under the outline icon in black. */
@@ -96,7 +114,7 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     if (surface) surface->is_cursor = 1;
     seat->cursor_hotspot_x = surface ? hotspot_x : CURSOR_HOTSPOT_X;
     seat->cursor_hotspot_y = surface ? hotspot_y : CURSOR_HOTSPOT_Y;
-    seat_damage_cursor(compositor);
+    seat_cursor_changed(compositor);
 }
 
 static void resource_release(struct wl_client *client, struct wl_resource *resource) {
@@ -115,7 +133,7 @@ static void seat_reset_cursor(compositor_t *compositor) {
     seat->cursor_hidden = 0;
     seat->cursor_hotspot_x = CURSOR_HOTSPOT_X;
     seat->cursor_hotspot_y = CURSOR_HOTSPOT_Y;
-    seat_damage_cursor(compositor);
+    seat_cursor_changed(compositor);
 }
 
 static void pointer_send_frame(struct wl_resource *pointer) {
@@ -201,6 +219,7 @@ static void seat_pointer_moved(compositor_t *compositor, double x, double y) {
     seat->pointer_x = x < 0 ? 0 : x > output->width - 1 ? output->width - 1 : x;
     seat->pointer_y = y < 0 ? 0 : y > output->height - 1 ? output->height - 1 : y;
     seat_damage_cursor(compositor);
+    output_cursor_update(compositor, 0);
     if (seat->grab != GRAB_NONE) { grab_motion(compositor, seat->pointer_x - previous_x, seat->pointer_y - previous_y); return; }
     pointer_focus_update(compositor);
 }
@@ -448,7 +467,12 @@ static void seat_bind(struct wl_client *client, void *data, uint32_t version, ui
 
 void seat_surface_destroyed(compositor_t *compositor, surface_t *surface) {
     seat_t *seat = &compositor->seat;
-    if (seat->cursor_surface == surface) { seat_damage_cursor(compositor); seat->cursor_surface = NULL; seat->cursor_hidden = 1; }
+    if (seat->cursor_surface == surface) {
+        seat_damage_cursor(compositor);
+        seat->cursor_surface = NULL;
+        seat->cursor_hidden = 1;
+        output_cursor_update(compositor, 1);
+    }
     if (seat->pointer_focus == surface) seat->pointer_focus = NULL;
     if (seat->keyboard_focus == surface) seat->keyboard_focus = NULL;
 }
@@ -557,5 +581,6 @@ int seat_initialize(compositor_t *compositor) {
     compositor->default_cursor = default_cursor_create(compositor->icons);
     if (!compositor->default_cursor || keyboard_layout_initialize(compositor) < 0) return -1;
     input_devices_open(compositor);
+    output_cursor_update(compositor, 1);
     return wl_global_create(compositor->display, &wl_seat_interface, SEAT_VERSION, compositor, seat_bind) ? 0 : -1;
 }
