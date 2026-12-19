@@ -41,11 +41,6 @@ toolkit_vector_t *toolkit_vector_open(const char *path) {
     return vector;
 }
 
-void toolkit_vector_size(const toolkit_vector_t *vector, float *width, float *height) {
-    *width = vector->drawing->width;
-    *height = vector->drawing->height;
-}
-
 /* nanosvg keeps 0xAABBGGRR; the toolkit 0xAARRGGBB. The swap is its own inverse. */
 static uint32_t red_blue_swapped(uint32_t color) {
     return (color & 0xFF00FF00u) | (color >> 16 & 0xFFu) | (color & 0xFFu) << 16;

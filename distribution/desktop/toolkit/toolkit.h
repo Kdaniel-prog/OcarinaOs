@@ -114,6 +114,15 @@ float toolkit_canvas_height(const toolkit_canvas_t *canvas);
 void  toolkit_canvas_clip(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area);
 
 typedef struct {
+    toolkit_rectangle_t area;
+    int                 clipped;
+} toolkit_clip_t;
+
+/* Narrows the clip to the area inside the current one (a card inside a scrolled page); returns the clip to restore. */
+toolkit_clip_t toolkit_clip_narrow(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area);
+void toolkit_clip_restore(toolkit_canvas_t *canvas, const toolkit_clip_t *saved);
+
+typedef struct {
     float           offset;             /* 0 at the start point or centre, 1 at the end point or edge */
     toolkit_color_t color;
 } toolkit_gradient_stop_t;
@@ -204,8 +213,6 @@ typedef struct {
 } toolkit_vector_style_t;
 
 toolkit_vector_t *toolkit_vector_open(const char *path);
-/* The drawing's width and height in its own units. */
-void toolkit_vector_size(const toolkit_vector_t *vector, float *width, float *height);
 /* Draws the painted shapes over the image (several calls make layers). */
 void toolkit_vector_draw(toolkit_image_t *image, toolkit_vector_t *vector, const toolkit_vector_style_t *style);
 
@@ -403,7 +410,6 @@ typedef struct {
 
 /* Returns 1 when another answer was chosen in this frame. */
 int   toolkit_permission_choice(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice);
-float toolkit_permission_choice_width(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice);
 float toolkit_permission_choice_height(void);
 
 typedef struct {

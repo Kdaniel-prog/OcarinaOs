@@ -80,6 +80,9 @@ typedef struct {
     char  pending_text[TOOLKIT_PENDING_TEXT];
     int   pending_text_length, pending_backspace;
     float pending_scroll;
+    int   drag_target;                          /* the scrolled region a press started in, while the button or finger is down */
+    int   drag_scrolling;                       /* the press moved far enough: it scrolls drag_target instead of pressing */
+    float drag_start_y, drag_last_y;
     int   pending_step;                         /* arrow key for the focused adjustable region */
     int   first_focus_open;                     /* toolkit_focus_reset ran and no region took the focus yet */
     int   focus_moved;                          /* the keyboard moved the focus: read it and scroll it into view */
@@ -170,20 +173,10 @@ int  toolkit_region_last_has_focus(const toolkit_canvas_t *canvas);
 toolkit_next_t toolkit_next_take(toolkit_canvas_t *canvas);
 toolkit_rectangle_t toolkit_rectangle_intersection(const toolkit_rectangle_t *first, const toolkit_rectangle_t *second);
 
-typedef struct {
-    toolkit_rectangle_t area;
-    int                 clipped;
-} toolkit_clip_t;
-
-/* window.c: narrows the clip to the area for a widget's content (inside a scrolled page's clip); returns the clip to restore. */
-toolkit_clip_t toolkit_clip_narrow(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area);
-void toolkit_clip_restore(toolkit_canvas_t *canvas, const toolkit_clip_t *saved);
 /* toolkit_region with the widget's own read-aloud name (NULL: none) and first-focus choice. */
 uint32_t toolkit_region_with(toolkit_canvas_t *canvas, const toolkit_region_t *region, const char *name, int first_focus);
 void toolkit_speech_focus_send(toolkit_window_t *window);
-/* The colour a draw call uses: itself, or its high-contrast replacement (draw.c). */
-toolkit_color_t toolkit_fill_color(const toolkit_canvas_t *canvas, toolkit_color_t color);
-toolkit_color_t toolkit_stroke_color(const toolkit_canvas_t *canvas, toolkit_color_t color);
+/* The colour text uses: itself, or its high-contrast replacement (draw.c). */
 toolkit_color_t toolkit_text_color(const toolkit_canvas_t *canvas, toolkit_color_t color);
 void toolkit_dropdown_close(toolkit_window_t *window);
 void toolkit_dropdown_list_draw(toolkit_canvas_t *canvas);

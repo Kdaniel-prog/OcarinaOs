@@ -6,12 +6,13 @@
 
 #define FIRST_PRINTABLE 0x20
 #define DELETE_CHARACTER 0x7F
+#define DRAG_THRESHOLD   10.0f   /* a press that moves this far up or down scrolls (a finger on a touch screen) */
 #define MOVED_AREA_FRESH 2   /* the moved area is offered in the frame it was recorded and the next one */
 
 void toolkit_interaction_reset(toolkit_interaction_t *interaction) {
     memset(interaction, 0, sizeof(*interaction));
     interaction->hovered = interaction->pressed = interaction->focused = TOOLKIT_NO_REGION;
-    interaction->activated = interaction->scroll_target = TOOLKIT_NO_REGION;
+    interaction->activated = interaction->scroll_target = interaction->drag_target = TOOLKIT_NO_REGION;
 }
 
 static int rectangle_contains(const toolkit_rectangle_t *area, float x, float y) {
@@ -162,11 +163,30 @@ int toolkit_region_last_has_focus(const toolkit_canvas_t *canvas) {
     return interaction->focused != TOOLKIT_NO_REGION && interaction->focused == interaction->recording_count - 1;
 }
 
+/* A press inside a scrolled region that moves up or down scrolls it and presses nothing; returns 1 while it scrolls. */
+static int pointer_drag(toolkit_window_t *window, float y) {
+    toolkit_interaction_t *interaction = &window->interaction;
+    if (interaction->drag_target == TOOLKIT_NO_REGION) return 0;
+    float distance = y - interaction->drag_start_y;
+    if (!interaction->drag_scrolling && (distance < 0 ? -distance : distance) < DRAG_THRESHOLD) return 0;
+    if (!interaction->drag_scrolling) {
+        interaction->drag_scrolling = 1;
+        interaction->pressed = TOOLKIT_NO_REGION;
+        interaction->drag_last_y = interaction->drag_start_y;
+    }
+    if (interaction->drag_target != interaction->scroll_target) interaction->pending_scroll = 0;
+    interaction->scroll_target = interaction->drag_target;
+    interaction->pending_scroll += interaction->drag_last_y - y;
+    interaction->drag_last_y = y;
+    window->redraw_requested = 1;
+    return 1;
+}
+
 void toolkit_interaction_pointer_move(toolkit_window_t *window, float x, float y) {
     toolkit_interaction_t *interaction = &window->interaction;
     window->input.pointer_x = x;
     window->input.pointer_y = y;
-    if (interaction->pressed != TOOLKIT_NO_REGION) window->redraw_requested = 1;
+    if (pointer_drag(window, y)) return;
     int hovered = region_at(interaction, x, y, 0);
     if (interaction->pressed != TOOLKIT_NO_REGION) window->redraw_requested = 1;   /* a slider follows the drag */
     if (hovered == interaction->hovered) return;
@@ -178,6 +198,9 @@ void toolkit_interaction_pointer_button(toolkit_window_t *window, int pressed) {
     toolkit_interaction_t *interaction = &window->interaction;
     int hovered = interaction->hovered;
     if (hovered != TOOLKIT_NO_REGION && (interaction->regions[hovered].flags & TOOLKIT_REGION_DISABLED)) hovered = TOOLKIT_NO_REGION;
+    interaction->drag_scrolling = 0;
+    interaction->drag_target = pressed ? region_at(interaction, window->input.pointer_x, window->input.pointer_y, 1) : TOOLKIT_NO_REGION;
+    interaction->drag_start_y = window->input.pointer_y;
     if (pressed) {
         interaction->pressed = hovered;
         interaction->focus_visible = 0;

@@ -250,7 +250,7 @@ float toolkit_permission_choice_height(void) {
     return PERMISSION_SEGMENT_HEIGHT + 2 * PERMISSION_INSET;
 }
 
-float toolkit_permission_choice_width(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice) {
+static float permission_choice_width(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice) {
     float width = 2 * PERMISSION_INSET + (choice->count - 1) * SEGMENTED_INSET;
     for (int index = 0; index < choice->count; index++) width += permission_option_width(canvas, &choice->options[index]);
     return width;
@@ -282,7 +282,7 @@ static int permission_option_draw(toolkit_canvas_t *canvas, const toolkit_permis
 }
 
 int toolkit_permission_choice(toolkit_canvas_t *canvas, const toolkit_permission_choice_t *choice) {
-    toolkit_rectangle_t area = { choice->x, choice->y, toolkit_permission_choice_width(canvas, choice), toolkit_permission_choice_height() };
+    toolkit_rectangle_t area = { choice->x, choice->y, permission_choice_width(canvas, choice), toolkit_permission_choice_height() };
     toolkit_draw_box(canvas, &(toolkit_box_t){ area, PERMISSION_OUTER_RADIUS, SEGMENTED_FILL, NULL, TOOLKIT_COLOR_STROKE_SUBTLE, 1 });
     float x = area.x + PERMISSION_INSET;
     int changed = 0;

@@ -325,6 +325,7 @@ static void input_event_handle(input_device_t *device, const struct input_event 
         device->position_changed = 1;
     } else if (event->type == EV_KEY && event->value != 2) {
         if (event->code >= BTN_MOUSE && event->code < BTN_JOYSTICK) seat_pointer_button(compositor, event->code, event->value);
+        else if (event->code == BTN_TOUCH) seat_pointer_button(compositor, BTN_LEFT, event->value);   /* a touch screen's finger is the left button */
         else if (event->code < BTN_MISC) seat_key(compositor, event->code, event->value);
     } else if (event->type == EV_SYN && event->code == SYN_REPORT && device->position_changed) {
         seat_pointer_moved(compositor, seat->pointer_x + device->pending_x, seat->pointer_y + device->pending_y);

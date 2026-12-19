@@ -75,13 +75,13 @@ static int is_accent(toolkit_color_t color) {
 }
 
 /* High contrast: solid surfaces and the accent stay, see-through tints and overlays go (docs/desktop/compositor.md#high-contrast). */
-toolkit_color_t toolkit_fill_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
+static toolkit_color_t fill_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
     if (!canvas->window->high_contrast || !(color >> 24)) return color;
     if ((color >> 24) < OPAQUE_ENOUGH) return 0;
     return is_accent(color) ? CONTRAST_SELECTED : CONTRAST_SURFACE;
 }
 
-toolkit_color_t toolkit_stroke_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
+static toolkit_color_t stroke_color(const toolkit_canvas_t *canvas, toolkit_color_t color) {
     if (!canvas->window->high_contrast || !(color >> 24)) return color;
     return is_accent(color) ? CONTRAST_LINK : CONTRAST_TEXT;
 }
@@ -224,7 +224,7 @@ static int device_radius(const toolkit_canvas_t *canvas, float radius, const dev
 
 static pixman_image_t *fill_source(const toolkit_canvas_t *canvas, const toolkit_box_t *box) {
     if (box->fill_gradient) return canvas->window->high_contrast ? NULL : gradient_source(canvas, box->fill_gradient);
-    toolkit_color_t color = toolkit_fill_color(canvas, box->fill);
+    toolkit_color_t color = fill_color(canvas, box->fill);
     return (color >> 24) ? solid_source(color) : NULL;
 }
 
@@ -237,7 +237,7 @@ static void box_paint(toolkit_canvas_t *canvas, const toolkit_box_t *box, int da
         pixman_image_unref(fill);
     }
     if (!(box->stroke >> 24)) return;
-    pixman_image_t *stroke = solid_source(toolkit_stroke_color(canvas, box->stroke));
+    pixman_image_t *stroke = solid_source(stroke_color(canvas, box->stroke));
     if (!stroke) return;
     float width = canvas->window->high_contrast && box->stroke_width < CONTRAST_STROKE_MINIMUM ? CONTRAST_STROKE_MINIMUM : box->stroke_width;
     int stroke_width = (int)lroundf(width * canvas->scale);
