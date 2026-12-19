@@ -136,7 +136,7 @@ static void row_draw(const page_t *page, const setup_keyboard_layout_t *layout, 
     int chosen = !strcmp(layout->name, current), second = !page_state.choosing_second && !strcmp(layout->name, answers->keyboard_second_layout);
     char name[NAME_CAPACITY];
     snprintf(name, sizeof(name), "%s%s%s", layout->title, layout->letters[0] ? ", " : "", layout->letters);
-    toolkit_next(canvas, &(toolkit_next_t){ name, chosen });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = name, .first_focus = chosen });
     uint32_t state = toolkit_card(canvas, &(toolkit_card_t){ *row, TOOLKIT_CARD_ROW, chosen, LAYOUT_GROUP, ROW_RADIUS, 0 });
     if (state & TOOLKIT_ACTIVATED) layout_choose(page->wizard, layout->name);
     float middle = row->y + row->height / 2, x = row->x + ROW_PADDING_X;
@@ -166,7 +166,7 @@ static void list_draw(const page_t *page, const toolkit_rectangle_t *area) {
     toolkit_canvas_t *canvas = page->canvas;
     toolkit_draw_box(canvas, &(toolkit_box_t){ *area, LIST_RADIUS, TOOLKIT_COLOR_CARD, NULL, LIST_STROKE, 1 });
     float x = area->x + LIST_PADDING, width = area->width - 2 * LIST_PADDING, y = area->y + LIST_PADDING + SEARCH_MARGIN;
-    toolkit_next(canvas, &(toolkit_next_t){ page_state.choosing_second ? "Search for the second layout" : "Search layouts", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = page_state.choosing_second ? "Search for the second layout" : "Search layouts" });
     toolkit_text_field(canvas, &(toolkit_text_field_t){ { x + SEARCH_MARGIN, y, width - 2 * SEARCH_MARGIN, FIELD_HEIGHT }, page_state.search, SEARCH_CAPACITY,
                                                         page_state.choosing_second ? "Search for the second layout" : "Search layouts",
                                                         "ic_fluent_search_20_regular", 0 });
@@ -248,7 +248,7 @@ static float second_layout_draw(const page_t *page, const toolkit_rectangle_t *a
     x += HINT_ICON_SIZE + HINT_GAP;
     toolkit_text_t text = { link, x, area->y, HINT_TEXT_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_ACCENT, 0 };
     float width = toolkit_text_width(canvas, &text);
-    toolkit_next(canvas, &(toolkit_next_t){ link, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = link });
     uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ { x, area->y, width, line }, TOOLKIT_REGION_FOCUSABLE, NULL, 0 });
     if (state & TOOLKIT_ACTIVATED) {
         if (has_second) { answers->keyboard_second_layout[0] = 0; setup_answers_save(answers); }
@@ -269,7 +269,7 @@ static float test_column_draw(const page_t *page, const toolkit_rectangle_t *col
     toolkit_canvas_t *canvas = page->canvas;
     float y = column->y;
     y += toolkit_draw_text(canvas, &(toolkit_text_t){ "Type here to test", column->x, y, LABEL_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, 0 }) + LABEL_BOTTOM;
-    toolkit_next(canvas, &(toolkit_next_t){ "Type here to test", 1 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Type here to test", .first_focus = 1 });
     toolkit_text_field(canvas, &(toolkit_text_field_t){ { column->x, y, column->width, TEST_HEIGHT }, page_state.test, TEST_CAPACITY, "Type a few letters", NULL,
                                                         TEST_TEXT_SIZE });
     y += TEST_HEIGHT + DRAWING_TOP;

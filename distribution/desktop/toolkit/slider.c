@@ -10,6 +10,7 @@
 #define KNOB_BORDER_HOVER 4.0f         /* the inner dot grows under the pointer, like WinUI */
 #define KNOB_FILL        0xFF454545u
 #define KNOB_SHADOW      0x4D000000u   /* box-shadow: 0 0 0 1px rgba(0,0,0,0.3) */
+#define SLIDER_VALUE_TEXT 24
 
 static float value_clamped(const toolkit_slider_t *slider, float value) {
     if (slider->step > 0) value = slider->minimum + roundf((value - slider->minimum) / slider->step) * slider->step;
@@ -29,9 +30,10 @@ int toolkit_slider(toolkit_canvas_t *canvas, const toolkit_slider_t *slider) {
     const toolkit_rectangle_t *area = &slider->area;
     float before = *slider->value, left = area->x + KNOB_SIZE / 2, width = area->width - KNOB_SIZE, range = slider->maximum - slider->minimum;
     toolkit_next_t next = toolkit_next_take(canvas);
-    char name[TOOLKIT_SPOKEN_NAME];
-    snprintf(name, sizeof(name), "%s, %g", next.name ? next.name : "", (double)before);
-    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_ADJUSTABLE, NULL, 0 }, name, next.first_focus);
+    next.role = TOOLKIT_ROLE_SLIDER;
+    char value_text[SLIDER_VALUE_TEXT];
+    snprintf(value_text, sizeof(value_text), "%g", (double)before);
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_ADJUSTABLE, NULL, 0 }, &next, value_text);
     float value = before + (float)toolkit_region_last_step(canvas) * slider->step;
     float pointer_x, pointer_y;
     toolkit_pointer_position(canvas, &pointer_x, &pointer_y);

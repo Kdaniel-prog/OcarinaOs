@@ -315,14 +315,14 @@ static float danger_box(const pass_t *pass, const dialog_texts_t *texts, const t
 
 static float text_input(const pass_t *pass, const toolkit_text_field_t *field, const char *name) {
     if (!pass->draw) return FIELD_HEIGHT;
-    toolkit_next(pass->canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(pass->canvas, &(toolkit_next_t){ .name = name });
     toolkit_text_field(pass->canvas, field);
     return FIELD_HEIGHT;
 }
 
 static float choice_input(const pass_t *pass, const toolkit_dropdown_t *dropdown, const char *name) {
     if (!pass->draw) return FIELD_HEIGHT;
-    toolkit_next(pass->canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(pass->canvas, &(toolkit_next_t){ .name = name });
     toolkit_dropdown(pass->canvas, dropdown);
     return FIELD_HEIGHT;
 }
@@ -456,7 +456,7 @@ void disk_dialog_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, disk_pag
     body.y = dialog.y + header + BODY_PADDING_TOP;
     body_flow(&draw, &context, &body);
     int result = footer_draw(canvas, &context, &(toolkit_rectangle_t){ dialog.x, dialog.y + dialog.height - footer_height, dialog.width, footer_height });
-    toolkit_next(canvas, &(toolkit_next_t){ "Close", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Close" });
     if (toolkit_button(canvas, &close) || result < 0) page->dialog.kind = DISK_DIALOG_NONE;
     else if (result > 0) dialog_apply(page, &wizard->answers);
 }

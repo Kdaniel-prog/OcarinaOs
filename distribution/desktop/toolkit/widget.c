@@ -71,7 +71,9 @@ static void button_content(toolkit_canvas_t *canvas, const toolkit_button_t *but
 int toolkit_button(toolkit_canvas_t *canvas, const toolkit_button_t *button) {
     uint32_t flags = button->disabled ? TOOLKIT_REGION_DISABLED : TOOLKIT_REGION_FOCUSABLE;
     toolkit_next_t next = toolkit_next_take(canvas);
-    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ button->area, flags, NULL, 0 }, next.name ? next.name : button->label, next.first_focus);
+    if (!next.name) next.name = button->label;
+    if (next.role == TOOLKIT_ROLE_NONE) next.role = TOOLKIT_ROLE_BUTTON;
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ button->area, flags, NULL, 0 }, &next, NULL);
     const button_colors_t *colors = &button_colors[button->disabled ? BUTTON_DISABLED : button->style];
     toolkit_color_t fill = (state & TOOLKIT_PRESSED) ? colors->pressed : (state & TOOLKIT_HOVERED) ? colors->hover : colors->fill;
     toolkit_color_t stroke = button->disabled ? TOOLKIT_COLOR_STROKE_SUBTLE : button->style == TOOLKIT_BUTTON_STANDARD ? TOOLKIT_COLOR_STROKE_CONTROL : 0;
@@ -144,8 +146,9 @@ static void field_text(toolkit_canvas_t *canvas, const toolkit_text_field_t *fie
 static uint32_t field_frame(toolkit_canvas_t *canvas, const toolkit_text_field_t *field, field_content_t *content) {
     const toolkit_rectangle_t *area = &field->area;
     toolkit_next_t next = toolkit_next_take(canvas);
-    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_TEXT_INPUT, NULL, 0 },
-                                         next.name ? next.name : field->placeholder, next.first_focus);
+    if (!next.name) next.name = field->placeholder;
+    next.role = TOOLKIT_ROLE_EDIT;
+    uint32_t state = toolkit_region_with(canvas, &(toolkit_region_t){ *area, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_TEXT_INPUT, NULL, 0 }, &next, NULL);
     content->focused = toolkit_region_last_has_focus(canvas);
     toolkit_color_t fill = content->focused ? TOOLKIT_COLOR_FIELD_FOCUSED : (state & TOOLKIT_HOVERED) ? TOOLKIT_COLOR_CONTROL_HOVER : TOOLKIT_COLOR_CONTROL;
     toolkit_draw_box(canvas, &(toolkit_box_t){ *area, CONTROL_RADIUS, fill, NULL, TOOLKIT_COLOR_STROKE_CONTROL, 1 });

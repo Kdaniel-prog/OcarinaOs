@@ -201,7 +201,7 @@ typedef struct {
 static float toggle_card(const page_t *page, const toggle_t *toggle, const toolkit_rectangle_t *area) {
     float height = setup_card_height(page->canvas, &toggle->card, area->width);
     toolkit_rectangle_t control = setup_card_draw(page->canvas, &toggle->card, &(toolkit_rectangle_t){ area->x, area->y, area->width, height }, toggle->position);
-    toolkit_next(page->canvas, &(toolkit_next_t){ toggle->card.title, 0 });
+    toolkit_next(page->canvas, &(toolkit_next_t){ .name = toggle->card.title });
     if (toolkit_toggle(page->canvas, &(toolkit_toggle_t){ control, toggle->on, 0 })) {
         page_state.manual_shown = 0;
         settings_changed(page->wizard);
@@ -225,7 +225,7 @@ static float clock_format_card(const page_t *page, const toolkit_rectangle_t *ar
     float height = setup_card_height(canvas, &card, area->width);
     toolkit_rectangle_t control = setup_card_draw(canvas, &card, &(toolkit_rectangle_t){ area->x, area->y, area->width, height }, SETUP_CARD_MIDDLE);
     int selected = answers->clock_24_hour ? 0 : 1;
-    toolkit_next(canvas, &(toolkit_next_t){ "Clock format", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Clock format" });
     if (toolkit_segmented(canvas, &(toolkit_segmented_t){ { control.x, control.y + (control.height - SEGMENTED_HEIGHT) / 2, control.width, SEGMENTED_HEIGHT },
                                                          segments, 2, &selected, CLOCK_FORMAT_GROUP })) {
         answers->clock_24_hour = selected == 0;
@@ -255,7 +255,7 @@ static float date_format_card(const page_t *page, const toolkit_rectangle_t *are
     setup_card_fit(canvas, &card, area->width, DROPDOWN_HEIGHT);
     float height = setup_card_height(canvas, &card, area->width);
     toolkit_rectangle_t control = setup_card_draw(canvas, &card, &(toolkit_rectangle_t){ area->x, area->y, area->width, height }, SETUP_CARD_LAST);
-    toolkit_next(canvas, &(toolkit_next_t){ "Date format", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Date format" });
     float width = control.width < DROPDOWN_WIDTH ? control.width : DROPDOWN_WIDTH;
     toolkit_dropdown(canvas, &(toolkit_dropdown_t){ { control.x, control.y + (control.height - DROPDOWN_HEIGHT) / 2, width, DROPDOWN_HEIGHT },
                                                     page_state.date_options, SETUP_DATE_FORMAT_COUNT, &page_state.date_format });
@@ -288,13 +288,13 @@ static float calendar_header_draw(const page_t *page, const toolkit_rectangle_t 
     toolkit_draw_text(canvas, &(toolkit_text_t){ title, area->x, area->y + (height - toolkit_text_line_height(canvas, TEXT_SIZE)) / 2, TEXT_SIZE,
                                                  TOOLKIT_WEIGHT_SEMIBOLD, dimmed(TOOLKIT_COLOR_TEXT_PRIMARY, !page->manual), 0 });
     float x = area->x + area->width - 2 * CHEVRON_SIZE;
-    toolkit_next(canvas, &(toolkit_next_t){ "Previous month", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Previous month" });
     if (toolkit_button(canvas, &(toolkit_button_t){ { x, area->y, CHEVRON_SIZE, CHEVRON_SIZE }, NULL, "ic_fluent_chevron_up_16_regular", TOOLKIT_BUTTON_STANDARD, 0, 0,
                                                     !page->manual, 0 }) && --page_state.view_month < 0) {
         page_state.view_month = MONTHS_PER_YEAR - 1;
         page_state.view_year--;
     }
-    toolkit_next(canvas, &(toolkit_next_t){ "Next month", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Next month" });
     if (toolkit_button(canvas, &(toolkit_button_t){ { x + CHEVRON_SIZE, area->y, CHEVRON_SIZE, CHEVRON_SIZE }, NULL, "ic_fluent_chevron_down_16_regular",
                                                     TOOLKIT_BUTTON_STANDARD, 0, 0, !page->manual, 0 }) && ++page_state.view_month >= MONTHS_PER_YEAR) {
         page_state.view_month = 0;
@@ -310,7 +310,7 @@ static void day_draw(const page_t *page, int day, const toolkit_rectangle_t *cel
     char label[OFFSET_CAPACITY];
     snprintf(label, sizeof(label), "%d", day);
     toolkit_rectangle_t circle = { cell->x + (cell->width - DAY_HEIGHT) / 2, cell->y, DAY_HEIGHT, DAY_HEIGHT };
-    toolkit_next(canvas, &(toolkit_next_t){ label, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = label });
     uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ circle, page->manual ? TOOLKIT_REGION_FOCUSABLE : TOOLKIT_REGION_DISABLED, NULL, 0 });
     if (state & TOOLKIT_ACTIVATED) clock_set(page, page_state.view_year, page_state.view_month, day);
     toolkit_color_t fill = today ? (page->manual ? TOOLKIT_COLOR_ACCENT : TOOLKIT_COLOR_CONTROL_HOVER) : state & TOOLKIT_HOVERED ? TOOLKIT_COLOR_CARD_HOVER : 0;
@@ -352,7 +352,7 @@ static float calendar_draw(const page_t *page, const toolkit_rectangle_t *area) 
 static void number_field(const page_t *page, char *text, const char *name, const toolkit_rectangle_t *area) {
     toolkit_canvas_t *canvas = page->canvas;
     if (page->manual) {
-        toolkit_next(canvas, &(toolkit_next_t){ name, 0 });
+        toolkit_next(canvas, &(toolkit_next_t){ .name = name });
         if (toolkit_text_field(canvas, &(toolkit_text_field_t){ *area, text, NUMBER_CAPACITY, NULL, NULL, TIME_FIELD_TEXT }))
             clock_set(page, page->local.tm_year + TM_YEAR_BASE, page->local.tm_mon, page->local.tm_mday);
         return;

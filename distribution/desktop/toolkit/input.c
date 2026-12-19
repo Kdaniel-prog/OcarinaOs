@@ -37,8 +37,12 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
 }
 
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
-    (void)pointer; (void)serial; (void)time;
-    if (button == BTN_LEFT) toolkit_interaction_pointer_button(data, state == WL_POINTER_BUTTON_STATE_PRESSED);
+    toolkit_window_t *window = data;
+    (void)pointer;
+    int pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (pressed) { window->input.button_serial = serial; window->input.button_time = time; }
+    if (button == BTN_LEFT) toolkit_interaction_pointer_button(window, pressed);
+    else if (button == BTN_RIGHT) toolkit_interaction_secondary_button(window, pressed);
 }
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value) {
@@ -95,17 +99,30 @@ static void repeat_arm(toolkit_input_t *input, uint32_t key) {
     timerfd_settime(input->repeat_timer, 0, &timer, NULL);
 }
 
+static void keyboard_focus_changed(toolkit_window_t *window, int focused) {
+    window->active = focused;
+    window->redraw_requested = 1;
+}
+
 static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface, struct wl_array *keys) {
-    (void)data; (void)keyboard; (void)serial; (void)surface; (void)keys;   /* keys already held do not type */
+    (void)keyboard; (void)serial; (void)surface; (void)keys;   /* keys already held do not type */
+    keyboard_focus_changed(data, 1);
 }
 
 static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface) {
     (void)keyboard; (void)serial; (void)surface;
     repeat_arm(&((toolkit_window_t *)data)->input, 0);
+    keyboard_focus_changed(data, 0);
 }
 
 static int modifier_active(struct xkb_state *state, const char *name) {
-    return xkb_state_mod_name_is_active(state, name, XKB_STATE_MODS_EFFECTIVE) > 0;
+    return state && xkb_state_mod_name_is_active(state, name, XKB_STATE_MODS_EFFECTIVE) > 0;
+}
+
+uint32_t toolkit_modifiers(const toolkit_canvas_t *canvas) {
+    struct xkb_state *state = canvas->window->input.state;
+    return (modifier_active(state, XKB_MOD_NAME_CTRL) ? TOOLKIT_MODIFIER_CONTROL : 0u) | (modifier_active(state, XKB_MOD_NAME_SHIFT) ? TOOLKIT_MODIFIER_SHIFT : 0u) |
+           (modifier_active(state, XKB_MOD_NAME_ALT) ? TOOLKIT_MODIFIER_ALT : 0u);
 }
 
 static void key_deliver(toolkit_window_t *window, uint32_t key) {

@@ -224,7 +224,7 @@ static void disk_card(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const se
     int chosen = strcmp(wizard->answers.disk, disk->name) == 0, usable = disk_usable(disk);
     char name[TEXT_CAPACITY];
     snprintf(name, sizeof(name), "%s disk", disk->model);
-    toolkit_next(canvas, &(toolkit_next_t){ name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = name });
     uint32_t state = toolkit_card(canvas, &(toolkit_card_t){ *card, TOOLKIT_CARD_CHOICE, chosen, DISK_GROUP, CARD_RADIUS, usable ? 0 : TOOLKIT_CARD_DISABLED });
     if ((state & TOOLKIT_ACTIVATED) && !chosen) disk_choose(&page_state, &wizard->answers, disk);
     float middle = card->y + card->height / 2, x = card->x + CARD_PADDING_X;
@@ -247,7 +247,7 @@ static float no_disk_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, cons
     setup_card_fit(canvas, &card, area->width, LOOK_AGAIN_HEIGHT);
     float height = setup_card_height(canvas, &card, area->width);
     toolkit_rectangle_t control = setup_card_draw(canvas, &card, &(toolkit_rectangle_t){ area->x, area->y, area->width, height }, SETUP_CARD_ALONE);
-    toolkit_next(canvas, &(toolkit_next_t){ "Look again", 1 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "Look again", .first_focus = 1 });
     if (toolkit_button(canvas, &(toolkit_button_t){ { control.x, control.y + (control.height - LOOK_AGAIN_HEIGHT) / 2, LOOK_AGAIN_WIDTH, LOOK_AGAIN_HEIGHT },
                                                     "Look again", "ic_fluent_arrow_sync_20_regular", TOOLKIT_BUTTON_STANDARD, 0, 0, 0, 1 }))
         disk_enter(wizard);
@@ -329,7 +329,7 @@ static float method_content_height(toolkit_canvas_t *canvas, const method_card_t
 
 static uint32_t method_card_draw(toolkit_canvas_t *canvas, const method_card_t *method, const toolkit_rectangle_t *card) {
     uint32_t flags = (method->advanced ? TOOLKIT_CARD_QUIET : 0) | (method->disabled ? TOOLKIT_CARD_DISABLED : 0);
-    toolkit_next(canvas, &(toolkit_next_t){ method->name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = method->name });
     uint32_t state = toolkit_card(canvas, &(toolkit_card_t){ *card, TOOLKIT_CARD_CHOICE, method->chosen, method->advanced ? 0 : METHOD_GROUP, CARD_RADIUS, flags });
     float middle = card->y + card->height / 2, x = card->x + CARD_PADDING_X;
     toolkit_color_t color = method->disabled ? TOOLKIT_COLOR_TEXT_TERTIARY : TOOLKIT_COLOR_TEXT_PRIMARY;
@@ -441,7 +441,7 @@ static void split_handle(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const
     float left = before >= 0 ? placed[before].area.x : root_area->x, right = root_area->x + root_area->width;
     float middle = root_area->y + root_area->height / 2;
     toolkit_rectangle_t hit = { root_area->x - HANDLE_HIT / 2, middle - HANDLE_HIT / 2, HANDLE_HIT, HANDLE_HIT };
-    toolkit_next(canvas, &(toolkit_next_t){ "OcarinaOs size. Use the arrow keys", 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = "OcarinaOs size. Use the arrow keys" });
     uint32_t state = toolkit_region(canvas, &(toolkit_region_t){ hit, TOOLKIT_REGION_FOCUSABLE | TOOLKIT_REGION_ADJUSTABLE, NULL, 0 });
     setup_answers_t *answers = &wizard->answers;
     const setup_disk_t *disk = disk_page_chosen(answers);
@@ -473,7 +473,7 @@ static int split_field(toolkit_canvas_t *canvas, const split_field_t *field, flo
     toolkit_text_t label = { field->label, *x, y + (FIELD_HEIGHT - line) / 2, SPLIT_LABEL_SIZE, TOOLKIT_WEIGHT_MEDIUM, TOOLKIT_COLOR_TEXT_PRIMARY, 0 };
     toolkit_draw_text(canvas, &label);
     *x += toolkit_text_width(canvas, &label) + SPLIT_LABEL_GAP;
-    toolkit_next(canvas, &(toolkit_next_t){ field->name, 0 });
+    toolkit_next(canvas, &(toolkit_next_t){ .name = field->name });
     int changed = toolkit_text_field(canvas, &(toolkit_text_field_t){ { *x, y, FIELD_WIDTH, FIELD_HEIGHT }, field->text, DISK_NUMBER_CAPACITY, NULL, NULL, SPLIT_LABEL_SIZE });
     *x += FIELD_WIDTH + SPLIT_LABEL_GAP;
     toolkit_text_t unit = { "GB", *x, label.y, SPLIT_LABEL_SIZE, TOOLKIT_WEIGHT_MEDIUM, TOOLKIT_COLOR_TEXT_PRIMARY, 0 };
