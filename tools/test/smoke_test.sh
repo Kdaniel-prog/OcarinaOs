@@ -255,6 +255,7 @@ scheduler_checks=(
     "OCARINA-SCHED-CREATE-SCALING-OK|eventfd2 and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (one table lock, as for dup)"
     "OCARINA-SCHED-FILE-RACES-OK|lock-free files: pipe writes of at most PIPE_BUF stay whole, reads race close safely, epoll_wait wakes, AF_UNIX streams, hangups and SCM_RIGHTS work, concurrent dup never shares a descriptor"
     "OCARINA-SCHED-INET-RACES-OK|AF_INET under the network lock: 4 threads keep loopback TCP streams and UDP datagrams intact, a TCP hangup wakes a blocked receiver"
+    "OCARINA-SCHED-SOCKET-RACES-OK|socket setup calls, fcntl and ioctl without the kernel lock: 3 threads connect to an AF_UNIX listener and to one that closes and reopens, each connection accepted once with its value; fcntl and ioctl close-on-exec flags stay per descriptor"
     "OCARINA-SCHED-VFS-RACES-OK|path calls and ramfs files under the VFS lock: 4 threads create, rename, link and remove files while the cwd flips, two readers of one descriptor get each record once"
     "OCARINA-SCHED-FILE-CALL-RACES-OK|file and filesystem calls without the kernel lock: 4 threads mkdir, rename, ftruncate, fchmod and rmdir while getdents64 lists and fchdir flips, two readers of one directory descriptor get each entry once, flock never overlaps, inotify watches race file changes, epoll_ctl races epoll_wait and close, timerfd_settime races itself"
     "OCARINA-SCHED-MEMORY-RACES-OK|memory calls under the address-space lock: 4 threads mmap, mprotect, mremap, madvise and munmap with their data intact while /proc/self/maps is read, F_SEAL_WRITE never next to a writable mapping"
@@ -263,6 +264,8 @@ scheduler_checks=(
     "OCARINA-SCHED-CGROUP-RACES-OK|clone(CLONE_THREAD) and thread exit under the cgroup lock: 2 threads start and join 300 threads each while the process moves between two cgroups; the pids counts settle at 0 and both cgroups are removed"
     "OCARINA-SCHED-PI-RACES-OK|priority-inheritance futexes under the PI lock: 300 threads exit holding a robust PI mutex while 3 threads lock it; every owner death is seen once and the counter stays intact"
     "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
+    "OCARINA-SCHED-EXEC-RACES-OK|execve without the kernel lock: children exec three times each with a second thread running while two threads read, write and list their /proc files"
+    "OCARINA-SCHED-MOUNT-RACES-OK|mount, umount2, swapon and swapoff without the kernel lock: two threads mount and unmount an ext4 volume while two swap a partition on and off, each also trying the other's device; one claim per block device"
     "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
     "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
     "OCARINA-SCHED-RECLAIM-RACES-OK|reclaim and file, swap and low-memory faults without the kernel lock: 4 threads fault anonymous, ext4 file and mlock'ed pages in a cgroup at memory.max 4 MiB while reclaim swaps them out, msync meanwhile; data intact, no OOM kill"
@@ -710,7 +713,9 @@ write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU,+rdtscp" -smp 4 -cdrom ocarina-tsc-test.iso -m 512M "${thermal_table[@]}" \
-        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 \
+        -drive file="$work_directory/mount_races.img",if=none,id=mount0,format=raw -device ide-hd,drive=mount0,bus=ide.1 \
+        -drive file="$work_directory/swap_races.img",if=none,id=swap0,format=raw -device ide-hd,drive=swap0,bus=ide.3 &
     wait "$!"
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"

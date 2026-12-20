@@ -136,6 +136,8 @@ typedef struct vnode_ops {
     int      (*unmount)(struct vnode *root);
     /* The operations run under the VFS lock alone; without it they run under the kernel lock (docs/kernel/filesystems.md, "Locking"). */
     int      lock_free;
+    /* Every operation takes the filesystem's own locks, so vfs_operation_begin takes none (Linux: no BKL, no VFS mutex). */
+    int      locks_itself;
 } vnode_ops_t;
 
 #define VNODE_FLAG_CASE_INSENSITIVE  0x1    /* directory matches names without case: no negative dentries */
@@ -215,7 +217,7 @@ int      vfs_mount_index(const mount_t *mount);
 
 /* Brackets a call into vnode's operations with the lock they need; vfs_operation_end gets the begin's result. */
 int      vfs_operation_begin(const vnode_t *vnode);
-void     vfs_operation_end(int kernel_lock_taken);
+void     vfs_operation_end(int lock_taken);
 
 void     vnode_retain(vnode_t *vnode);
 void     vnode_release(vnode_t *vnode);

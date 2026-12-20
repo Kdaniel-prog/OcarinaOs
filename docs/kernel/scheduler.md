@@ -71,10 +71,14 @@ read is an emulated device access that takes QEMU's own global lock.
 | `futex`, `futex_waitv`, `set_robust_list` | a spinlock per hash bucket; a shared word's key reads the region tree under the address-space lock (shared). The priority-inheritance commands take the PI lock (linux-abi.md, "Futexes") |
 | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64` | the descriptor lookup ("Files without the kernel lock"); then the file's own lock, or the kernel lock for a file whose operations are not `lock_free` |
 | `poll`, `ppoll`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | the same per descriptor; the epoll instance's mutex and ready-list lock (linux-abi.md, "epoll"). A temporary signal mask is set with `signal_mask_set` ("Process lock") |
-| `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock; growing the table takes the kernel lock, and so does a closed file's teardown unless its operations set `release_lock_free` ("Files without the kernel lock") |
+| `close`, `dup`, `dup2`, `dup3` | the descriptor table's spinlock, which growing the table holds too; a closed file's teardown takes the kernel lock unless its operations set `release_lock_free` ("Files without the kernel lock") |
+| `fcntl`, `ioctl` | the descriptor and its table held by references (`descriptor_reference_t`): `F_DUPFD`, `F_GETFD`, `F_SETFD`, `FIOCLEX` and `FIONCLEX` change the table under its spinlock, `F_SETFL` and `FIONBIO` the status flags atomically, record locks take the file-lock table lock and seals the VFS lock. A file whose operations are not `lock_free` runs its ioctl under the kernel lock, like its read and write; `BLKRRPART` takes it for the partition rescan (backlog BLK-1) |
+| `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept`, `accept4`, `shutdown`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt` | the descriptor lookup that takes the kernel lock for a file that is not `lock_free` (netlink); AF_INET, AF_INET6 and AF_PACKET take the network lock, `AF_BLUETOOTH` and `AF_ALG` the shim lock. An AF_UNIX socket has a **state lock** for bind, listen, connect and its accept queue (Linux `unix_state_lock`) and a reference count (Linux `sock_hold`): a lookup by name takes a reference under the socket list lock, so a listener closing on another CPU is marked `SOCK_ST_CLOSED` under its state lock and freed by the last reference. A new netlink socket registers its observers under the kernel lock |
+| `personality` | an atomic exchange of the execution domain, which `fork` and `execve` read atomically |
+| `unshare` | `CLONE_FILES` like `close_range`'s unshare; namespaces and the cgroup namespace under the process and cgroup locks, like `setns` |
 | `close_range` | the table held by a reference, each next descriptor found under its spinlock; `CLOSE_RANGE_UNSHARE` (and `unshare(CLONE_FILES)`) copies the table it holds by a reference and swaps `process->files` under `files_lock` only if no other thread swapped it first |
 | `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` | the same lookup; an AF_UNIX connection's mutex, or the network stack's lock for AF_INET, AF_INET6 and AF_PACKET (network-stack.md, "Locking"). Netlink sockets take the kernel lock |
-| `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or procfs node) take the kernel lock for themselves. Permission checks read the calling thread's own credentials, which only that thread replaces |
+| `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `getcwd`, `lseek` | the VFS lock for the path walk, the cwd and ramfs nodes (filesystems.md, "Locking"); the operations of other filesystems and drivers (`open`, `stat` of an ext4 or sysfs node) take the kernel lock for themselves, and `/proc/<pid>` locks itself (filesystems.md, "Locking"). Permission checks read the calling thread's own credentials, which only that thread replaces |
 | `chdir`, `fchdir`, `mkdir`, `mkdirat`, `rmdir`, `unlink`, `unlinkat`, `rename`, `renameat`, `renameat2`, `symlink`, `symlinkat`, `truncate`, `chmod`, `fchmodat`, `chown`, `lchown`, `fchownat`, `utimensat`, `statfs`, `sync` | the VFS lock for the path walk, the cwd and ramfs, like `open`; other filesystems' operations take the kernel lock for themselves. `chmod` and `chown` hold the vnode's operation lock across the check and the change (Linux `inode_lock`); `sync` writes each dirty page under its vnode's operation lock |
 | `fchmod`, `fchown`, `ftruncate`, `fsync`, `fdatasync`, `syncfs`, `sync_file_range`, `fallocate`, `fadvise64`, `readahead`, `fstatfs` | a referenced descriptor lookup that never takes the kernel lock (`fd_get_current_reference`): the calls only use the vnode, whose operations lock themselves (`vfs_operation_begin`) |
 | `getdents64` | the same lookup; the open file's position lock holds the directory cursor across the user copies (Linux `f_pos_lock`), so two threads on one descriptor never get the same entry |
@@ -97,6 +101,8 @@ read is an emulated device access that takes QEMU's own global lock.
 | `shm_create` | an atomic shared-memory budget; the node goes through the VFS lock and the descriptor through `fd_install_current` |
 | `clone`, `clone3`, `fork`, `vfork` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) is copied without the kernel lock: the address-space copy holds the parent's space exclusively and may reclaim (stage 8), the cwd is copied under the VFS lock that `chdir` changes it under, and a failed child's teardown drops atomic references. `CLONE_CHILD_SETTID` writes into the child's space under that space's lock. Inherited groups, limits and the terminal are read under the process lock, and `CLONE_PARENT`'s parent link in the hold that publishes the child |
 | `exit`, `exit_group` | the process lock counts live threads, kills the others, reparents, marks the zombie and notifies the parent; the terminal lock hangs up a session leader's terminal ("Terminal locks"); the cgroup lock moves the zombie. File teardown takes the kernel lock in `fd_table_release`, io_uring cancellation in `io_uring_task_cancel` (only for a process that submitted), and the PI lock hands on the priority-inheritance futexes an exiting thread holds |
+| `execve`, `execveat` | the exec claims `exec_in_progress` under the process lock before it kills the other threads, so a second exec gets `-EAGAIN` (Linux `de_thread`); the new space is built privately (stage 8) and swapped under the process lock, which also covers the executable path, the command name and `executed`; the cwd is joined under the VFS lock, signal actions reset under the process lock and close-on-exec descriptors are found under the table's spinlock |
+| `mount`, `umount2`, `swapon`, `swapoff` | a block device has one claim at a time (`block_device_claim`, Linux `bd_prepare_to_claim`): a mount or swap area takes it before it probes and gives it back when it fails or goes, so the device never holds a filesystem and swap at once. The probe reads the disk through the request queues, which lock themselves; the mount table and the unmount's busy check take the VFS lock, and the unmount operation itself runs under its filesystem's lock (`vfs_operation_begin`). Swap areas change under the swap lock, `swapoff` swaps pages back like reclaim (stage 8) and the encryption key is made once under its own lock |
 | `wait4`, `waitid` | the process lock for the search, the report and its consumption (a collected zombie is claimed with `reap_pending` and is collectable only once `exit_notified` is set); the reap runs after it (process-management.md) |
 | `getppid`, `getpgid`, `getsid`, `setpgid`, `setsid`, `prctl`, `getrusage`, `times` | the process lock for the parent link, groups and sessions (`setsid` drops the controlling terminal in the same hold), the subreaper flag, the command name, the thread list and the reaped-children totals; every `prctl` option changes only the caller's own state |
 | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`, `capget`, `capset` | the calling thread's own credentials, swapped under the process lock; `capget` of another thread reads them under it; the memory limits are computed under the process lock and stored under the space's exclusive lock |
@@ -127,8 +133,10 @@ Rules for a lock-free call:
   cannot free the table under it) and the slot under the table's spinlock, and takes a reference; `fd_get_call_reference`
   also takes the kernel lock for a file that is not `lock_free`. There is no lookup without a reference: code under the
   kernel lock holds one too, because a close on another CPU may free a file without the kernel lock.
-- **Descriptor tables**: every slot and bitmap change runs under the table's spinlock; growing swaps the block while
-  also holding the kernel lock, so code under the kernel lock may still walk the bitmap (`fd_next_open`).
+- **Descriptor tables**: every slot and bitmap change, the growth that swaps the block and every bitmap walk
+  (`fd_next_open`, `fd_close_on_exec_get`, execve's close-on-exec pass) run under the table's spinlock. Users of another
+  process's table (`/proc/<pid>/fd`) hold it by a reference (`fd_table_reference_of`), so its last reference is dropped
+  without any lock.
   `close` and `dup` reference the table itself (`fd_table_current_reference`); `close` takes the file-lock table lock
   for POSIX record locks only in a table that ever held one (`posix_locks_used`, set before the first lock like Linux's
   per-inode `i_flctx` test; a fence pairs with `F_SETLK`'s check that the descriptor is still open), so a compositor's
@@ -140,8 +148,6 @@ Rules for a lock-free call:
   is torn down there. The teardown's record locks (the file-lock table lock) and epoll interests (each instance's mutex
   and the interest-list spinlock) have their own locks; the table lock is taken only for a description that ever
   held a flock or OFD lock (`locks_owned`), so a lock file held elsewhere does not serialize every last close.
-  A descriptor table's last reference is still dropped under the
-  kernel lock.
 - **File types** set `lock_free` in their `file_operations_t` once read, write and poll use their own locks: pipes (a
   sleeping mutex for the ring), eventfd and timerfd (spinlocks), epoll, inotify (the VFS lock), AF_UNIX sockets (a mutex per connection),
   pseudoterminal masters and slaves ("Terminal locks"), block device files (the request queues and drivers), `AF_BLUETOOTH` and `AF_ALG` sockets and `/dev/vhci` (the Linux driver shim's lock, [bluetooth.md](../drivers/bluetooth.md#locking-klock-1)). Every other file takes the kernel lock in the lookup, until its
@@ -246,8 +252,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    without the kernel lock; `OCARINA-SCHED-VFS-RACES` checks 4 threads creating, renaming, linking and removing files
    while another flips the cwd, and two readers sharing one file position.
    6b. The disk filesystems (ext4, FAT, exFAT, NTFS) `lock_free` under their volume locks, once the block layer and
-   the storage drivers take their own locks (ticket VFS-LOCK). `mount` and `umount2` keep the kernel lock until then:
-   the filesystem probes and the unmount write-back read and write the disk directly, outside any vnode operation.
+   the storage drivers take their own locks (ticket VFS-LOCK). `mount` and `umount2` run without the kernel lock since
+   stage 10 (table above): the probes read the disk through the request queues, and the unmount operation locks itself.
    6c. ✅ The other file and filesystem calls (table above): referenced descriptor lookups, the getdents64 position lock,
    the file-lock table lock, inotify under the VFS lock, the timerfd settime lock, epoll_ctl's interest-list spinlock
    and nesting lock, close_range's unshare under `files_lock`, and the last release of the files whose
@@ -264,7 +270,7 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    2 threads through 4 MiB of anonymous memory each in a cgroup at `memory.max` 4 MiB, so reclaim swaps their pages to
    zram while they fault them back, a third compares an ext4 file mapping with the file while dropping its pages, and a
    fourth mlocks, msyncs and munlocks; every page must keep its data and nothing may be OOM-killed. Left: the
-   `memory.*` limit writes keep the kernel lock of their cgroupfs operation, and `swapoff` stays a locked call.
+   `memory.*` limit writes keep the kernel lock of their cgroupfs operation (`swapoff` followed in stage 10).
 9. ✅ Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
    (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
    `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
@@ -279,21 +285,26 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     `OCARINA-SCHED-TERMINAL-RACES`); `fork`, `vfork` and `clone` of a process, the last thread's `exit`, `exit_group`,
     `wait4`, `waitid`, the credential calls, `getrlimit`, `setrlimit`, `prlimit64`, `prctl`, `getppid`, `getpgid`,
     `setpgid`, `setsid`, `getsid`, `getrusage` and `times` (table above, `OCARINA-SCHED-PROCESS-RACES`); io_uring
-    cancellation at exit takes the kernel lock for itself (`OCARINA-SCHED-IOURING-EXIT-RACES`). Left, still under the
-    kernel lock:
-    - `execve` and `execveat`: the image swap (files, signal handlers, the command name) is read under the kernel lock
-      by `/proc`, and `exec_in_progress` is tested and set under it. The new address space is built without the kernel
-      lock (`exec_build_without_kernel_lock`, stage 8): it is private to the call and file reads take their
-      filesystem's own lock;
+    cancellation at exit takes the kernel lock for itself (`OCARINA-SCHED-IOURING-EXIT-RACES`). Then `personality`,
+    `fcntl`, `ioctl` (a file that is not `lock_free` still takes the kernel lock), `unshare` and the socket setup calls,
+    with a state lock and a reference count per AF_UNIX socket; the descriptor table grows under its own spinlock
+    (`OCARINA-SCHED-SOCKET-RACES`: 3 threads connect to a listener and to one that closes and reopens, every
+    connection is accepted once with its value, and `fcntl` and `ioctl` flags stay per descriptor). Then `execve` and
+    `execveat`, with `/proc/<pid>` locking itself: a node holds its process by a reference, the generated files are
+    written under the process lock and `cmdline`, `environ` and `maps` hold the address space by a reference
+    (`OCARINA-SCHED-EXEC-RACES`: children exec three times each with a second thread running while two threads read,
+    write and list their `/proc` files). Then `mount`, `umount2`, `swapon` and `swapoff` with one claim per block device
+    (`OCARINA-SCHED-MOUNT-RACES`: two threads mount and unmount an ext4 volume while two swap a partition on and off,
+    each also trying the other's device). Left, still under the kernel lock:
     - io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`, the ring files and task work): its operations
       call files that are not all `lock_free`, so a ring lock would rank after the kernel lock they take; per-ring
-      locks follow once the device files are converted, and then the `needs_kernel_lock` wait entries go away;
-    - `personality`.
+      locks follow once the device files are converted, and then the `needs_kernel_lock` wait entries go away.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
     (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it, as do
-    the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). Left: the
-    services thread's reaper and sound work (process teardown, stage 10; the card list, stage 7) and the driver threads
-    of stage 7. The reclaim thread starts lock-free (stage 8).
+    the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). The
+    services thread reaps and runs the sound cards' service without it (the card list and each card lock themselves);
+    only its deferred wakes take it, for io_uring's hooks. Left: the driver threads of stage 7 and ext4's commit
+    thread, whose deadline scan relies on the kernel lock against unmount. The reclaim thread starts lock-free (stage 8).
     Then the kernel lock is deleted.
     11a. ✅ NT and Mach calls run without the kernel lock. They have no shared state of their own (per-process handle
     tables, no named objects or ports yet); files go through the VFS lock, and a read from a file that is not
@@ -401,7 +412,8 @@ and off every CPU: see Thread teardown.
 ### Thread teardown
 A dying thread sets `THREAD_DEAD` and switches away (`thread_exit`). The incoming thread's `finish_switch` clears the
 dead thread's `on_cpu` and then pushes it onto a lock-free finished list (Linux `finish_task_switch`); the kernel
-services thread (`KERNEL_SERVICE_REAP`) frees it under the kernel lock. Every process ends in `process_release`
+services thread (`KERNEL_SERVICE_REAP`) frees it without the kernel lock: a Linux thread's teardown takes the process
+lock, its files lock for themselves, and an NT or Mach process has a single thread nobody else frees. Every process ends in `process_release`
 (personality hook, user pages and page tables, PCB): kernel, NT and Mach processes with their last freed thread.
 A Linux process is reference-counted (one reference for its zombie, one per thread not yet freed); its address space
 goes with its last freed thread, when no CPU can still have its page map loaded (Linux `mmdrop`). `execve` kills the other threads and waits on
@@ -518,7 +530,9 @@ Take locks in this order; never the reverse.
    Then an open file's **position lock** (getdents64 copies to user memory under it), the **epoll nesting lock** and
    the **epoll instance mutexes** (an instance before the instances it watches; `epoll_wait` copies out under its
    mutex), the **PI lock** (`synchronization/futex/futex_priority_inheritance.c`; it reads and writes PI words under it),
-   the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
+   the **syslog lock** (`system/log/kmsg.c`; lines are copied to user memory under it), an AF_UNIX socket's **state
+   lock** (a connecting socket's before its listener's; bind creates the socket file under it, and a listener's close
+   detaches the queued connections under it, taking their **connection mutexes**), an **address-space lock** (sleeping reader-writer, `kernel/lib/locks/read_write_lock.h`; one space at a time, except
    reclaim, which only try-locks the others), then the **network lock**, the **VFS lock** (both recursive mutexes,
    `kernel/lib/locks/recursive_lock.h`; filesystems.md, "Locking"), then the filesystem **volume locks**, the
    **terminal locks** (one terminal at a time, "Terminal locks"), the **cgroup lock** (recursive, "Cgroup lock"), the **process lock** (recursive, "Process lock"), the **swap lock** (memory.md, "Swap") and last the storage drivers' sleeping locks (AHCI port error lock, NVMe admin and recovery locks, the ATA channel lock, the cgroup `io_lock`, then the block registry lock; all sleeping, thread context only). `block_file_lock` is a leaf spinlock; the block request queues take no lock of their own beyond atomics and wait queues ([storage.md](../drivers/storage.md#request-queues-h25)). The **file-lock table lock**

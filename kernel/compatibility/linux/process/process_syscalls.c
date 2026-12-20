@@ -99,7 +99,7 @@ static void child_tid_store(address_space_t *space, uint64_t address, int32_t ti
     if (user_range_valid(address, sizeof(int32_t))) address_space_write(space, address, &tid, sizeof(tid));
 }
 
-static int vfork_released(void *process) { return ((const linux_process_t *)process)->vfork_done; }
+static int vfork_released(void *process) { return __atomic_load_n(&((linux_process_t *)process)->vfork_done, __ATOMIC_ACQUIRE); }
 
 static int64_t do_clone(const clone_request_t *request) {
     uint64_t flags = request->flags, stack = request->stack, tls = request->tls;
@@ -151,7 +151,7 @@ static int64_t do_clone(const clone_request_t *request) {
     if (flags & CLONE_CHILD_SETTID) child_tid_store(target->address_space, request->child_tid, tid);
 
     sched_add_thread(thread);
-    while ((flags & CLONE_VFORK) && !target->vfork_done)
+    while ((flags & CLONE_VFORK) && !vfork_released(target))
         if (linux_wait_queue_sleep_killable(&target->vfork_waiters, vfork_released, target) == WAIT_INTERRUPTED) break;
     return tid;
 }
@@ -485,10 +485,9 @@ static int64_t sys_set_tid_address(uint64_t address) {
 
 /* 0xFFFFFFFF only queries; only ADDR_NO_RANDOMIZE has an effect (the next exec gets the fixed layout). */
 static int64_t sys_personality(uint64_t persona) {
-    linux_process_t *process = linux_current_process();
-    uint32_t previous = process->execution_domain;
-    if ((uint32_t)persona != PERSONALITY_QUERY) process->execution_domain = (uint32_t)persona;
-    return previous;
+    uint32_t *domain = &linux_current_process()->execution_domain;   // atomic: a sibling's fork or execve reads it
+    if ((uint32_t)persona == PERSONALITY_QUERY) return __atomic_load_n(domain, __ATOMIC_RELAXED);
+    return __atomic_exchange_n(domain, (uint32_t)persona, __ATOMIC_RELAXED);
 }
 
 static int64_t sys_arch_prctl(uint64_t code, uint64_t address) {
