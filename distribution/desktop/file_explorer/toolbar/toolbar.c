@@ -92,6 +92,11 @@ static int crumbs_build(const explorer_t *explorer, crumb_t *crumbs) {
     return count;
 }
 
+/* The current folder, the last crumb, is semibold: measuring and drawing use the same weight, so it never gets cut. */
+static toolkit_weight_t crumb_weight(int index, int count) {
+    return index == count - 1 ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR;
+}
+
 static void address_field_draw(toolkit_canvas_t *canvas, explorer_t *explorer, const toolkit_rectangle_t *area) {
     if (explorer->editing_address) {
         toolkit_focus_next(canvas);
@@ -112,7 +117,7 @@ static void address_field_draw(toolkit_canvas_t *canvas, explorer_t *explorer, c
     int count = crumbs_build(explorer, crumbs), first = count;
     float centre = area->y + area->height / 2, room = area->width - 3 * CRUMB_PADDING - ICON_SIZE, used = 0;
     for (; first > 0; first--) {
-        toolkit_text_t text = { crumbs[first - 1].label, 0, 0, CRUMB_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, 0, 0 };
+        toolkit_text_t text = { crumbs[first - 1].label, 0, 0, CRUMB_TEXT_SIZE, crumb_weight(first - 1, count), 0, 0 };
         crumbs[first - 1].width = toolkit_text_width(canvas, &text) + 2 * CRUMB_PADDING;
         if (used + crumbs[first - 1].width + CHEVRON_SIZE > room && first < count) break;
         used += crumbs[first - 1].width + CHEVRON_SIZE;
@@ -130,7 +135,7 @@ static void address_field_draw(toolkit_canvas_t *canvas, explorer_t *explorer, c
         uint32_t crumb_state = toolkit_region(canvas, &(toolkit_region_t){ crumb, TOOLKIT_REGION_FOCUSABLE, NULL, 0 });
         if (crumb_state & (TOOLKIT_HOVERED | TOOLKIT_FOCUSED)) toolkit_draw_box(canvas, &(toolkit_box_t){ crumb, CONTROL_RADIUS, ROW_HOVER_FILL, NULL, 0, 0 });
         toolkit_draw_text_fitted(canvas, &(toolkit_text_t){ crumbs[index].label, x + CRUMB_PADDING, centre - toolkit_text_line_height(canvas, CRUMB_TEXT_SIZE) / 2,
-                                                             CRUMB_TEXT_SIZE, index == count - 1 ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR,
+                                                             CRUMB_TEXT_SIZE, crumb_weight(index, count),
                                                              TOOLKIT_COLOR_TEXT_PRIMARY, width - 2 * CRUMB_PADDING });
         if (crumb_state & TOOLKIT_ACTIVATED) { explorer_navigate(explorer, crumbs[index].path); return; }
         x += width;
