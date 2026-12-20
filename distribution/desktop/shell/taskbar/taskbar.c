@@ -199,11 +199,13 @@ void taskbar_menu_draw(toolkit_canvas_t *canvas, taskbar_t *taskbar) {
     if (!taskbar->menu.open) taskbar_expand(taskbar, 0);
 }
 
-static void trash_changed(int descriptor, void *context) {
+static int trash_changed(int descriptor, void *context) {
     char buffer[EVENT_BUFFER_SIZE] __attribute__((aligned(__alignof__(struct inotify_event))));
     while (read(descriptor, buffer, sizeof(buffer)) > 0) {}
     taskbar_t *taskbar = context;
+    int was_full = taskbar->trash_full;
     taskbar->trash_full = trash_has_items(taskbar->user.home);
+    return taskbar->trash_full != was_full;
 }
 
 void taskbar_trash_watch(taskbar_t *taskbar) {

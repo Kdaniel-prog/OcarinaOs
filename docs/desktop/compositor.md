@@ -101,7 +101,8 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   image with a paint callback per shape id, so a page recolours parts of a drawing (the Time zone page's map) without
   parsing it again.
 - **Event sources:** `toolkit_window_add_source` adds a file descriptor to the loop's `poll` with a callback (the setup
-  wizard follows the installer's pipe this way); `toolkit_redraw_after` asks for one frame after a delay (a clock).
+  wizard follows the installer's pipe this way) that returns 1 when the window must redraw, so an event that changes
+  nothing (a PID file in a watched folder, another adapter's address) costs no frame; `toolkit_redraw_after` asks for one frame after a delay (a clock).
 - <a id="high-contrast"></a>**High contrast:** `toolkit_window_set_high_contrast` draws like the Windows "Aquatic"
   theme: a black background, see-through tints and overlays left out, solid surfaces dark grey, text white, the accent
   and links light cyan, strokes at least 2 px.

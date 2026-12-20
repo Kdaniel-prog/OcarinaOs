@@ -123,11 +123,12 @@ static int task_manager_key(const toolkit_key_t *key, void *context) {
     return task_manager->page == PAGE_PROCESSES && processes_key(task_manager, key);
 }
 
-static void sample_ready(int descriptor, void *context) {
+static int sample_ready(int descriptor, void *context) {
     task_manager_t *task_manager = context;
     uint64_t expirations;
-    if (read(descriptor, &expirations, sizeof(expirations)) < 0) return;
+    if (read(descriptor, &expirations, sizeof(expirations)) < 0) return 0;
     if (sampling_update(&task_manager->sampling) == 0) processes_rebuild(task_manager);
+    return 1;
 }
 
 /* A one-second timer: the toolkit loop sleeps between samples, so an open Task Manager costs one /proc walk a second. */

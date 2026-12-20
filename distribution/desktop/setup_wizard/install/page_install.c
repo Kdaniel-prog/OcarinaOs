@@ -59,12 +59,13 @@ static const char *const tip =
     "Windows games run right away: open the .exe and the Ocarina Game Layer starts it for you. Press [Ctrl]+[Alt]+[R] to hear any selected text.";
 
 /* Called by the toolkit loop when the installer wrote or exited; a finished install opens the Done page. */
-static void installer_ready(int descriptor, void *context) {
+static int installer_ready(int descriptor, void *context) {
     setup_wizard_t *wizard = context;
     installation_read(&view.installation);
-    if (view.installation.descriptor >= 0) return;
+    if (view.installation.descriptor >= 0) return 1;
     toolkit_window_remove_source(wizard->window, descriptor);
     if (view.installation.state == INSTALLATION_DONE) wizard->requested_step = SETUP_STEP_DONE;
+    return 1;
 }
 
 static void install_begin(setup_wizard_t *wizard) {
