@@ -82,6 +82,23 @@ void dma_unmap_page_attrs(struct device *dev, dma_addr_t address, size_t size, e
     (void)attributes;
 }
 
+/* Device memory (another device's BAR, for peer-to-peer) is reached at its physical address too. */
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t physical_address, size_t size,
+                            enum dma_data_direction direction, unsigned long attributes)
+{
+    (void)attributes;
+    if (!dev || !size || !valid_dma_direction(direction))
+        return DMA_MAPPING_ERROR;
+    dma_addr_t limit = dma_address_limit(dev, dev->dma_mask ? *dev->dma_mask : DMA_BIT_MASK(32));
+    return physical_address > limit || size - 1 > limit - physical_address ? DMA_MAPPING_ERROR : physical_address;
+}
+
+void dma_unmap_resource(struct device *dev, dma_addr_t address, size_t size, enum dma_data_direction direction,
+                        unsigned long attributes)
+{
+    dma_unmap_page_attrs(dev, address, size, direction, attributes);
+}
+
 size_t dma_max_mapping_size(struct device *dev)
 {
     (void)dev;

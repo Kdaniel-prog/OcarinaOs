@@ -22,6 +22,10 @@ const struct kernel_param_ops param_ops_bool;
 const struct kernel_param_ops param_ops_int;
 const struct kernel_param_ops param_ops_uint;
 const struct kernel_param_ops param_ops_charp;
+const struct kernel_param_ops param_ops_ulong;
+
+/* init/main.c runs jump_label_init before any initcall; without CONFIG_JUMP_LABEL that only sets this. */
+bool static_key_initialized = true;
 
 struct uts_namespace init_uts_ns = {
     .name = { .sysname = "Linux", .nodename = "ocarina", .release = UTS_RELEASE, .machine = "x86_64" },
@@ -38,6 +42,7 @@ static void initcalls_run(void *argument)
     radix_tree_init();
     if (!linux_compatibility_workqueues_initialize() || !linux_compatibility_event_thread_start()) {
         printk(KERN_ERR "driver compatibility layer: out of memory, Linux drivers stay off\n");
+        linux_compatibility_drivers_ready();
         return;
     }
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_workqueue_self_test()
@@ -57,17 +62,28 @@ static void initcalls_run(void *argument)
                 printk(KERN_WARNING "initcall %ps returned %d\n", *call, error);
         }
     }
+    linux_compatibility_drivers_ready();
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_address_self_test()
            ? "GEM lifetime, GPUVM ranges and execution locks" : "FAILED: GEM or GPUVM");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_memory_self_test()
-           ? "TTM system and VRAM placement, exhaustion and reuse" : "FAILED: TTM resource placement");
+           ? "TTM moved buffers through cached, write-combined, uncached and DMA-coherent pools, evicted and swapped them"
+           : "FAILED: TTM moves, page pools, eviction or swap-out");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_graphics_self_test()
            ? "DRM range, buddy, DMA reservation and scheduler job" : "FAILED: DRM memory, DMA reservation or scheduler");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_i2c_bit_self_test()
+           ? "i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM" : "FAILED: i2c-algo-bit DDC read");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_backlight_self_test()
+           ? "backlight class set and read a panel's brightness through /sys/class/backlight" : "FAILED: backlight class");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_switcheroo_self_test()
+           ? "vga_switcheroo bound two GPUs and an audio function to a simulated ATPX/_DSM handler" : "FAILED: vga_switcheroo");
 }
 
 void linux_compatibility_initialize(void)
 {
+    linux_compatibility_processor_initialize();
     linux_compatibility_memory_initialize();
-    if (!linux_compatibility_task_start(initcalls_run, NULL, "linux-init"))
+    if (!linux_compatibility_task_start(initcalls_run, NULL, "linux-init")) {
         printk(KERN_ERR "driver compatibility layer: cannot start the linux-init thread\n");
+        linux_compatibility_drivers_ready();
+    }
 }

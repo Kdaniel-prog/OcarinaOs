@@ -1,5 +1,6 @@
-/* kernel/driver_compatibility/linux/device/pci.c — Linux PCI bus over kernel/hal/bus/pci: delegated devices, driver matching, config space, BARs, IRQ vectors. */
+/* kernel/driver_compatibility/linux/device/pci.c — Linux PCI bus over kernel/hal/bus/pci: delegated devices, driver matching, config space, BARs. */
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/bitfield.h>
@@ -12,7 +13,6 @@
 #define PCI_ALL_STANDARD_BARS ((1 << PCI_STD_NUM_BARS) - 1)
 #define PCI_BAR_PREFETCHABLE  0x08
 #define PCI_CAPABILITY_LIST_LIMIT 48   /* drivers/pci/pci.h PCI_FIND_CAP_TTL: guards against looped lists */
-#define PCI_IRQ_BASE              32   /* Linux interrupt number of delegated PCI device 0; 0 means none */
 #define PCI_FLR_DELAY_MILLISECONDS   100  /* PCIe 6.0 sec 6.6.2: wait this long after an FLR before the first access */
 #define PCI_FLR_ATTEMPTS             10
 #define PCI_HEADER_DWORDS            16
@@ -32,7 +32,7 @@ static struct shim_pci_device **registered_devices;
 static int registered_device_count;
 static DEFINE_MUTEX(rescan_remove_mutex);
 
-static int ocarina_index(const struct pci_dev *pdev)
+int linux_compatibility_pci_device_index(const struct pci_dev *pdev)
 {
     return container_of(pdev, struct shim_pci_device, pci)->ocarina_index;
 }
@@ -53,6 +53,14 @@ static const struct pci_device_id delegated_devices[] = {
     /* iwlwifi: every Intel wireless network controller (class 0x0280); its own ID table picks the chips it supports. */
     { .vendor = PCI_VENDOR_ID_INTEL, .device = PCI_ANY_ID, .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID,
       .class = PCI_CLASS_NETWORK_OTHER << 8, .class_mask = 0xffff00 },
+    { 0 }
+};
+
+/* GPUs Linux's DRM drivers take over with ocarina.drm=linux; kernel/drm keeps them otherwise. */
+static const struct pci_device_id delegated_graphics_devices[] = {
+    { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1050) },  /* virtio-gpu and virtio-vga */
+    { PCI_DEVICE(0x1234, 0x1111) },                          /* QEMU standard VGA and bochs-display (bochs driver) */
+    { PCI_DEVICE(PCI_VENDOR_ID_CIRRUS, PCI_DEVICE_ID_CIRRUS_5446) },  /* QEMU cirrus-vga (cirrus-qemu driver) */
     { 0 }
 };
 
@@ -125,7 +133,7 @@ int pci_read_config_byte(const struct pci_dev *pdev, int where, u8 *value)
         *value = 0xff;
         return PCIBIOS_BAD_REGISTER_NUMBER;
     }
-    *value = linux_compatibility_pci_read8(ocarina_index(pdev), (u8)where);
+    *value = linux_compatibility_pci_read8(linux_compatibility_pci_device_index(pdev), (u8)where);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -135,7 +143,7 @@ int pci_read_config_word(const struct pci_dev *pdev, int where, u16 *value)
         *value = 0xffff;
         return PCIBIOS_BAD_REGISTER_NUMBER;
     }
-    *value = linux_compatibility_pci_read16(ocarina_index(pdev), (u8)where);
+    *value = linux_compatibility_pci_read16(linux_compatibility_pci_device_index(pdev), (u8)where);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -145,7 +153,7 @@ int pci_read_config_dword(const struct pci_dev *pdev, int where, u32 *value)
         *value = 0xffffffff;
         return PCIBIOS_BAD_REGISTER_NUMBER;
     }
-    *value = linux_compatibility_pci_read32(ocarina_index(pdev), (u8)where);
+    *value = linux_compatibility_pci_read32(linux_compatibility_pci_device_index(pdev), (u8)where);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -153,7 +161,7 @@ int pci_write_config_word(const struct pci_dev *pdev, int where, u16 value)
 {
     if (where < 0 || where > PCI_CFG_SPACE_SIZE - 2 || (where & 1))
         return PCIBIOS_BAD_REGISTER_NUMBER;
-    linux_compatibility_pci_write16(ocarina_index(pdev), (u8)where, value);
+    linux_compatibility_pci_write16(linux_compatibility_pci_device_index(pdev), (u8)where, value);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -161,7 +169,7 @@ int pci_write_config_dword(const struct pci_dev *pdev, int where, u32 value)
 {
     if (where < 0 || where > PCI_CFG_SPACE_SIZE - 4 || (where & 3))
         return PCIBIOS_BAD_REGISTER_NUMBER;
-    linux_compatibility_pci_write32(ocarina_index(pdev), (u8)where, value);
+    linux_compatibility_pci_write32(linux_compatibility_pci_device_index(pdev), (u8)where, value);
     return PCIBIOS_SUCCESSFUL;
 }
 
@@ -324,7 +332,7 @@ static void pci_resources_read(struct pci_dev *pdev)
 {
     for (int bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
         linux_compatibility_pci_bar_t decoded;
-        if (!linux_compatibility_pci_bar(ocarina_index(pdev), bar, &decoded) || !decoded.size)
+        if (!linux_compatibility_pci_bar(linux_compatibility_pci_device_index(pdev), bar, &decoded) || !decoded.size)
             continue;
         struct resource *resource = &pdev->resource[bar];
         resource->start = decoded.address;
@@ -371,7 +379,7 @@ static void pci_device_create(int index)
     pci_read_config_word(pdev, PCI_SUBSYSTEM_VENDOR_ID, &pdev->subsystem_vendor);
     pci_read_config_word(pdev, PCI_SUBSYSTEM_ID, &pdev->subsystem_device);
     pci_read_config_byte(pdev, PCI_INTERRUPT_PIN, &pdev->pin);
-    pdev->irq = PCI_IRQ_BASE + index;
+    pdev->irq = linux_compatibility_pci_intx_irq(index);
     pdev->pm_cap = pci_find_capability(pdev, PCI_CAP_ID_PM);
     pdev->msi_cap = pci_find_capability(pdev, PCI_CAP_ID_MSI);
     pdev->msix_cap = pci_find_capability(pdev, PCI_CAP_ID_MSIX);
@@ -411,7 +419,8 @@ static int pci_devices_create_missing(void)
         pci_read_config_word(&probe_identity.pci, PCI_DEVICE_ID, &probe_identity.pci.device);
         pci_read_config_dword(&probe_identity.pci, PCI_REVISION_ID, &class_revision);
         probe_identity.pci.class = class_revision >> 8;
-        if (!pci_match_id(delegated_devices, &probe_identity.pci))
+        if (!pci_match_id(delegated_devices, &probe_identity.pci) &&
+            !(linux_compatibility_graphics_enabled() && pci_match_id(delegated_graphics_devices, &probe_identity.pci)))
             continue;
         pci_device_create(index);
         created += registered_devices[index] != NULL;
@@ -426,12 +435,6 @@ int linux_compatibility_pci_discover(void)
     registered_device_count = linux_compatibility_pci_device_count();
     registered_devices = kcalloc(registered_device_count, sizeof(*registered_devices), GFP_KERNEL);
     return registered_devices ? pci_devices_create_missing() : 0;
-}
-
-int linux_compatibility_pci_index_of_irq(unsigned int irq)
-{
-    int index = (int)irq - PCI_IRQ_BASE;
-    return irq >= PCI_IRQ_BASE && index < linux_compatibility_pci_device_count() ? index : -1;
 }
 
 /* Capability version 2 implements every register; version 1 ends after the link registers (endpoints have no others). */
@@ -570,6 +573,26 @@ struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
 {
     struct pci_dev slot = { .bus = bus, .devfn = devfn };
     return pci_device_find_after(NULL, pci_slot_matches, &slot);
+}
+
+static bool pci_bus_matches(const struct pci_dev *pdev, const void *key)
+{
+    return pdev->bus->number == ((const struct pci_bus *)key)->number;
+}
+
+/* vga_switcheroo's D3cold: the bridge above cut the power of every function on the GPU's bus. */
+void pci_bus_set_current_state(struct pci_bus *bus, pci_power_t state)
+{
+    for (struct pci_dev *pdev = pci_device_find_after(NULL, pci_bus_matches, bus); pdev;
+         pdev = pci_device_find_after(pdev, pci_bus_matches, bus))
+        pdev->current_state = state;
+}
+
+void pci_resume_bus(struct pci_bus *bus)
+{
+    for (struct pci_dev *pdev = bus ? pci_device_find_after(NULL, pci_bus_matches, bus) : NULL; pdev;
+         pdev = pci_device_find_after(pdev, pci_bus_matches, bus))
+        pm_request_resume(&pdev->dev);
 }
 
 void pci_lock_rescan_remove(void)

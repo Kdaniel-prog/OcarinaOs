@@ -9,8 +9,8 @@ LINUX_UPSTREAM_SPARSE_PATHS += /net/bluetooth/ /drivers/bluetooth/ \
                                    input-core-private.h ff-core.c) \
                                $(addprefix /,$(LINUX_BLUETOOTH_LIBRARY_SOURCES)) /crypto/ecc_curve_defs.h /lib/kstrtox.h
 LINUX_SHIM_OBJECTS += $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibility/, \
-            $(addprefix network/socket/, socket.o socket_generic.o) network/algorithm/algorithm_socket.o $(addprefix device/, character_device.o input.o property.o) \
-            $(addprefix system_call/, poll_forward.o user_access.o) $(addprefix runtime/, crypto_kpp.o synchronization.o))
+            $(addprefix network/socket/, socket.o socket_generic.o) network/algorithm/algorithm_socket.o $(addprefix device/, misc_device.o input.o property.o) \
+            system_call/poll_forward.o $(addprefix runtime/, crypto_kpp.o synchronization.o))
 
 LINUX_BLUETOOTH_DRIVER_LIST := $(LINUX_UPSTREAM_OUTPUT)/bluetooth_drivers.mk
 ifneq ($(filter linux-compatibility-iso,$(MAKECMDGOALS)),)

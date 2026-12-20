@@ -61,6 +61,7 @@ uefi_checks=(
     "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
+    "[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact|DRM without the kernel lock: 4 threads on 4 CPUs share one card0 file"
     "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once, started after the DRM test has exited (ready=exit)"
 )
 hardware_checks=(
@@ -94,15 +95,43 @@ hardware_checks=(
 linux_compatibility_checks=(
     "[linux] driver compatibility layer (Linux 6.18 API)|shim started with built-in Linux drivers"
     "[linux] self-test: GEM lifetime, GPUVM ranges and execution locks|shim: private GEM and GPU virtual address management"
-    "[linux] self-test: TTM system and VRAM placement, exhaustion and reuse|shim: TTM resource placement and reuse"
+    "[linux] self-test: TTM moved buffers through cached, write-combined, uncached and DMA-coherent pools, evicted and swapped them|shim: Linux TTM with its page pools, VRAM eviction and shmem swap-out"
     "[linux] self-test: DRM range, buddy, DMA reservation and scheduler job|shim: DRM allocators, asynchronous DMA reservation and scheduler dispatch"
     "[linux] self-test: 64 workqueues ran their work on 64 worker threads|shim: 64 workqueues, each with its own worker thread"
     "[linux] self-test: free_irq during an interrupt storm waited for the sleeping handler|shim: free_irq waits for a sleeping threaded handler in an interrupt storm"
     "[linux] self-test: page pool, fragments and lazy vmemmap backing|shim: page pool recycling and destroy, fragment refcounts and lazily backed vmemmap"
+    "[linux] self-test: i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM|shim: I2C adapters, Linux i2c-algo-bit and DRM's DDC probe"
+    "[linux] self-test: backlight class set and read a panel's brightness through /sys/class/backlight|shim: Linux backlight class and its sysfs attribute files"
+    "[linux] self-test: vga_switcheroo bound two GPUs and an audio function to a simulated ATPX/_DSM handler|shim: Linux vga_switcheroo for hybrid graphics (handler, GPU and audio clients, DDC switch)"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
-    "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx)"
+    "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx, the device has no MSI-X here)"
     "registered, read 16 random bytes|random bytes read through the Linux driver"
+)
+linux_graphics_checks=(
+    "[GPU] ocarina.drm=linux|ocarina.drm=linux: kernel/drm and the native virtio-gpu driver step aside"
+    ": bound to driver virtio_gpu|Linux virtio_gpu probed the virtio-gpu device"
+    "virtio-pci 0000:00:01.0: 3 MSI-X vectors|Linux virtio-pci: one MSI-X vector per queue plus config (pci_alloc_irq_vectors)"
+    "[drm] Initialized virtio_gpu|Linux DRM core registered /dev/dri/card0"
+    "[drm-test] driver virtio_gpu|drm_test opens card0 of Linux's DRM"
+    "[drm-test] page flip event received|Linux DRM KMS: dumb buffer scanout + page flip"
+    "[drm-test] cursor queue passed|Linux virtio_gpu: legacy cursor ioctls upload, move and hide the cursor"
+    "[drm-test] cursor plane passed|Linux virtio_gpu: the cursor plane appears with the hotspot cap and follows atomic commits"
+    "[drm-test] KMS test passed, console restored|Linux DRM KMS: CRTC restored"
+    "[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact|Linux DRM: 4 threads share one card0 file under the Linux lock"
+)
+linux_bochs_checks=(
+    ": bound to driver bochs-drm|Linux bochs probed QEMU's standard VGA (a second Linux DRM driver: GEM VRAM helpers)"
+    "[drm] Initialized bochs-drm|Linux DRM core registered bochs as /dev/dri/card0"
+    "[drm-test] driver bochs-drm|drm_test opens card0 of Linux's bochs driver"
+    "[drm-test] page flip event received|Linux bochs KMS: dumb buffer in VRAM scanned out, page flip"
+    "[drm-test] KMS test passed, console restored|Linux bochs KMS: CRTC restored"
+)
+# Two GPUs as on a hybrid laptop: virtio-gpu renders, cirrus-vga displays (docs/drivers/linux-driver-compatibility.md, "PRIME render offload").
+linux_prime_checks=(
+    ": bound to driver cirrus-qemu|Linux cirrus-qemu probed QEMU's Cirrus VGA (GEM shmem helpers)"
+    "[drm] Initialized cirrus-qemu|Linux DRM core registered cirrus-qemu next to virtio_gpu (two cards)"
+    "[drm-test] PRIME offload: cirrus-qemu scanned out a buffer virtio_gpu rendered|PRIME render offload: a virtio_gpu dma-buf imported and scanned out by cirrus-qemu, its pages shared"
 )
 wifi_checks=(
     "[linux] genetlink: family nl80211 registered|cfg80211 registers nl80211"
@@ -434,6 +463,16 @@ mesa_venus_checks=(
     "[vulkan-test] device: Virtio-GPU Venus|Vulkan: Mesa Venus finds the virtio-gpu device"
     "[vulkan-test] triangle rendered and read back correctly|Vulkan: triangle drawn through Venus, pixel read back"
 )
+linux_mesa_gl_checks=(
+    "[drm] features: +virgl|Linux virtio_gpu: host 3D (virgl) negotiated"
+    "GL_RENDERER: virgl|OpenGL ES on Linux virtio_gpu: libdrm finds the card through /sys, Mesa picks virgl"
+    "[gles-test] triangle rendered and read back correctly|OpenGL ES on Linux virtio_gpu: triangle drawn on the host GPU, pixel read back"
+)
+linux_mesa_venus_checks=(
+    "+resource_blob +host_visible|Linux virtio_gpu: blob resources in the host-visible region"
+    "[vulkan-test] device: Virtio-GPU Venus|Vulkan on Linux virtio_gpu: Mesa Venus finds the device"
+    "[vulkan-test] triangle rendered and read back correctly|Vulkan on Linux virtio_gpu: triangle drawn through Venus, pixel read back"
+)
 stack_checks=(
     "[EXCEPTION] stack protector: kernel stack corrupted|stack protector: a corrupted canary is caught"
     "[EXCEPTION] kernel stack overflow|guard page: a kernel stack overflow is reported instead of a triple fault"
@@ -638,10 +677,10 @@ ubsan_build_process=$!
 linux_compatibility_available=0
 if [ -f third_party/linux/source/.fetched ] && make linux-compatibility-fetch >/dev/null; then   # widens the checkout when a merge added Linux files
     if make -j"$(nproc)" linux-compatibility-iso >"$work_directory/linux_build.log" 2>&1; then
-        report PASS "Linux 6.18 virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
+        report PASS "Linux 6.18 DRM, virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
         linux_compatibility_available=1
     else
-        report FAIL "Linux 6.18 virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
+        report FAIL "Linux 6.18 DRM, virtio drivers, Wi-Fi stack and Wi-Fi drivers build against the shim"
         grep -E 'error' "$work_directory/linux_build.log" | head -20
     fi
 fi
@@ -674,6 +713,9 @@ write_expected_lines "$work_directory/hardware.expected" "${hardware_checks[@]}"
 write_expected_lines "$work_directory/virgl.expected" "${virgl_checks[@]}"
 write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_checks[@]}"
 write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
+write_expected_lines "$work_directory/linux_graphics.expected" "${linux_graphics_checks[@]}"
+write_expected_lines "$work_directory/linux_bochs.expected" "${linux_bochs_checks[@]}"
+write_expected_lines "$work_directory/linux_prime.expected" "${linux_prime_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
 write_expected_lines "$work_directory/power.expected" "${power_checks[@]}"
@@ -868,7 +910,7 @@ boot_until "$work_directory/bios.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/b
     -machine pc -cdrom ocarina.iso -m 512M -qmp unix:"$work_directory/bios-qmp.socket",server,nowait \
     -netdev user,id=network0 -device e1000,netdev=network0 &
 boot_until "$work_directory/uefi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/uefi.expected" -- \
-    -machine q35 -cpu "$PROTECTED_CPU" -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
+    -machine q35 -cpu "$PROTECTED_CPU" -smp 4 -bios "$FIRMWARE" -cdrom ocarina.iso -m 512M -vga virtio &
 boot_until "$work_directory/hardware.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/hardware.expected" -- \
     -machine q35 -smp 4 -m 6G -cdrom ocarina.iso "${cppc_table[@]}" \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
@@ -917,21 +959,36 @@ if [ "$virgl_available" -eq 1 ]; then
 fi
 if [ "$linux_compatibility_available" -eq 1 ]; then
     boot_until "$work_directory/linux.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux.expected" -- \
-        -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci &
+        -machine q35 -m 512M -cdrom third_party/linux/build/ocarina-linux-compatibility.iso -device virtio-rng-pci,vectors=0 &
     boot_until "$work_directory/wifi.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wifi.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU" -m 512M -nic none -cdrom third_party/linux/build/ocarina-linux-compatibility.iso \
         -drive file="$work_directory/wifi.img",if=none,id=wifi0,format=raw -device ide-hd,drive=wifi0,bus=ide.0 &
+    boot_until "$work_directory/linux_graphics.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_graphics.expected" -- \
+        -machine q35 -smp 4 -bios "$FIRMWARE" -m 512M -vga virtio -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
+    boot_until "$work_directory/linux_bochs.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_bochs.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -m 512M -vga std -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
+    boot_until "$work_directory/linux_prime.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_prime.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -m 512M -vga none -device cirrus-vga -device virtio-gpu-pci \
+        -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
 fi
 if [ "$venus_available" -eq 1 ]; then
     mesa_gpu_device=$VENUS_DEVICE
     write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}" "${mesa_venus_checks[@]}"
+    write_expected_lines "$work_directory/linux_mesa.expected" "${linux_mesa_gl_checks[@]}" "${linux_mesa_venus_checks[@]}"
 else
     mesa_gpu_device=virtio-vga-gl,hostmem=256M
     write_expected_lines "$work_directory/mesa.expected" "${mesa_gl_checks[@]}"
+    write_expected_lines "$work_directory/linux_mesa.expected" "${linux_mesa_gl_checks[@]}"
 fi
 if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/mesa.expected" -- \
         -machine q35 -bios "$FIRMWARE" -cdrom ocarina-test.iso -m 2G -vga none -device "$mesa_gpu_device" -display sdl,gl=on \
+        -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
+fi
+if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && [ "$linux_compatibility_available" -eq 1 ]; then
+    EXCLUSIVE=1 SDL_VIDEODRIVER=offscreen boot_until "$work_directory/linux_mesa.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_mesa.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -cdrom third_party/linux/build/ocarina-linux-graphics.iso -m 2G -vga none \
+        -device "$mesa_gpu_device" -display sdl,gl=on \
         -drive file="$work_directory/mesa.img",if=none,id=mesa0,format=raw -device ide-hd,drive=mesa0,bus=ide.0 &
 fi
 echo "OCARINA-WINE-HELLO-OK" >"$work_directory/wine.expected"
@@ -1035,6 +1092,12 @@ echo "== 7. Linux driver compatibility"
 if [ "$linux_compatibility_available" -eq 1 ]; then
     report_checks "$work_directory/linux.log" "${linux_compatibility_checks[@]}"
     expect_no_crash "$work_directory/linux.log" "no CPU exception or panic"
+    report_checks "$work_directory/linux_graphics.log" "${linux_graphics_checks[@]}"
+    expect_no_crash "$work_directory/linux_graphics.log" "no CPU exception or panic (Linux DRM, ocarina.drm=linux)"
+    report_checks "$work_directory/linux_bochs.log" "${linux_bochs_checks[@]}"
+    expect_no_crash "$work_directory/linux_bochs.log" "no CPU exception or panic (Linux bochs)"
+    report_checks "$work_directory/linux_prime.log" "${linux_prime_checks[@]}"
+    expect_no_crash "$work_directory/linux_prime.log" "no CPU exception or panic (Linux PRIME offload)"
 else
     echo "  SKIP Linux driver compatibility (run make linux-compatibility-fetch first)"
 fi
@@ -1099,6 +1162,11 @@ if [ "$virgl_available" -eq 1 ] && [ "$mesa_disk_ready" -eq 1 ] && grep -qF "[Oc
         echo "  SKIP Venus: host QEMU cannot run -device $VENUS_DEVICE (needs QEMU 9.2+ and virglrenderer with Venus and its render server, see docs/testing.md)"
     fi
     expect_no_crash "$work_directory/mesa.log" "no CPU exception (Mesa)"
+    if [ "$linux_compatibility_available" -eq 1 ]; then
+        report_checks "$work_directory/linux_mesa.log" "${linux_mesa_gl_checks[@]}"
+        if [ "$venus_available" -eq 1 ]; then report_checks "$work_directory/linux_mesa.log" "${linux_mesa_venus_checks[@]}"; fi
+        expect_no_crash "$work_directory/linux_mesa.log" "no CPU exception or panic (Mesa on Linux virtio_gpu)"
+    fi
 elif [ "$mesa_disk_ready" -ne 1 ]; then
     report FAIL "Mesa test disk (see tools/test/graphics/make_mesa_disk.sh)"
     tail -5 "$work_directory/mesa_disk.log"

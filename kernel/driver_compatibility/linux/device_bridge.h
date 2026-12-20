@@ -1,4 +1,4 @@
-/* kernel/driver_compatibility/linux/device_bridge.h — the bridge for Linux socket families, character devices, input devices and user memory (see docs/drivers/bluetooth.md). */
+/* kernel/driver_compatibility/linux/device_bridge.h — the bridge for Linux socket families, input devices and user memory (see docs/drivers/bluetooth.md). */
 #pragma once
 
 /* Plain C types only, like kernel_bridge.h; functions the shim implements are weak in the default kernel (docs/drivers/bluetooth.md). */
@@ -7,6 +7,8 @@
 /* Return the bytes NOT copied, like Linux raw_copy_*_user. */
 unsigned long linux_compatibility_user_read(void *destination, const void *user_source, unsigned long length);
 unsigned long linux_compatibility_user_write(void *user_destination, const void *source, unsigned long length);
+/* A NUL-terminated user string: its length, capacity when no NUL fits, or -EFAULT. */
+long          linux_compatibility_user_read_string(char *destination, const void *user_source, unsigned long capacity);
 /* CAP_* of the calling thread (credentials of a user thread; kernel threads have every capability). */
 int           linux_compatibility_capable(int capability);
 /* Thread-group id of the calling process (0 for kernel threads). */
@@ -14,7 +16,7 @@ int           linux_compatibility_process_id(void);
 /* A signal is pending for the calling user thread; a kernel thread never has one. */
 int           linux_compatibility_signal_pending(void);
 /* Blocks like linux_compatibility_thread_block, but a signal to the calling user thread also ends the sleep. */
-void          linux_compatibility_thread_block_interruptible(unsigned long wake_tick);
+void          linux_compatibility_thread_block_interruptible(unsigned long long wake_time);
 /* Mixes input-event timing into the random pool, credited with one bit like any interrupt sample. */
 void          linux_compatibility_random_add_input(const void *sample, unsigned long length);
 /* Ends the calling shim thread at once (kthread_exit); the kernel services thread frees it. */
@@ -75,25 +77,6 @@ void          linux_compatibility_socket_release(void *socket);
 void          linux_compatibility_socket_hold(void *socket);
 /* Implemented by the kernel: the shim socket behind a descriptor of the caller, held, or NULL (and *error) if it is none. */
 void         *linux_compatibility_socket_lookup(int descriptor, int *error);
-
-/* ── Character devices (misc devices) ─────────────────────────────────────────────────────────────── */
-typedef struct {
-    const char  *name;
-    unsigned int major;
-    unsigned int minor;
-    int          lock_free;   /* read, write and poll run without the kernel lock (docs/drivers/bluetooth.md, "Locking") */
-} linux_compatibility_character_node_t;
-
-/* Implemented by the kernel: /dev/<name>; NULL when it cannot be created. */
-void         *linux_compatibility_character_register(const linux_compatibility_character_node_t *node, void *device);
-void          linux_compatibility_character_unregister(void *node);
-/* Implemented by the shim (character_device.c); buffers are kernel memory. */
-int           linux_compatibility_character_open(void *device, int file_flags, void *poll_queue, void **file);
-long          linux_compatibility_character_read(void *file, void *buffer, unsigned long length);
-long          linux_compatibility_character_write(void *file, const void *buffer, unsigned long length);
-unsigned int  linux_compatibility_character_poll(void *file);
-long          linux_compatibility_character_ioctl(void *file, unsigned int request, unsigned long argument);
-void          linux_compatibility_character_release(void *file);
 
 /* ── Input devices: a Linux input_dev becomes a native /dev/input/eventN ──────────────────────────── */
 typedef struct {

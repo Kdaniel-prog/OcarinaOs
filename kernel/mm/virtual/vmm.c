@@ -293,7 +293,7 @@ static void mmio_release(range_node_t *node) {
 }
 
 /* Shared kernel VA for scattered RAM. Cache attributes must agree with the direct map. */
-void *vmm_map_page_array(const uint64_t *physical, uint32_t count) {
+void *vmm_map_page_array(const uint64_t *physical, uint32_t count, uint64_t memory_type) {
     if (!physical || !count) return NULL;
     range_gap_request_t request = {
         .length = (uint64_t)count * VMM_PAGE_SIZE, .alignment = VMM_PAGE_SIZE,
@@ -314,7 +314,8 @@ void *vmm_map_page_array(const uint64_t *physical, uint32_t count) {
             if (!directory || (directory[pd_idx(address)] & VMM_HUGE)) break;
             uint64_t *table = mmio_child_table(directory, pd_idx(address));
             if (!table) break;
-            table[pt_idx(address)] = physical[index] | VMM_PRESENT | VMM_WRITABLE | VMM_NX;
+            table[pt_idx(address)] = physical[index] | VMM_PRESENT | VMM_WRITABLE | VMM_NX |
+                                     (memory_type & (VMM_WRITE_THROUGH | VMM_CACHE_DISABLE | VMM_PAT_SMALL));
         }
     }
     spinlock_release_restore(&mmio_lock, flags);

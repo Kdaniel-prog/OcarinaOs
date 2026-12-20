@@ -661,8 +661,7 @@ pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *devic
     return pci_attach_interrupt_modes(device, handler, context, 0);
 }
 
-void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
-    pci_enable(device, PCI_COMMAND_INTERRUPT_DISABLE);
+void pci_disable_message_interrupts(const pci_device_t *device) {
     uint8_t msix_capability = pci_find_capability(device, PCI_CAPABILITY_MSIX, 0);
     if (msix_capability) {
         uint16_t control = pci_configuration_read16(device, (uint16_t)(msix_capability + 2));
@@ -673,6 +672,11 @@ void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handle
         uint16_t control = pci_configuration_read16(device, (uint16_t)(msi_capability + 2));
         pci_configuration_write16(device, (uint16_t)(msi_capability + 2), (uint16_t)(control & ~MSI_CONTROL_ENABLE));
     }
+}
+
+void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context) {
+    pci_enable(device, PCI_COMMAND_INTERRUPT_DISABLE);
+    pci_disable_message_interrupts(device);
     pci_attachment_t *attachment = &attachments[device - pci_devices];
     if (attachment->message_vector) idt_register_handler((uint8_t)(attachment->message_vector - 1), NULL, NULL);
     if (attachment->intx_line) pci_detach_legacy_interrupt(attachment->intx_line, handler, context);

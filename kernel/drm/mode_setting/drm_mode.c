@@ -20,6 +20,7 @@
 #define DRM_OVERLAY_ID            7
 #define DRM_CURSOR_PLANE_ID       8
 #define DRM_FIRST_FRAMEBUFFER_ID  16
+#define FRAMEBUFFER_ID_BATCH      32      /* framebuffer ids GETRESOURCES reads per mode_lock hold */
 #define DRM_MODE_MAX              2
 #define DRM_CRTC_MASK             1
 #define DRM_ENCODER_MASK          1
@@ -388,7 +389,7 @@ void drm_mode_file_release(drm_file_t *file) {
         if (framebuffer->owner == file) framebuffer_remove(framebuffer);
         id++;
     }
-    if (!file->render_node && file->was_master && !drm_device.master && !heads[output].enabled &&
+    if (!file->render_node && file->was_master && !drm_master() && !heads[output].enabled &&
         heads[output].mode_count && !commit_pending(output))
         scanout_set(output, &firmware_framebuffer, &(scanout_view_t){ 0, 0, &heads[output].modes[firmware_mode_index] });
     sleep_lock_release(&mode_lock);
@@ -439,16 +440,26 @@ static int id_store(uint64_t array, uint32_t capacity, uint32_t index, uint32_t 
     return put_user(id, array + (uint64_t)index * sizeof(uint32_t));
 }
 
-/* Lists the caller's own framebuffers, like Linux (file_priv->fbs); looked up again per id since a store can sleep. */
+/* Up to FRAMEBUFFER_ID_BATCH of the caller's framebuffer ids from *id on, read under mode_lock. */
+static uint32_t framebuffer_ids_collect(const drm_file_t *file, uint32_t *id, uint32_t *batch) {
+    uint32_t count = 0;
+    drm_framebuffer_t *framebuffer;
+    sleep_lock_acquire(&mode_lock);
+    for (; count < FRAMEBUFFER_ID_BATCH && (framebuffer = id_table_next(&framebuffers, id)); (*id)++)
+        if (framebuffer->owner == file) batch[count++] = *id;
+    sleep_lock_release(&mode_lock);
+    return count;
+}
+
+/* Lists the caller's own framebuffers, like Linux (file_priv->fbs); ids are stored in batches, since a store can sleep. */
 int64_t drm_mode_getresources(drm_file_t *file, void *data) {
     struct drm_mode_card_res *resources = data;
-    uint32_t count = 0;
-    uint32_t id = DRM_FIRST_FRAMEBUFFER_ID;
-    drm_framebuffer_t *framebuffer;
-    for (; (framebuffer = id_table_next(&framebuffers, &id)); id++) {
-        if (framebuffer->owner != file) continue;
-        if (id_store(resources->fb_id_ptr, resources->count_fbs, count++, id)) return -EFAULT;
-    }
+    uint32_t count = 0, id = DRM_FIRST_FRAMEBUFFER_ID, batch[FRAMEBUFFER_ID_BATCH], batch_count;
+    do {
+        batch_count = framebuffer_ids_collect(file, &id, batch);
+        for (uint32_t index = 0; index < batch_count; index++)
+            if (id_store(resources->fb_id_ptr, resources->count_fbs, count++, batch[index])) return -EFAULT;
+    } while (batch_count == FRAMEBUFFER_ID_BATCH);
     resources->count_fbs = count;
     for (unsigned i = 0; i < output_count; i++) {
         if (id_store(resources->crtc_id_ptr, resources->count_crtcs, i, output_id(i, DRM_CRTC_ID)) ||
@@ -503,7 +514,9 @@ int64_t drm_mode_getencoder(drm_file_t *file, void *data) {
     if (!valid_id(encoder->encoder_id, DRM_ENCODER_ID)) return -ENOENT;
     unsigned output = output_index(encoder->encoder_id);
     encoder->encoder_type = DRM_MODE_ENCODER_VIRTUAL;
+    sleep_lock_acquire(&mode_lock);
     encoder->crtc_id = heads[output].enabled ? output_id(output, DRM_CRTC_ID) : 0;
+    sleep_lock_release(&mode_lock);
     encoder->possible_crtcs = DRM_CRTC_MASK << output;
     encoder->possible_clones = DRM_ENCODER_MASK << output;
     return 0;
@@ -729,8 +742,8 @@ static void commit_queue(const commit_request_t *request, const kms_plan_t *plan
         request->file, frame_sequence(request->output) + 1, *plan, event, request->cookie
     };
     plan_framebuffers_reference(plan);
-    request->file->active_count++;
-    if (event) request->file->reserved_events++;
+    drm_file_activate(request->file);
+    if (event) drm_event_reserve(request->file);
     frame_timer_arm();
 }
 
@@ -796,7 +809,7 @@ static int refresh_outputs(void) {
 static void cancel_vblank(drm_file_t *file) {
     for (unsigned slot = 0; slot < VBLANK_SLOTS; slot++) if (vblank_events[slot].file == file) {
         vblank_events[slot].file = NULL;
-        file->reserved_events--;
+        drm_event_unreserve(file);
     }
 }
 
@@ -812,7 +825,7 @@ static drm_file_t *commit_complete(unsigned output) {
     if (plan_apply(output, &commit->plan)) serial_puts("[DRM] asynchronous commit failed\n");
     plan_framebuffers_release(&commit->plan);
     if (commit->event) {
-        file->reserved_events--;
+        drm_event_unreserve(file);
         vblank_event_send(output, file, DRM_EVENT_FLIP_COMPLETE, commit->cookie);
     }
     commit->file = NULL;
@@ -825,7 +838,7 @@ static void vblank_events_deliver(void) {
         unsigned output = vblank_events[slot].output;
         if (!listener || (int32_t)(frame_sequence(output) - vblank_events[slot].target) < 0) continue;
         vblank_events[slot].file = NULL;
-        listener->reserved_events--;
+        drm_event_unreserve(listener);
         vblank_event_send(output, listener, DRM_EVENT_VBLANK, vblank_events[slot].cookie);
     }
 }
@@ -859,7 +872,7 @@ static int64_t vblank_event_request(drm_file_t *file, unsigned output, uint32_t 
             vblank_events[slot].target = target;
             vblank_events[slot].cookie = cookie;
             vblank_events[slot].file = file;
-            file->reserved_events++;
+            drm_event_reserve(file);
             frame_timer_arm();
             result = 0;
             break;
@@ -1021,7 +1034,7 @@ static int framebuffer_layout_valid(const struct drm_mode_fb_cmd2 *command, cons
 /* The new framebuffer takes over the caller's reference on object. */
 static int64_t framebuffer_insert(drm_file_t *file, struct drm_mode_fb_cmd2 *command, gem_object_t *object) {
     drm_framebuffer_t *framebuffer = kmalloc(sizeof(drm_framebuffer_t));
-    if (!framebuffer || !id_table_allocate(&framebuffers, framebuffer, &framebuffer->id)) { kfree(framebuffer); return -ENOMEM; }
+    if (!framebuffer) return -ENOMEM;
     framebuffer->reference_count = 1;
     framebuffer->owner = file;
     framebuffer->object = object;
@@ -1031,6 +1044,10 @@ static int64_t framebuffer_insert(drm_file_t *file, struct drm_mode_fb_cmd2 *com
     framebuffer->pitch = command->pitches[0];
     framebuffer->pixel_format = command->pixel_format;
     framebuffer->host_owns_contents = object->is_3d;
+    sleep_lock_acquire(&mode_lock);
+    int added = id_table_allocate(&framebuffers, framebuffer, &framebuffer->id);
+    sleep_lock_release(&mode_lock);
+    if (!added) { kfree(framebuffer); return -ENOMEM; }
     command->fb_id = framebuffer->id;
     return 0;
 }
@@ -1123,7 +1140,7 @@ int64_t drm_mode_getfb2(drm_file_t *file, void *data) {
             .fb_id = fb->id, .width = fb->width, .height = fb->height,
             .pixel_format = fb->pixel_format, .pitches = { fb->pitch }
         };
-        result = fb->object && drm_device.master == file
+        result = fb->object && drm_master() == file
             ? drm_handle_duplicate(file, fb->object, &query->handles[0]) : 0;
     }
     sleep_lock_release(&mode_lock);

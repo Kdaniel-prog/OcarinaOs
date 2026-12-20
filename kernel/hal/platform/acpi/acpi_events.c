@@ -3,6 +3,7 @@
 #include "hal/platform/serial.h"
 #include "drivers/input/evdev/evdev.h"
 #include "power/system_power.h"
+#include "compatibility/linux/linux_uapi.h"
 #include "power/sleep/system_sleep.h"
 #include "hal/platform/acpi/sleep/acpi_sleep.h"
 #include <uacpi/acpi.h>
@@ -91,12 +92,16 @@ static uacpi_iteration_decision method_button_found(void *user, uacpi_namespace_
 }
 
 static evdev_device_t *lid_input;
+static int lid_state = -ENODEV;   // 1 open, 0 closed, read without a lock: one int written by the notify path
+
+int acpi_lid_state(void) { return __atomic_load_n(&lid_state, __ATOMIC_RELAXED); }
 
 /* Linux button.c reports _LID on every notify, so a missed close/open pair still ends in the right state. */
 static void lid_report(uacpi_namespace_node *node) {
     uacpi_u64 open;
     if (uacpi_eval_simple_integer(node, "_LID", &open) != UACPI_STATUS_OK) return;
     serial_puts(open ? "[ACPI] lid open\n" : "[ACPI] lid closed\n");
+    __atomic_store_n(&lid_state, open ? 1 : 0, __ATOMIC_RELAXED);
     if (open) system_sleep_wakeup_event();
     evdev_emit(lid_input, EV_SW, SW_LID, !open);
     evdev_emit(lid_input, EV_SYN, SYN_REPORT, 0);

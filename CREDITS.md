@@ -38,7 +38,7 @@ the row when they leave. The *About* page in Settings will show this list (phase
 ## Fetched at build time, never committed
 | Component | Used for | Author | License |
 |-----------|----------|--------|---------|
-| [Linux kernel](https://kernel.org) (sparse checkout in `third_party/linux/`) | Drivers, DRM allocators, scheduler, private GEM, GPUVM, drm_exec, TTM resource managers, DMA fences and reservations, the Bluetooth stack (`net/bluetooth`, `hci_vhci`, HID and input cores, ECDH) built against the Linux driver compatibility layer | Linus Torvalds and the Linux contributors | GPL-2.0 |
+| [Linux kernel](https://kernel.org) (sparse checkout in `third_party/linux/`) | Drivers, the DRM core and KMS helpers, GEM shmem and GEM VRAM helpers, dma-buf and sync_file, the `virtio_gpu`, `bochs` and `cirrus-qemu` drivers, DRM allocators and scheduler, GPUVM, drm_exec, TTM, i2c-algo-bit, the backlight class, vga_switcheroo, DMA fences and reservations, the Bluetooth stack (`net/bluetooth`, `hci_vhci`, HID and input cores, ECDH), built against the Linux driver compatibility layer | Linus Torvalds and the Linux contributors | GPL-2.0 |
 
 ## Build tools and tests only (not shipped)
 | Component | Used for | Author | License |

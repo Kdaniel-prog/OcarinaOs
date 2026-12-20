@@ -62,7 +62,7 @@ static int64_t file_mmap(address_space_t *space, open_file_t *file, region_reque
     uint64_t offset = request.file_offset;
     if (vn->ops && vn->ops->mmap_redirect) {
         int error = -EINVAL;
-        if (!(vn = vn->ops->mmap_redirect(file, &offset, &error))) return error;
+        if (!(vn = vn->ops->mmap_redirect(file, &offset, request.length, &error))) return error;
     } else {
         vnode_retain(vn);
     }

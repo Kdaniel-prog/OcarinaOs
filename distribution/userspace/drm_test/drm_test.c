@@ -6,7 +6,7 @@
 #define SYS_ioctl                 16
 #define O_RDWR                    2
 #define NAME_BUFFER_SIZE          32
-#define MODE_LIST_SIZE            4
+#define MODE_LIST_SIZE            64      /* Linux DRM copies the mode list only when all of it fits */
 #define FLIP_USER_DATA            0x0CA21AULL
 #define POLL_TIMEOUT_MILLISECONDS 1000
 #define VIRTIO_GPU_CAPSET_VIRGL   1
@@ -22,6 +22,7 @@
 #define COLOR_DEPTH               24
 #define DRM_PAGE_SIZE             4096
 #define ISOLATION_PATTERN         0x15014700u
+#define PRIME_PATTERN             0x0FF10AD0u
 #define MANY_OBJECTS              10000
 #define SMALL_DUMB_SIDE           32
 #define LARGE_DUMB_SIDE           4096    /* 64 MiB: 32 runs of 2 MiB, mapped page by page */
@@ -29,6 +30,7 @@
 #define EACCES                    13
 #define EBUSY                     16
 #define EINVAL                    22
+#define ERANGE                    34
 #define EOPNOTSUPP                95
 #define CURSOR_SIDE               64
 #define OVERLAY_PLANE_TYPE        0       /* Linux DRM_PLANE_TYPE_OVERLAY, PRIMARY and CURSOR */
@@ -37,20 +39,46 @@
 #define OVERLAY_SIDE              64
 #define PLANE_LIST_SIZE           48      /* three planes for each of up to 16 outputs */
 #define MICROSECONDS_PER_SECOND   1000000
+#define COMMAND_LINE_SIZE         512
 #define FRAME_MICROSECONDS_MINIMUM 16000  /* every advertised mode refreshes at 60 Hz: 16.67 ms */
 #define FRAME_MICROSECONDS_MAXIMUM 17400
 #define TIMED_FRAMES              3
 #define ARGB_DEPTH                32      /* legacy ADDFB depth 32 means ARGB8888 */
+#define SYS_clone                 56
+#define SYS_futex                 202
+#define FUTEX_WAIT                0
+#define FUTEX_WAKE                1
+#define CLONE_THREAD_FLAGS        0x50F00 /* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM */
+#define RACE_THREADS              4
+#define RACE_ROUNDS               64
+#define RACE_STACK_BYTES          16384
+#define RACE_PATTERN_STRIDE       0x01000000u
 
 typedef struct {
     uint32_t handle;
     uint32_t framebuffer_id;
+    uint32_t pitch;
     uint64_t size;
     uint32_t *pixels;
 } dumb_buffer_t;
 
+/* A card's first output: its CRTC, connector and encoder, the preferred mode, and the CRTC state to restore. */
+typedef struct {
+    uint32_t crtc_id, connector_id, encoder_id, crtc_count;
+    struct drm_mode_modeinfo modes[MODE_LIST_SIZE];
+    struct drm_mode_crtc saved;
+} output_t;
+
 static int64_t drm_ioctl(int file_descriptor, uint32_t request, void *argument) {
     return sc3(SYS_ioctl, file_descriptor, request, argument);
+}
+
+/* As libdrm's drmModeGetConnector: a first call without a mode list makes the driver probe the output (Linux DRM). */
+static int connector_get(int card, struct drm_mode_get_connector *query) {
+    struct drm_mode_get_connector probe = { .connector_id = query->connector_id };
+    uint32_t capacity = query->count_modes;
+    return drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &probe) || drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, query) ||
+           query->count_modes > capacity;
 }
 
 static void log_number(const char *prefix, uint32_t value, const char *suffix) {
@@ -70,7 +98,12 @@ static int fail(const char *step) {
     return 0;
 }
 
-static int version_check(int card) {
+/* The KMS driver under test: the firmware framebuffer, kernel/drm's virtio-gpu, or Linux's virtio_gpu, bochs or cirrus-qemu (ocarina.drm=linux). */
+typedef enum {
+    DRIVER_UNKNOWN, DRIVER_FIRMWARE, DRIVER_NATIVE_VIRTIO, DRIVER_LINUX_VIRTIO, DRIVER_LINUX_BOCHS, DRIVER_LINUX_CIRRUS
+} kms_driver_t;
+
+static kms_driver_t version_check(int card, int linux_graphics) {
     char name[NAME_BUFFER_SIZE];
     struct drm_version version;
     mem_set(&version, 0, sizeof(version));
@@ -79,12 +112,20 @@ static int version_check(int card) {
     version.name = (uint64_t)name;
     if (drm_ioctl(card, DRM_IOCTL_VERSION, &version)) return fail("DRM_IOCTL_VERSION (name)");
     name[version.name_len] = '\0';
-    serial_log("[drm-test] driver ");
-    serial_log(name);
-    log_number(" version ", (uint32_t)version.version_major, ".");
+    char prefix[NAME_BUFFER_SIZE + 32];   // one write: lines of programs starting at the same time cannot split it
+    char *end = prefix;
+    for (const char *text = "[drm-test] driver "; *text; text++) *end++ = *text;
+    for (const char *text = name; *text; text++) *end++ = *text;
+    for (const char *text = " version "; *text; text++) *end++ = *text;
+    *end = '\0';
+    log_number(prefix, (uint32_t)version.version_major, ".");
     log_number("", (uint32_t)version.version_minor, "\n");
-    if (str_eq(name, "simpledrm")) return 2;
-    return str_eq(name, "virtio_gpu") ? 1 : fail("driver name");
+    if (str_eq(name, "simpledrm")) return DRIVER_FIRMWARE;
+    if (str_eq(name, "bochs-drm") && linux_graphics) return DRIVER_LINUX_BOCHS;
+    if (str_eq(name, "cirrus-qemu") && linux_graphics) return DRIVER_LINUX_CIRRUS;
+    if (str_eq(name, "virtio_gpu")) return linux_graphics ? DRIVER_LINUX_VIRTIO : DRIVER_NATIVE_VIRTIO;
+    fail("driver name");
+    return DRIVER_UNKNOWN;
 }
 
 static int dumb_buffer_create(int card, const struct drm_mode_modeinfo *mode, uint32_t color, dumb_buffer_t *buffer) {
@@ -97,6 +138,7 @@ static int dumb_buffer_create(int card, const struct drm_mode_modeinfo *mode, ui
     struct drm_mode_map_dumb map = { create.handle, 0, 0 };
     if (drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map)) return fail("MODE_MAP_DUMB");
     buffer->handle = create.handle;
+    buffer->pitch = create.pitch;
     buffer->size = create.size;
     buffer->pixels = (uint32_t *)sys_mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
     if ((int64_t)buffer->pixels < 0) return fail("mmap of dumb buffer");
@@ -123,8 +165,8 @@ static int crtc_set(int card, uint32_t crtc_id, uint32_t framebuffer_id, uint32_
     crtc.crtc_id = crtc_id;
     crtc.fb_id = framebuffer_id;
     crtc.set_connectors_ptr = (uint64_t)connector_id;
-    crtc.count_connectors = 1;
-    crtc.mode_valid = 1;
+    crtc.count_connectors = framebuffer_id != 0;   // no framebuffer: the CRTC goes off, without connectors or mode
+    crtc.mode_valid = framebuffer_id != 0;
     const uint8_t *source = (const uint8_t *)mode;
     uint8_t *destination = (uint8_t *)&crtc.mode;
     for (uint64_t index = 0; index < sizeof(*mode); index++) destination[index] = source[index];
@@ -320,19 +362,6 @@ static int64_t reply_microseconds(const union drm_wait_vblank *wait) {
     return wait->reply.tval_sec * MICROSECONDS_PER_SECOND + wait->reply.tval_usec;
 }
 
-/* Linux 6.8: an atomic client sees the virtualized cursor plane only after it promises to set the hotspot. */
-static uint32_t cursor_plane_find(int card) {
-    uint32_t planes[PLANE_LIST_SIZE];
-    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources)) return 0;
-    uint32_t without_cursor = resources.count_planes;
-    struct drm_set_client_cap cap = { DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1 };
-    resources.count_planes = PLANE_LIST_SIZE;
-    if (drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &cap) || drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) ||
-        resources.count_planes != without_cursor + without_cursor / 2 || resources.count_planes > PLANE_LIST_SIZE) return 0;
-    uint32_t cursor = planes[without_cursor];
-    return property_find(card, cursor, "type").value == CURSOR_PLANE_TYPE ? cursor : 0;
-}
 
 static int64_t cursor_commit(int card, uint32_t cursor, const uint32_t *props, const uint64_t *values) {
     uint32_t count = 0;
@@ -348,6 +377,26 @@ static int64_t cursor_commit(int card, uint32_t cursor, const uint32_t *props, c
     if (sys_poll(&poll_entry, 1, POLL_TIMEOUT_MILLISECONDS) != 1 || sys_read(card, &event, sizeof(event)) != sizeof(event) ||
         event.base.type != DRM_EVENT_FLIP_COMPLETE || event.user_data != FLIP_USER_DATA) return -EBUSY;
     return 0;
+}
+
+/* The first plane of a type that can show on the first CRTC. */
+static uint32_t plane_of_type(int card, uint64_t type) {
+    uint32_t planes[PLANE_LIST_SIZE];
+    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) || resources.count_planes > PLANE_LIST_SIZE) return 0;
+    for (unsigned index = 0; index < resources.count_planes; index++) {
+        struct drm_mode_get_plane plane = { .plane_id = planes[index] };
+        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || !(plane.possible_crtcs & 1)) continue;
+        if (property_find(card, planes[index], "type").value == type) return planes[index];
+    }
+    return 0;
+}
+
+/* Linux 6.8: an atomic client sees the virtualized cursor plane only after it promises to set the hotspot. */
+static uint32_t cursor_plane_find(int card) {
+    struct drm_set_client_cap cap = { DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1 };
+    if (plane_of_type(card, CURSOR_PLANE_TYPE) || drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &cap)) return 0;
+    return plane_of_type(card, CURSOR_PLANE_TYPE);
 }
 
 /* Shows, moves and replaces a 64x64 ARGB cursor through atomic commits; RMFB switches the plane off. */
@@ -368,7 +417,8 @@ static int cursor_plane_check(int card, uint32_t crtc_id) {
     uint64_t values[] = { argb.fb_id, crtc_id, (uint64_t)-8, 40, CURSOR_SIDE, CURSOR_SIDE,
                           (uint64_t)CURSOR_SIDE << 16, (uint64_t)CURSOR_SIDE << 16, 8, 8 };
     values[4] = CURSOR_SIDE / 2;
-    if (cursor_commit(card, cursor, props, values) != -EINVAL) return fail("scaled cursor accepted");
+    int64_t scaled = cursor_commit(card, cursor, props, values);   // Linux's plane check answers -ERANGE, kernel/drm -EINVAL
+    if (scaled != -EINVAL && scaled != -ERANGE) return fail("scaled cursor accepted");
     values[4] = CURSOR_SIDE;
     if (cursor_commit(card, cursor, props, values)) return fail("cursor plane show");
     struct drm_mode_get_plane plane = { .plane_id = cursor };
@@ -401,19 +451,6 @@ static int vblank_timing_check(int card) {
     if (frames < TIMED_FRAMES || elapsed < frames * FRAME_MICROSECONDS_MINIMUM || elapsed > frames * FRAME_MICROSECONDS_MAXIMUM)
         return fail("vblank timestamps");
     return 1;
-}
-
-/* The first plane of a type that can show on the first CRTC. */
-static uint32_t plane_of_type(int card, uint64_t type) {
-    uint32_t planes[PLANE_LIST_SIZE];
-    struct drm_mode_get_plane_res resources = { (uint64_t)planes, PLANE_LIST_SIZE };
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources) || resources.count_planes > PLANE_LIST_SIZE) return 0;
-    for (unsigned index = 0; index < resources.count_planes; index++) {
-        struct drm_mode_get_plane plane = { .plane_id = planes[index] };
-        if (drm_ioctl(card, DRM_IOCTL_MODE_GETPLANE, &plane) || !(plane.possible_crtcs & 1)) continue;
-        if (property_find(card, planes[index], "type").value == type) return planes[index];
-    }
-    return 0;
 }
 
 static int64_t plane_commit(int card, uint32_t plane, const uint32_t *props, const uint64_t *values) {
@@ -483,7 +520,7 @@ static int cross_output_check(int card, uint32_t framebuffer_id) {
     return 1;
 }
 
-static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
+static int vblank_check(int card, uint32_t crtc_id) {
     if (!vblank_timing_check(card)) return 0;
     union drm_wait_vblank wait;
     wait.request.type = DRM_VBLANK_EVENT | DRM_VBLANK_RELATIVE;
@@ -496,7 +533,11 @@ static int timing_and_cursor(int card, uint32_t crtc_id, int virtio) {
         event.user_data != FLIP_USER_DATA || event.crtc_id != crtc_id || event.base.type != DRM_EVENT_VBLANK)
         return fail("vblank event");
     serial_log("[drm-test] software vblank and async flip passed\n");
-    if (!virtio) return 1;
+    return 1;
+}
+
+/* The legacy cursor ioctls, then the cursor plane through atomic commits (the virtio-gpu cursor queue in both drivers). */
+static int cursor_check(int card, uint32_t crtc_id) {
     struct drm_mode_modeinfo size = { .hdisplay = 64, .vdisplay = 64 };
     dumb_buffer_t image;
     if (!dumb_buffer_create(card, &size, 0xffff0044U, &image)) return 0;
@@ -526,7 +567,7 @@ static int second_output_check(int card, uint32_t connector, uint32_t crtc_id) {
             struct drm_mode_get_connector query = {
                 .connector_id = connector, .modes_ptr = (uint64_t)modes, .count_modes = MODE_LIST_SIZE
             };
-            if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &query)) return fail("hotplug probe");
+            if (connector_get(card, &query)) return fail("hotplug probe");
             if (phase ? (!query.count_modes && query.connection == 2) :
                 (query.count_modes && query.connection == DRM_MODE_CONNECTED && modes[0].hdisplay == 800 && modes[0].vdisplay == 600)) {
                 changed = 1;
@@ -569,37 +610,49 @@ static int multiple_outputs_check(int card, uint32_t crtc_id) {
     return 1;
 }
 
-static int modeset_test(int card, int virtio) {
-    uint32_t crtc_id = 0, connector_id = 0, encoder_id = 0;
-    struct drm_mode_card_res resources;
-    mem_set(&resources, 0, sizeof(resources));
-    resources.crtc_id_ptr = (uint64_t)&crtc_id;
-    resources.connector_id_ptr = (uint64_t)&connector_id;
-    resources.encoder_id_ptr = (uint64_t)&encoder_id;
-    resources.count_crtcs = resources.count_connectors = resources.count_encoders = 1;
+/* kernel/drm's plane layout, formats and vblank timing; any driver's overlay plane and the virtio-gpu cursor. */
+static int planes_check(const kms_setup_t *setup, kms_driver_t driver) {
+    int card = setup->card;
+    uint32_t crtc_id = setup->crtc_id;
+    struct drm_set_client_cap atomic = { DRM_CLIENT_CAP_ATOMIC, 1 };
+    int native = driver == DRIVER_FIRMWARE || driver == DRIVER_NATIVE_VIRTIO;
+    if (!native && drm_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &atomic)) return fail("atomic cap");
+    if (native && !atomic_check(setup)) return 0;
+    if ((native || plane_of_type(card, OVERLAY_PLANE_TYPE)) && !overlay_lifetime_check(card, crtc_id)) return 0;
+    if (native && (!cross_output_check(card, setup->back->framebuffer_id) || !vblank_check(card, crtc_id))) return 0;
+    return driver == DRIVER_NATIVE_VIRTIO || driver == DRIVER_LINUX_VIRTIO ? cursor_check(card, crtc_id) : 1;
+}
+
+static int output_find(int card, output_t *output) {
+    mem_set(output, 0, sizeof(*output));
+    struct drm_mode_card_res resources = {
+        .crtc_id_ptr = (uint64_t)&output->crtc_id, .connector_id_ptr = (uint64_t)&output->connector_id,
+        .encoder_id_ptr = (uint64_t)&output->encoder_id, .count_crtcs = 1, .count_connectors = 1, .count_encoders = 1,
+    };
     if (drm_ioctl(card, DRM_IOCTL_MODE_GETRESOURCES, &resources)) return fail("MODE_GETRESOURCES");
     log_number("[drm-test] resources: crtcs=", resources.count_crtcs, "");
     log_number(" connectors=", resources.count_connectors, "");
     log_number(" encoders=", resources.count_encoders, "\n");
-
-    if (resources.count_crtcs > 1 && !multiple_outputs_check(card, crtc_id)) return 0;
-    struct drm_mode_modeinfo modes[MODE_LIST_SIZE];
-    struct drm_mode_get_connector connector;
-    mem_set(&connector, 0, sizeof(connector));
-    connector.connector_id = connector_id;
-    connector.modes_ptr = (uint64_t)modes;
-    connector.count_modes = MODE_LIST_SIZE;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCONNECTOR, &connector) || connector.count_modes == 0)
-        return fail("MODE_GETCONNECTOR");
-    struct drm_mode_get_encoder encoder;
-    mem_set(&encoder, 0, sizeof(encoder));
-    encoder.encoder_id = encoder_id;
+    output->crtc_count = resources.count_crtcs;
+    struct drm_mode_get_connector connector = {
+        .connector_id = output->connector_id, .modes_ptr = (uint64_t)output->modes, .count_modes = MODE_LIST_SIZE,
+    };
+    if (connector_get(card, &connector) || connector.count_modes == 0) return fail("MODE_GETCONNECTOR");
+    struct drm_mode_get_encoder encoder = { .encoder_id = output->encoder_id };
     if (drm_ioctl(card, DRM_IOCTL_MODE_GETENCODER, &encoder)) return fail("MODE_GETENCODER");
-    struct drm_mode_crtc saved;
-    mem_set(&saved, 0, sizeof(saved));
-    saved.crtc_id = crtc_id;
-    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &saved) || !saved.mode_valid) return fail("MODE_GETCRTC");
+    output->saved.crtc_id = output->crtc_id;
+    if (drm_ioctl(card, DRM_IOCTL_MODE_GETCRTC, &output->saved) || (output->saved.fb_id && !output->saved.mode_valid))
+        return fail("MODE_GETCRTC");
+    return 1;
+}
 
+static int modeset_test(int card, kms_driver_t driver) {
+    output_t output;
+    if (!output_find(card, &output)) return 0;
+    uint32_t crtc_id = output.crtc_id, connector_id = output.connector_id;
+    struct drm_mode_modeinfo *modes = output.modes;
+    struct drm_mode_crtc saved = output.saved;
+    if (output.crtc_count > 1 && !multiple_outputs_check(card, crtc_id)) return 0;
     dumb_buffer_t front, back;
     if (!dumb_buffer_create(card, &modes[0], 0x00203060, &front) || !dumb_buffer_create(card, &modes[0], 0x00602030, &back))
         return 0;
@@ -609,9 +662,7 @@ static int modeset_test(int card, int virtio) {
     log_number("[drm-test] dumb buffer ", modes[0].hdisplay, "x");
     log_number("", modes[0].vdisplay, " scanned out\n");
     kms_setup_t setup = { card, crtc_id, connector_id, &modes[0], &front, &back };
-    if (!atomic_check(&setup)) return 0;
-    if (!overlay_lifetime_check(card, crtc_id) || !cross_output_check(card, back.framebuffer_id)) return 0;
-    if (!timing_and_cursor(card, crtc_id, virtio)) return 0;
+    if (!planes_check(&setup, driver)) return 0;
     if (!page_flip_check(card, crtc_id, back.framebuffer_id)) return 0;
 
     struct drm_mode_closefb closefb = { .fb_id = back.framebuffer_id };
@@ -645,6 +696,57 @@ static int prime_share_check(int card, int other, uint32_t handle, uint64_t offs
     sys_munmap(pixels, DRM_PAGE_SIZE);
     struct drm_gem_close close = { import.handle, 0 };
     return drm_ioctl(other, DRM_IOCTL_GEM_CLOSE, &close) == 0 ? 1 : fail("GEM_CLOSE of an imported buffer");
+}
+
+/* The display card scans out the imported buffer (its blit maps it through the dma-buf); the dma-buf maps the render card's pages. */
+static int offload_scanout_check(int display, const output_t *output, const dumb_buffer_t *rendered, const struct drm_prime_handle *import) {
+    const struct drm_mode_modeinfo *mode = &output->modes[0];
+    struct drm_mode_fb_cmd framebuffer = { 0, mode->hdisplay, mode->vdisplay, rendered->pitch, BYTES_PER_PIXEL * 8, COLOR_DEPTH, import->handle };
+    if (drm_ioctl(display, DRM_IOCTL_MODE_ADDFB, &framebuffer)) return fail("ADDFB of the imported buffer");
+    uint32_t connector_id = output->connector_id;
+    int passed = crtc_set(display, output->crtc_id, framebuffer.fb_id, &connector_id, mode) ? 1 : fail("SETCRTC of the imported buffer");
+    uint32_t *pixels = passed ? (uint32_t *)sys_mmap(NULL, rendered->size, PROT_READ, MAP_SHARED, import->fd, 0) : NULL;
+    if ((int64_t)pixels < 0) {
+        pixels = NULL;
+        passed = fail("mmap of the dma-buf");
+    }
+    rendered->pixels[1] = PRIME_PATTERN;   // drawn after the import: both cards see one set of pages
+    if (pixels && (pixels[0] != rendered->pixels[0] || pixels[1] != PRIME_PATTERN)) passed = fail("the dma-buf mapping shows other pixels");
+    if (pixels) sys_munmap(pixels, rendered->size);
+    connector_id = output->connector_id;
+    if (!crtc_set(display, output->crtc_id, output->saved.fb_id, &connector_id, &output->saved.mode)) passed = fail("restore SETCRTC");
+    drm_ioctl(display, DRM_IOCTL_MODE_RMFB, &framebuffer.fb_id);
+    return passed;
+}
+
+/* PRIME render offload as on a hybrid laptop: the render card's buffer goes through a dma-buf to the display card. */
+static int offload_check(int render, int display) {
+    output_t output;
+    dumb_buffer_t rendered;
+    if (!output_find(display, &output) || !dumb_buffer_create(render, &output.modes[0], 0x00406080, &rendered)) return 0;
+    struct drm_prime_handle export = { rendered.handle, DRM_CLOEXEC | DRM_RDWR, -1 };
+    struct drm_prime_handle import = { 0, 0, -1 };
+    int passed = drm_ioctl(render, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export) == 0 ? 1 : fail("PRIME_HANDLE_TO_FD on the render card");
+    import.fd = export.fd;
+    if (passed && drm_ioctl(display, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import)) passed = fail("PRIME_FD_TO_HANDLE on the display card");
+    if (passed) passed = offload_scanout_check(display, &output, &rendered, &import);
+    struct drm_gem_close close = { import.handle, 0 };
+    if (import.handle) drm_ioctl(display, DRM_IOCTL_GEM_CLOSE, &close);
+    if (export.fd >= 0) sys_close(export.fd);
+    dumb_buffer_destroy(render, &rendered);
+    if (passed) serial_log("[drm-test] PRIME offload: cirrus-qemu scanned out a buffer virtio_gpu rendered\n");
+    return passed;
+}
+
+/* card0 and card1 are virtio_gpu and cirrus-qemu in either order (the order their drivers registered). */
+static void offload_test(int card, kms_driver_t driver) {
+    int other = (int)sys_open("/dev/dri/card1", O_RDWR);
+    if (other < 0) return;
+    kms_driver_t other_driver = version_check(other, 1);
+    if (driver == DRIVER_LINUX_VIRTIO && other_driver == DRIVER_LINUX_CIRRUS) offload_check(card, other);
+    else if (driver == DRIVER_LINUX_CIRRUS && other_driver == DRIVER_LINUX_VIRTIO) offload_check(other, card);
+    else fail("a second card that is not the other one of virtio_gpu and cirrus-qemu");
+    sys_close(other);
 }
 
 /* Each open file is its own DRM client (GFX-1, REV-4): a second one can neither map nor name the first one's buffer. */
@@ -826,25 +928,136 @@ static int render_test(void) {
     return passed;
 }
 
+/* ── Race check: threads of one process share the card file (docs/drivers/graphics.md, "Locking") ── */
+
+typedef struct {
+    int card;
+    uint32_t pattern;
+    int passed;
+} race_worker_t;
+
+static race_worker_t race_workers[RACE_THREADS];
+static uint8_t race_stacks[RACE_THREADS][RACE_STACK_BYTES] __attribute__((aligned(16)));
+static int race_running;
+
+/* A thread on its own stack: it runs entry(argument), then exits alone (SYS_exit, not exit_group). */
+static int64_t thread_start(void (*entry)(void *), void *argument, uint8_t *stack_top) {
+    register void (*entry_register)(void *) __asm__("r12") = entry;
+    register void *argument_register __asm__("r13") = argument;
+    register int64_t zero_r10 __asm__("r10") = 0;
+    register int64_t zero_r8 __asm__("r8") = 0;
+    int64_t result = SYS_clone;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "xor %%ebp, %%ebp\n\t"
+                     "mov %%r13, %%rdi\n\t"
+                     "call *%%r12\n\t"
+                     "mov $60, %%eax\n\t"
+                     "xor %%edi, %%edi\n\t"
+                     "syscall\n\t"
+                     "1:"
+                     : "+a"(result)
+                     : "D"(CLONE_THREAD_FLAGS), "S"(stack_top), "d"(0), "r"(zero_r10), "r"(zero_r8),
+                       "r"(entry_register), "r"(argument_register)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+/* One buffer's life: create, map and fill, PRIME out and back in (same handle), a core ioctl, verify, close. */
+static int race_round(int card, uint32_t pattern) {
+    struct drm_mode_create_dumb create;
+    if (!dumb_create(card, SMALL_DUMB_SIDE, &create)) return 0;
+    struct drm_mode_map_dumb map = { create.handle, 0, 0 };
+    uint32_t *pixels = drm_ioctl(card, DRM_IOCTL_MODE_MAP_DUMB, &map) ? (uint32_t *)-1
+        : (uint32_t *)sys_mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (int64_t)map.offset);
+    int passed = (int64_t)pixels >= 0;
+    uint64_t words = create.size / BYTES_PER_PIXEL;
+    for (uint64_t index = 0; passed && index < words; index++) pixels[index] = pattern + (uint32_t)index;
+    struct drm_prime_handle export = { create.handle, DRM_CLOEXEC | DRM_RDWR, -1 };
+    passed = passed && !drm_ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export);
+    struct drm_prime_handle import = { 0, 0, export.fd };
+    passed = passed && !drm_ioctl(card, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import) && import.handle == create.handle;
+    if (export.fd >= 0) sys_close(export.fd);
+    struct drm_get_cap capability = { DRM_CAP_DUMB_BUFFER, 0 };
+    passed = passed && !drm_ioctl(card, DRM_IOCTL_GET_CAP, &capability) && capability.value == 1;
+    for (uint64_t index = 0; passed && index < words; index++) passed = pixels[index] == pattern + (uint32_t)index;
+    if ((int64_t)pixels >= 0) sys_munmap(pixels, create.size);
+    struct drm_mode_destroy_dumb destroy = { create.handle };
+    return drm_ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) == 0 && passed;
+}
+
+static void race_worker(void *argument) {
+    race_worker_t *worker = argument;
+    worker->passed = 1;
+    for (uint32_t round = 0; round < RACE_ROUNDS && worker->passed; round++)
+        worker->passed = race_round(worker->card, worker->pattern + round * SMALL_DUMB_SIDE * SMALL_DUMB_SIDE);
+    __atomic_sub_fetch(&race_running, 1, __ATOMIC_RELEASE);
+    sc3(SYS_futex, &race_running, FUTEX_WAKE, 1);
+}
+
+/* KLOCK-1 stage 7: DRM ioctls run without the kernel lock, so threads really meet in the handle and object tables. */
+static int race_check(int card) {
+    __atomic_store_n(&race_running, RACE_THREADS, __ATOMIC_RELEASE);
+    for (int index = 0; index < RACE_THREADS; index++) {
+        race_workers[index] = (race_worker_t){ card, (uint32_t)index * RACE_PATTERN_STRIDE, 0 };
+        if (thread_start(race_worker, &race_workers[index], race_stacks[index] + RACE_STACK_BYTES) < 0) {
+            __atomic_sub_fetch(&race_running, RACE_THREADS - index, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    int running;
+    while ((running = __atomic_load_n(&race_running, __ATOMIC_ACQUIRE)) != 0) sc4(SYS_futex, &race_running, FUTEX_WAIT, running, NULL);
+    for (int index = 0; index < RACE_THREADS; index++)
+        if (!race_workers[index].passed) return fail("4 threads racing GEM create, map, PRIME and close");
+    serial_log("[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact\n");
+    return 1;
+}
+
+static int text_contains(const char *text, const char *word) {
+    for (; *text; text++) {
+        const char *left = text, *right = word;
+        while (*right && *left == *right) { left++; right++; }
+        if (!*right) return 1;
+    }
+    return 0;
+}
+
+static int linux_graphics(void) {
+    char command_line[COMMAND_LINE_SIZE];
+    int file = (int)sys_open("/proc/cmdline", 0);
+    int64_t length = file >= 0 ? sys_read(file, command_line, sizeof(command_line) - 1) : -1;
+    if (file >= 0) sys_close(file);
+    if (length < 0) return 0;
+    command_line[length] = '\0';
+    return text_contains(command_line, "ocarina.drm=linux");
+}
+
 void drm_test_main(void) {
     int card = (int)sys_open("/dev/dri/card0", O_RDWR);
     if (card < 0) {
         serial_log("[drm-test] no /dev/dri/card0, skipped\n");
         return;
     }
-    int driver = version_check(card);
-    if (driver == 2) {
+    kms_driver_t driver = version_check(card, linux_graphics());
+    if (driver == DRIVER_FIRMWARE) {
         int marker = (int)sys_open("/boot/graphics_runtime", 0);
         if (marker < 0) marker = (int)sys_open("/boot/kms-test", 0);
         if (marker >= 0) {
             sys_close(marker);
-            if (modeset_test(card, 0)) serial_log("[drm-test] firmware KMS passed\n");
+            if (modeset_test(card, DRIVER_FIRMWARE)) serial_log("[drm-test] firmware KMS passed\n");
         }
         sys_close(card);
         return;
     }
-    int passed = driver && modeset_test(card, 1) && isolation_check(card) && large_buffer_check(card) &&
-                 many_objects_check();
+    if (driver == DRIVER_LINUX_VIRTIO || driver == DRIVER_LINUX_BOCHS || driver == DRIVER_LINUX_CIRRUS) {
+        if (modeset_test(card, driver) && driver == DRIVER_LINUX_VIRTIO) race_check(card);
+        offload_test(card, driver);
+        sys_close(card);
+        return;
+    }
+    int passed = driver == DRIVER_NATIVE_VIRTIO && modeset_test(card, DRIVER_NATIVE_VIRTIO) && isolation_check(card) && large_buffer_check(card) &&
+                 many_objects_check() && race_check(card);
     sys_close(card);
     if (passed && render_test()) serial_log("[drm-test] all checks passed\n");
 }

@@ -8,6 +8,7 @@
 #include "mm/physical/pmm.h"
 #include "mm/virtual/vmm.h"
 #include "sched/sched.h"
+#include "lib/locks/sleep_lock.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -150,14 +151,14 @@ typedef struct __attribute__((packed)) { virtio_gpu_ctrl_hdr_t hdr; uint32_t map
 
 /* One command in flight: its page holds the indirect descriptor table, the command and the response. */
 typedef struct {
-    uint8_t      *page;                 /* allocated on first use */
+    uint8_t      *page;                 /* allocated on first use, stored atomically (command_slot scans every slot) */
     uint64_t      physical_address;
     volatile virtqueue_descriptor_t *table;
     dma_buffer_t  long_table;           /* indirect table of a chain longer than SLOT_TABLE_ENTRIES */
     uint64_t      long_table_pages;
     uint32_t      entry_count;
-    uint64_t      fence_id;             /* fence of the command in flight, 0 once the device answered */
-    int           completed;
+    uint64_t      fence_id;             /* under queue_lock: fence of the command in flight, 0 once the device answered */
+    int           completed;            /* set under queue_lock when the device answered */
     int           abandoned;            /* timed out: the device may still use the page, so it is never reused */
     int           next_free;
 } command_slot_t;
@@ -173,6 +174,7 @@ static virtio_device_t transport;
 static virtqueue_t control_queue, cursor_queue;
 static int cursor_ready;
 static void *cursor_page;
+static sleep_lock_t cursor_lock = SLEEP_LOCK_INITIALIZER;   /* the one cursor command and its page */
 static virtio_gpu_display_t outputs[VIRTIO_GPU_MAX_SCANOUTS];
 static uint64_t host_visible_physical;
 static uint64_t host_visible_size;
@@ -180,6 +182,9 @@ static uint64_t host_visible_size;
 static command_slot_t command_slots[COMMAND_SLOT_MAX];
 static uint32_t slot_count;
 static int free_slot_head = -1;
+static spinlock_t slot_lock = SPINLOCK_INITIALIZER;    /* the free slot list */
+/* The control ring, completions and fence ids; the interrupt handler completes commands under it. */
+static spinlock_t queue_lock = SPINLOCK_INITIALIZER;
 static wait_queue_t slot_wait_queue = WAIT_QUEUE_INITIALIZER;
 static wait_queue_t completion_wait_queue = WAIT_QUEUE_INITIALIZER;
 static uint8_t failed_command[SLOT_COMMAND_SIZE_MAX];   /* filled and dropped when no slot can be had */
@@ -232,38 +237,13 @@ static void configuration_interrupt(void *context) {
     if (display_change_handler) display_change_handler();
 }
 
-static void control_queue_interrupt(void *context) {
-    (void)context;
-    __atomic_store_n(&control_interrupt_seen, 1, __ATOMIC_RELEASE);
-    wait_queue_wake_all(&completion_wait_queue);
-}
+static int device_failed_get(void) { return __atomic_load_n(&device_failed, __ATOMIC_ACQUIRE); }
 
-static int slot_available(void *context) {
-    (void)context;
-    return __atomic_load_n(&free_slot_head, __ATOMIC_ACQUIRE) >= 0 || __atomic_load_n(&device_failed, __ATOMIC_ACQUIRE);
-}
-
-/* The kernel lock guards the free list; it is dropped only while a thread sleeps here or in slot_wait. */
-static command_slot_t *slot_acquire(void) {
-    while (free_slot_head < 0 && !device_failed) wait_queue_wait(&slot_wait_queue, slot_available, NULL);
-    if (device_failed) return NULL;
-    command_slot_t *slot = &command_slots[free_slot_head];
-    free_slot_head = slot->next_free;
-    return slot;
-}
-
-static void slot_release(command_slot_t *slot) {
-    slot->next_free = free_slot_head;
-    free_slot_head = (int)(slot - command_slots);
-    wait_queue_wake_all(&slot_wait_queue);
-}
-
-static int slot_index(const command_slot_t *slot) { return (int)(slot - command_slots); }
-
-/* Collects every finished command, whichever thread waits for it. */
-static void used_ring_drain(void) {
+/* Marks every finished command, whichever thread waits for it; 1 if any finished. */
+static int used_ring_drain(void) {
     uint32_t descriptor_index, length;
     int drained = 0;
+    uint64_t flags = spinlock_acquire_save(&queue_lock);
     while (virtio_transport_queue_next_used(&control_queue, &descriptor_index, &length)) {
         if (descriptor_index < slot_count) {
             command_slots[descriptor_index].fence_id = 0;
@@ -271,8 +251,53 @@ static void used_ring_drain(void) {
         }
         drained = 1;
     }
-    if (drained) wait_queue_wake_all(&completion_wait_queue);
+    spinlock_release_restore(&queue_lock, flags);
+    return drained;
 }
+
+/* Completes the control queue's commands; the cursor queue's waiter checks its own ring. */
+static void control_queue_interrupt(void *context) {
+    (void)context;
+    __atomic_store_n(&control_interrupt_seen, 1, __ATOMIC_RELEASE);
+    used_ring_drain();
+    wait_queue_wake_all(&completion_wait_queue);
+}
+
+static int slot_available(void *context) {
+    (void)context;
+    return __atomic_load_n(&free_slot_head, __ATOMIC_ACQUIRE) >= 0 || device_failed_get();
+}
+
+static command_slot_t *slot_take(void) {
+    command_slot_t *slot = NULL;
+    uint64_t flags = spinlock_acquire_save(&slot_lock);
+    if (free_slot_head >= 0) {
+        slot = &command_slots[free_slot_head];
+        __atomic_store_n(&free_slot_head, slot->next_free, __ATOMIC_RELEASE);
+    }
+    spinlock_release_restore(&slot_lock, flags);
+    return slot;
+}
+
+/* Sleeps on the wait queue, never under slot_lock, until a slot is free or the device failed. */
+static command_slot_t *slot_acquire(void) {
+    for (;;) {
+        if (device_failed_get()) return NULL;
+        command_slot_t *slot = slot_take();
+        if (slot) return slot;
+        wait_queue_wait(&slot_wait_queue, slot_available, NULL);
+    }
+}
+
+static void slot_release(command_slot_t *slot) {
+    uint64_t flags = spinlock_acquire_save(&slot_lock);
+    slot->next_free = free_slot_head;
+    __atomic_store_n(&free_slot_head, (int)(slot - command_slots), __ATOMIC_RELEASE);
+    spinlock_release_restore(&slot_lock, flags);
+    wait_queue_wake_all(&slot_wait_queue);
+}
+
+static int slot_index(const command_slot_t *slot) { return (int)(slot - command_slots); }
 
 static int slot_ready(void *context) {
     command_slot_t *slot = context;
@@ -282,8 +307,8 @@ static int slot_ready(void *context) {
 static int slot_wait(command_slot_t *slot) {
     uint64_t deadline = tick_count + COMMAND_TIMEOUT_TICKS;
     for (;;) {
-        used_ring_drain();
-        if (slot->completed) return 1;
+        if (used_ring_drain()) wait_queue_wake_all(&completion_wait_queue);
+        if (__atomic_load_n(&slot->completed, __ATOMIC_ACQUIRE)) return 1;
         if (tick_count >= deadline) break;
         wait_queue_wait_timeout(&completion_wait_queue, slot_ready, slot, deadline);
     }
@@ -296,12 +321,12 @@ static int slot_wait(command_slot_t *slot) {
 
 /* Returns the command area of a free slot; without one, a scratch buffer whose command then fails. */
 static void *command_begin(uint32_t type, uint32_t length) {
-    command_slot_t *slot = queue_ready && !device_failed ? slot_acquire() : NULL;
+    command_slot_t *slot = queue_ready && !device_failed_get() ? slot_acquire() : NULL;
     if (slot && !slot->page) {
         void *page = pmm_alloc();
         if (page) {
             slot->physical_address = (uint64_t)page;
-            slot->page = phys_to_virt(slot->physical_address);
+            __atomic_store_n(&slot->page, (uint8_t *)phys_to_virt(slot->physical_address), __ATOMIC_RELEASE);
         }
     }
     if (slot && !slot->page) {
@@ -313,8 +338,7 @@ static void *command_begin(uint32_t type, uint32_t length) {
         command = slot->page + SLOT_COMMAND_OFFSET;
         slot->table = (volatile virtqueue_descriptor_t *)slot->page;
         slot->entry_count = 0;
-        slot->completed = 0;
-        slot->fence_id = 0;
+        __atomic_store_n(&slot->completed, 0, __ATOMIC_RELAXED);
     }
     memory_zero(command, length);
     ((virtio_gpu_ctrl_hdr_t *)command)->type = type;
@@ -322,8 +346,10 @@ static void *command_begin(uint32_t type, uint32_t length) {
 }
 
 static command_slot_t *command_slot(const void *command) {
-    for (uint32_t index = 0; index < slot_count; index++)
-        if (command_slots[index].page && command_slots[index].page + SLOT_COMMAND_OFFSET == command) return &command_slots[index];
+    for (uint32_t index = 0; index < slot_count; index++) {
+        uint8_t *page = __atomic_load_n(&command_slots[index].page, __ATOMIC_ACQUIRE);
+        if (page && page + SLOT_COMMAND_OFFSET == command) return &command_slots[index];
+    }
     return NULL;
 }
 
@@ -335,7 +361,6 @@ static void command_end(command_slot_t *slot) {
     if (!slot || slot->abandoned) return;
     if (slot->long_table_pages) dma_free(slot->long_table.physical_address, slot->long_table_pages);
     slot->long_table_pages = 0;
-    slot->fence_id = 0;
     slot_release(slot);
 }
 
@@ -382,8 +407,10 @@ static int command_execute(command_slot_t *slot, uint32_t expected_response) {
     descriptor->length = slot->entry_count * (uint32_t)sizeof(virtqueue_descriptor_t);
     descriptor->flags = VIRTQUEUE_DESCRIPTOR_INDIRECT;
     command_response(slot)->type = 0;
+    uint64_t flags = spinlock_acquire_save(&queue_lock);
     virtio_transport_queue_make_available(&control_queue, (uint16_t)slot_index(slot));
     virtio_transport_queue_notify(&control_queue);
+    spinlock_release_restore(&queue_lock, flags);
     return slot_wait(slot) && command_response(slot)->type == expected_response;
 }
 
@@ -407,9 +434,11 @@ static void command_fence(void *command, uint32_t context_id, uint64_t *fence_id
     if (!slot) return;
     virtio_gpu_ctrl_hdr_t *header = command;
     header->flags |= VIRTIO_GPU_FLAG_FENCE;
+    uint64_t flags = spinlock_acquire_save(&queue_lock);
     header->fence_id = slot->fence_id = ++last_fence_id;
+    spinlock_release_restore(&queue_lock, flags);
     header->ctx_id = context_id;
-    if (fence_id) *fence_id = header->fence_id;
+    if (fence_id) __atomic_store_n(fence_id, header->fence_id, __ATOMIC_RELEASE);
 }
 
 /* ── Device queries at init ─────────────────────────────────────────────── */
@@ -562,7 +591,7 @@ void virtio_gpu_init(void) {
     if (!gpu_virtio_device) serial_puts("[VGPU] Not found.\n");
 }
 
-int virtio_gpu_active(void) { return device_active && !device_failed; }
+int virtio_gpu_active(void) { return device_active && !device_failed_get(); }
 int virtio_gpu_has_virgl(void) { return feature_negotiated(VIRTIO_GPU_F_VIRGL); }
 int virtio_gpu_has_context_init(void) { return feature_negotiated(VIRTIO_GPU_F_CONTEXT_INIT); }
 int virtio_gpu_has_resource_blob(void) { return feature_negotiated(VIRTIO_GPU_F_RESOURCE_BLOB); }
@@ -575,15 +604,17 @@ int virtio_gpu_host_visible_region(uint64_t *physical_address, uint64_t *size) {
 }
 void virtio_gpu_display(virtio_gpu_display_t *display) { *display = display_info; }
 int virtio_gpu_capset_count(void) { return capset_total; }
-uint32_t virtio_gpu_resource_id_allocate(void) { return next_resource_id++; }
+uint32_t virtio_gpu_resource_id_allocate(void) { return __atomic_fetch_add(&next_resource_id, 1, __ATOMIC_RELAXED); }
 
 /* A fence is pending only while the command that carries it is in flight (at most COMMAND_SLOT_MAX of them). */
 int virtio_gpu_fence_signalled(uint64_t fence_id) {
     if (fence_id == 0) return 1;
-    if (fence_id > last_fence_id) return 0;
-    for (uint32_t index = 0; index < slot_count; index++)
-        if (command_slots[index].fence_id == fence_id) return 0;
-    return 1;
+    uint64_t flags = spinlock_acquire_save(&queue_lock);
+    int signalled = fence_id <= last_fence_id;
+    for (uint32_t index = 0; signalled && index < slot_count; index++)
+        if (command_slots[index].fence_id == fence_id) signalled = 0;
+    spinlock_release_restore(&queue_lock, flags);
+    return signalled;
 }
 
 int virtio_gpu_capset_info(int index, virtio_gpu_capset_t *capset) {
@@ -870,9 +901,9 @@ static int cursor_completed(void *unused) {
     return virtio_transport_queue_has_used(&cursor_queue);
 }
 
-/* Queue 1 consumes a single read-only command. Never recycle its DMA page after a timeout. */
-int virtio_gpu_cursor(const virtio_gpu_cursor_t *cursor) {
-    if (!cursor_ready || device_failed) return 0;
+/* Called with cursor_lock held: queue 1 consumes a single read-only command. Never recycle its DMA page after a timeout. */
+static int cursor_command_send(const virtio_gpu_cursor_t *cursor) {
+    if (!cursor_ready || device_failed_get()) return 0;
     if (!cursor_page) cursor_page = pmm_alloc();
     if (!cursor_page) return 0;
     struct cursor_command {
@@ -899,4 +930,11 @@ int virtio_gpu_cursor(const virtio_gpu_cursor_t *cursor) {
         return 0;
     }
     return 1;
+}
+
+int virtio_gpu_cursor(const virtio_gpu_cursor_t *cursor) {
+    sleep_lock_acquire(&cursor_lock);
+    int sent = cursor_command_send(cursor);
+    sleep_lock_release(&cursor_lock);
+    return sent;
 }

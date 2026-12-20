@@ -35,7 +35,8 @@ static DECLARE_WAIT_QUEUE_HEAD(work_finished);
 static void worker_main(void *argument)
 {
     struct workqueue_struct *queue = argument;
-    *linux_compatibility_task_workqueue(current) = queue;
+    current->flags |= PF_WQ_WORKER;
+    current->worker_private = queue;
     for (;;) {
         linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
         struct work_struct *work = list_first_entry_or_null(&queue->pending, struct work_struct, entry);
@@ -56,6 +57,13 @@ static void worker_main(void *argument)
     __set_current_state(TASK_RUNNING);
     queue->worker = NULL;
     wake_up_all(&work_finished);
+}
+
+struct work_struct *current_work(void)
+{
+    if (!(current->flags & PF_WQ_WORKER))
+        return NULL;
+    return ((struct workqueue_struct *)current->worker_private)->running;
 }
 
 /* A queue whose worker cannot start hands its work to system_wq; false only when not even that is possible. */
@@ -131,6 +139,18 @@ bool queue_work_on(int cpu, struct workqueue_struct *queue, struct work_struct *
     if (test_and_set_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(work)))
         return false;
     return workqueue_insert(queue, work);
+}
+
+bool queue_work_node(int node, struct workqueue_struct *queue, struct work_struct *work)
+{
+    (void)node;
+    return queue_work_on(WORK_CPU_UNBOUND, queue, work);
+}
+
+/* Work that requeues itself keeps the queue busy, so waiting for an idle queue also drains it. */
+void drain_workqueue(struct workqueue_struct *queue)
+{
+    __flush_workqueue(queue);
 }
 
 bool cancel_work(struct work_struct *work)
@@ -246,17 +266,6 @@ bool disable_delayed_work_sync(struct delayed_work *delayed)
     bool was_pending = disable_delayed_work(delayed);
     flush_work(&delayed->work);
     return was_pending;
-}
-
-void drain_workqueue(struct workqueue_struct *queue)
-{
-    __flush_workqueue(queue);
-}
-
-struct work_struct *current_work(void)
-{
-    struct workqueue_struct *queue = *linux_compatibility_task_workqueue(current);
-    return queue ? queue->running : NULL;
 }
 
 bool linux_compatibility_workqueues_initialize(void)

@@ -8,7 +8,6 @@
 #include <linux/ww_mutex.h>
 #include <linux/rwsem.h>
 #include <linux/semaphore.h>
-#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/bug.h>
@@ -18,10 +17,12 @@
 #include "driver_compatibility/linux/internal.h"
 #include "driver_compatibility/linux/device_bridge.h"
 #include "driver_compatibility/linux/system_call/user_access.h"
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
 
 #define RWSEM_WRITER_HOLDS (-1L)
 
-/* Linux's x86 per-CPU "current"; with CONFIG_SMP=n it is a plain variable the shim lock owner sets. */
+/* Linux's x86 per-CPU "current"; with CONFIG_SMP=n it is a plain variable the Linux lock owner sets. */
 DEFINE_PER_CPU_CACHE_HOT(struct task_struct *, current_task);
 DEFINE_PER_CPU_CACHE_HOT(int, __preempt_count);
 struct cpumask __cpu_possible_mask = { CPU_BITS_CPU0 };
@@ -33,17 +34,16 @@ struct shim_task {
     void             (*entry)(void *argument);
     void              *argument;
     bool               temporary;    /* made by linux_compatibility_call_enter for a thread passing through */
-    bool               call_locked;  /* the outermost call took the shim lock, so its leave drops it */
+    bool               call_locked;  /* the outermost call took the Linux lock, so its leave drops it */
     unsigned int       call_depth;
-    void              *workqueue;    /* the queue a worker thread serves, for current_work */
 };
 
-static struct shim_task *spare_task;   /* the shim lock serializes every use */
+static struct shim_task *spare_task;   /* the Linux lock serializes every use */
 
-/* Every shim task shares one signal_struct; its NULL thread-group pid reads as "no peer pid" (SO_PEERCRED). */
+/* Kernel threads share one signal_struct; its NULL thread-group pid reads as "no peer pid" (SO_PEERCRED). */
 static struct signal_struct shared_signal;
 
-/* A sleeper on a mutex, rwsem or completion; the shim lock makes check-then-sleep atomic. */
+/* A sleeper on a mutex, rwsem or completion; the Linux lock makes check-then-sleep atomic. */
 struct shim_waiter {
     struct list_head    entry;
     struct task_struct *task;
@@ -54,7 +54,6 @@ static struct shim_task *shim_task_of(struct task_struct *task)
     return container_of(task, struct shim_task, task);
 }
 
-/* Entry of every shim thread (called by the bridge's thread trampoline). */
 static void task_finish(struct shim_task *shim)
 {
     this_cpu_write(current_task, NULL);
@@ -63,6 +62,7 @@ static void task_finish(struct shim_task *shim)
     linux_compatibility_lock_release();
 }
 
+/* Entry of every shim thread (called by the bridge's thread trampoline). */
 void linux_compatibility_task_main(void *argument)
 {
     struct shim_task *shim = argument;
@@ -70,11 +70,6 @@ void linux_compatibility_task_main(void *argument)
     this_cpu_write(current_task, &shim->task);
     shim->entry(shim->argument);
     task_finish(shim);
-}
-
-void **linux_compatibility_task_workqueue(struct task_struct *task)
-{
-    return &shim_task_of(task)->workqueue;
 }
 
 void linux_compatibility_task_exit(void)
@@ -106,28 +101,75 @@ struct task_struct *linux_compatibility_current_refresh(void)
     return task;
 }
 
+void put_pid(struct pid *pid)
+{
+    if (pid && refcount_dec_and_test(&pid->count))
+        kfree(pid);
+}
+
+pid_t __task_pid_nr_ns(struct task_struct *task, enum pid_type type, struct pid_namespace *namespace)
+{
+    (void)namespace;
+    return type == PIDTYPE_PID ? task->pid : task->tgid;
+}
+
+/* A user thread passing through runs as its process: its pid, and the struct pid DRM keeps for each client. */
+static bool temporary_task_identify(struct task_struct *task)
+{
+    int process_id = linux_compatibility_process_id();
+    if (task->signal == &shared_signal)
+        task->signal = kzalloc(sizeof(*task->signal), GFP_ATOMIC);
+    if (!task->signal)
+        return false;
+    struct pid *process = task->signal->pids[PIDTYPE_TGID];
+    if (!process || pid_nr(process) != process_id) {
+        put_pid(process);
+        process = kzalloc(struct_size(process, numbers, 1), GFP_ATOMIC);
+        task->signal->pids[PIDTYPE_TGID] = process;
+        if (!process)
+            return false;
+        refcount_set(&process->count, 1);
+        process->numbers[0].nr = process_id;
+    }
+    task->pid = task->tgid = process_id;
+    return true;
+}
+
+static void temporary_task_free(struct shim_task *shim)
+{
+    if (shim->task.signal != &shared_signal) {
+        if (shim->task.signal)
+            put_pid(shim->task.signal->pids[PIDTYPE_TGID]);
+        kfree(shim->task.signal);
+    }
+    kfree(shim);
+}
+
 /* A temporary task for a thread passing through; the one spare is reused, so a user thread's transmit allocates nothing. */
 static struct task_struct *temporary_task_take(void)
 {
     struct shim_task *shim = spare_task;
-    if (!shim) {
+    if (shim) {
+        spare_task = NULL;
+        shim->kernel_thread = linux_compatibility_thread_current();
+        linux_compatibility_thread_set_task(&shim->task);
+    } else {
         struct task_struct *task = foreign_task_adopt();
-        if (task)
-            shim_task_of(task)->temporary = true;
-        return task;
+        if (!task)
+            return NULL;
+        shim = shim_task_of(task);
+        shim->temporary = true;
     }
-    spare_task = NULL;
-    shim->kernel_thread = linux_compatibility_thread_current();
-    linux_compatibility_thread_set_task(&shim->task);
-    return &shim->task;
+    if (temporary_task_identify(&shim->task))
+        return &shim->task;
+    linux_compatibility_thread_set_task(NULL);
+    temporary_task_free(shim);
+    return NULL;
 }
 
-/* Takes the shim lock unless the thread already runs Linux code (a shim thread, or a nested call). */
-struct task_struct *linux_compatibility_call_enter(void)
+/* The caller holds the Linux lock, which it took itself when locked is set; that is dropped again when no task can be found. */
+static struct task_struct *call_enter_locked(bool locked)
 {
-    bool locked = !linux_compatibility_lock_held();
-    if (locked)
-        linux_compatibility_lock_acquire();
     struct task_struct *task = linux_compatibility_thread_task();
     if (!task)
         task = temporary_task_take();
@@ -143,13 +185,29 @@ struct task_struct *linux_compatibility_call_enter(void)
     return task;
 }
 
+/* Takes the Linux lock unless the thread already runs Linux code (a shim thread, or a nested call). */
+struct task_struct *linux_compatibility_call_enter(void)
+{
+    bool locked = !linux_compatibility_lock_held();
+    if (locked)
+        linux_compatibility_lock_acquire();
+    return call_enter_locked(locked);
+}
+
+struct task_struct *linux_compatibility_call_try_enter(void)
+{
+    if (linux_compatibility_lock_held())
+        return call_enter_locked(false);
+    return linux_compatibility_lock_try_acquire() ? call_enter_locked(true) : NULL;
+}
+
 static void temporary_task_return(struct shim_task *shim)
 {
     this_cpu_write(current_task, NULL);
     linux_compatibility_thread_set_task(NULL);
     shim->task.__state = TASK_RUNNING;
     if (spare_task)
-        kfree(shim);
+        temporary_task_free(shim);
     else
         spare_task = shim;
 }
@@ -190,16 +248,16 @@ struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument)
     return &shim->task;
 }
 
-/* Gives up the shim lock until woken or until wake_tick (0 = none); "current" is ours again afterwards. */
-static void task_block(unsigned long wake_tick)
+/* Gives up the Linux lock until woken or until monotonic nanosecond wake_time (0 = none); "current" is ours again afterwards. */
+static void task_block(u64 wake_time)
 {
     WARN_ONCE(preempt_count(), "BUG: scheduling while atomic: %s/0x%08x\n", current->comm, preempt_count());
     bool interruptible = READ_ONCE(current->__state) & TASK_INTERRUPTIBLE;
     linux_compatibility_lock_release();
     if (interruptible)
-        linux_compatibility_thread_block_interruptible(wake_tick);
+        linux_compatibility_thread_block_interruptible(wake_time);
     else
-        linux_compatibility_thread_block(wake_tick);
+        linux_compatibility_thread_block(wake_time);
     linux_compatibility_lock_acquire();
     linux_compatibility_current_refresh();
     linux_compatibility_signal_refresh();
@@ -228,13 +286,18 @@ long schedule_timeout(long timeout)
         return timeout;
     }
     unsigned long expires = jiffies + timeout;
+    linux_compatibility_schedule_until((u64)expires * TICK_NSEC);
+    long remaining = (long)(expires - jiffies);
+    return remaining < 0 ? 0 : remaining;
+}
+
+void linux_compatibility_schedule_until(u64 deadline)
+{
     if (READ_ONCE(current->__state) == TASK_RUNNING)
         task_yield();
     else
-        task_block(expires);
+        task_block(deadline);
     __set_current_state(TASK_RUNNING);
-    long remaining = (long)(expires - jiffies);
-    return remaining < 0 ? 0 : remaining;
 }
 
 long schedule_timeout_uninterruptible(long timeout)
@@ -270,15 +333,30 @@ int wake_up_state(struct task_struct *task, unsigned int state)
     return 0;
 }
 
-/* EEVDF has no real-time classes: the strongest fair weight is the nearest to SCHED_FIFO. */
 void set_user_nice(struct task_struct *task, long nice)
 {
     linux_compatibility_thread_set_nice(shim_task_of(task)->kernel_thread, (int)nice);
 }
 
+/* EEVDF has no real-time classes: the strongest fair weight is the nearest to SCHED_FIFO. */
 void sched_set_fifo_low(struct task_struct *task)
 {
     linux_compatibility_thread_set_nice(shim_task_of(task)->kernel_thread, MIN_NICE);
+}
+
+void sched_set_fifo(struct task_struct *task)
+{
+    sched_set_fifo_low(task);
+}
+
+int overflowuid = DEFAULT_OVERFLOWUID;
+
+/* Only drm_file_err asks, for a client's name; processes are no Linux tasks, so it prints none. */
+struct task_struct *pid_task(struct pid *pid, enum pid_type type)
+{
+    (void)pid;
+    (void)type;
+    return NULL;
 }
 
 /* Softirqs run in their own threads here, so re-enabling bottom halves has nothing to run. */
@@ -303,6 +381,11 @@ int __cond_resched(void)
 {
     task_yield();
     return 1;
+}
+
+void yield(void)
+{
+    task_yield();
 }
 
 void msleep(unsigned int milliseconds)
@@ -455,6 +538,11 @@ int __wake_up(struct wait_queue_head *head, unsigned int mode, int exclusive_cou
     return exclusive_count - remaining;
 }
 
+void __wake_up_locked_key(struct wait_queue_head *head, unsigned int mode, void *key)
+{
+    __wake_up(head, mode, 1, key);
+}
+
 void __init_swait_queue_head(struct swait_queue_head *head, const char *name, struct lock_class_key *key)
 {
     (void)name;
@@ -512,6 +600,11 @@ unsigned long wait_for_completion_timeout(struct completion *completion, unsigne
     return max(1L, (long)(expires - jiffies));
 }
 
+long wait_for_completion_interruptible_timeout(struct completion *completion, unsigned long timeout)
+{
+    return (long)wait_for_completion_timeout(completion, timeout);
+}
+
 bool try_wait_for_completion(struct completion *completion)
 {
     return completion_consume(completion);
@@ -567,7 +660,19 @@ void mutex_unlock(struct mutex *lock)
     shim_waiters_wake_first(&lock->wait_list);
 }
 
-/* Buffer reservation locks serialize on the same shim lock as mutex_trylock and shim_wait. */
+/* kernel/locking/mutex.c: true, with the lock held, when the count dropped to zero. */
+int atomic_dec_and_mutex_lock(atomic_t *count, struct mutex *lock)
+{
+    if (atomic_add_unless(count, -1, 1))
+        return 0;
+    mutex_lock(lock);
+    if (atomic_dec_and_test(count))
+        return 1;
+    mutex_unlock(lock);
+    return 0;
+}
+
+/* Buffer reservation locks serialize on the same Linux lock as mutex_trylock and shim_wait. */
 int ww_mutex_trylock(struct ww_mutex *lock, struct ww_acquire_ctx *context)
 {
     if (!mutex_trylock(&lock->base))

@@ -105,8 +105,8 @@ typedef struct vnode_ops {
     int     (*lookup)(struct vnode *dir, const char *name, struct vnode **out);
     /* Physical address behind file offset `offset` and the bytes mappable from there, for MAP_SHARED (0 = none). */
     uint64_t (*mmap_phys)(struct vnode *vn, uint64_t offset, uint64_t *size_out);
-    /* DRM GEM: the object vnode behind an mmap offset (*offset made relative), referenced for the caller; NULL + *error. */
-    struct vnode *(*mmap_redirect)(struct open_file *file, uint64_t *offset, int *error);
+    /* GEM objects, Linux files: the vnode behind an mmap of length bytes at *offset (made relative), referenced for the caller; NULL + *error. */
+    struct vnode *(*mmap_redirect)(struct open_file *file, uint64_t *offset, uint64_t length, int *error);
     /* Ready mask (POLLIN=0x001, POLLOUT=0x004) for device nodes. */
     int      (*poll)(struct vnode *vn, int events, struct poll_table *table);   /* registers its wait queues (poll_wait) */
     /* Device-specific ioctl; returns a Linux result (negative errno on failure). */
@@ -122,7 +122,7 @@ typedef struct vnode_ops {
     /* Magic link (a namespace file in /proc/<pid>/ns): the dentry it opens, with a reference, instead of a path to resolve. */
     int      (*follow)(struct vnode *link, struct dentry **target);
     int      (*truncate)(struct vnode *vn, uint64_t size);
-    /* Page backing page_index for MAP_SHARED, with a reference for the caller (0 = out of memory). */
+    /* Page backing page_index for MAP_SHARED, with a reference for the caller (0 = out of memory); may carry PTE memory-type bits (PWT, PCD, PAT). */
     uint64_t (*page)(struct vnode *vn, uint64_t page_index);
     /* Page shared read-only by private mappings: referenced if PMM-managed, else permanent (docs/kernel/memory.md). */
     uint64_t (*read_page)(struct vnode *vnode, uint64_t page_index);

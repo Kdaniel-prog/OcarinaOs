@@ -32,6 +32,7 @@ static int          reclaim_requested;          /* atomic, like the failure coun
 static int          reclaim_failures;           /* futile passes in a row; the thread gives up until direct reclaim works */
 static void       (*address_space_scanner)(reclaim_scan_t *scan);
 static int        (*out_of_memory_handler)(void);
+static uint64_t   (*cache_shrinker)(uint64_t target);
 
 static uint64_t square_root(uint64_t value) {
     uint64_t root = value, next = (value + 1) / 2;
@@ -58,6 +59,8 @@ void reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan)) { address_space_
 
 void reclaim_set_out_of_memory_handler(int (*handler)(void)) { out_of_memory_handler = handler; }
 
+void reclaim_set_cache_shrinker(uint64_t (*shrinker)(uint64_t target)) { cache_shrinker = shrinker; }
+
 int reclaim_memory_low(void) { return pmm_free_pages() < watermark_low; }
 
 /* Cold pages of user page tables: lazily freed and (with swap) anonymous pages are freed, file pages unmapped. */
@@ -75,6 +78,7 @@ static uint64_t reclaim_batch_in(reclaim_scope_t *scope) {
     uint64_t anonymous_target = RECLAIM_BATCH * (uint64_t)reclaim_swappiness / SWAPPINESS_TOTAL;
     if (page_cache_inactive_pages() >= RECLAIM_BATCH * CACHE_TRIM_BATCHES) anonymous_target = 0;
     uint64_t freed = page_cache_reclaim(RECLAIM_BATCH - anonymous_target, scope);
+    if (!scope->group && cache_shrinker && freed < RECLAIM_BATCH) freed += cache_shrinker(RECLAIM_BATCH - freed);
     return freed + address_space_reclaim(RECLAIM_BATCH - freed, swap_space_available(), scope);
 }
 

@@ -4,6 +4,7 @@
 #include "vfs/vfs.h"
 #include "lib/data_structures/id_table.h"
 #include "lib/locks/sleep_lock.h"
+#include "hal/cpu/spinlock.h"
 #include "drm_uapi.h"
 #include "mm/physical/page_runs.h"
 #include "device/device.h"
@@ -41,7 +42,7 @@ typedef struct {
     uint32_t width_millimeters, height_millimeters;    /* 0 if unknown */
 } drm_display_t;
 
-/* One GEM handle: which file names the object, and with which number (Linux drm_vma_node_allow). */
+/* One GEM handle: which file names the object, and with which number (Linux drm_vma_node_allow); under object_lock. */
 typedef struct gem_handle_link {
     drm_file_t *file;
     uint32_t handle;
@@ -52,13 +53,13 @@ typedef struct gem_handle_link {
 typedef struct gem_object {
     uint32_t id;                     /* device-wide id, picks the object by mmap offset */
     uint32_t resource_id;
-    uint32_t reference_count;        /* handles, framebuffers, dma-buf files and mappings, running ioctls */
+    uint32_t reference_count;        /* atomic: handles, framebuffers, the dma-buf node, running ioctls; the last goes under object_lock */
     drm_file_t *owner;               /* creator, charged for the object until it is freed */
-    gem_handle_link_t *handles;      /* every file handle that names the object */
+    gem_handle_link_t *handles;      /* every file handle that names the object, under object_lock */
     page_runs_t guest_memory;   /* guest pages in contiguous runs (scatter-gather); empty for host blobs */
     uint64_t host_visible_address;   /* where a mapped host blob sits in the host-visible region */
     uint64_t size;
-    uint64_t last_fence_id;
+    uint64_t last_fence_id;          /* atomic */
     uint32_t pitch;                  /* 0: layout owned by the host (3D resource) */
     uint32_t blob_mem;               /* VIRTGPU_BLOB_MEM_*, 0 for classic resources */
     uint32_t blob_flags;
@@ -66,11 +67,12 @@ typedef struct gem_object {
     int      host_visible;           /* host blob mapped into the host-visible region (RESOURCE_MAP_BLOB) */
     int      is_3d;
     vnode_t  dma_buf;                /* PRIME export node; its open files and all mappings hold references */
+    int      dma_buf_holds_reference; /* under object_lock: the node holds one GEM reference while anything references it */
 } gem_object_t;
 
 typedef struct {
     uint32_t id;
-    uint32_t reference_count;     /* the owner's ID until RMFB/CLOSEFB, each plane showing it, each queued commit */
+    uint32_t reference_count;     /* under mode_lock: the owner's ID until RMFB/CLOSEFB, each plane showing it, each queued commit */
     drm_file_t *owner;            /* NULL for firmware or after RMFB/CLOSEFB */
     gem_object_t *object;         /* NULL for the firmware framebuffer */
     uint32_t resource_id;
@@ -78,26 +80,28 @@ typedef struct {
     int host_owns_contents;       /* 3D resource: flush only, no guest-to-host copy */
 } drm_framebuffer_t;
 
-/* DRM state of one open file of card0 or renderD128 (Linux struct drm_file + virtio_gpu_fpriv). */
+/* DRM state of one open file of card0 or renderD128 (Linux struct drm_file + virtio_gpu_fpriv); locking in docs/drivers/graphics.md. */
 struct drm_file {
-    uint32_t reference_count;        /* 1 while active, plus one per object it created */
-    uint32_t active_count;           /* the open file plus each running ioctl; at 0 handles and context go away */
+    uint32_t reference_count;        /* atomic: 1 while active, plus one per object it created */
+    uint32_t active_count;           /* atomic: the open file, each running ioctl and queued commit; at 0 handles and context go */
     int      render_node;
     int      universal_planes;
     int      atomic_modeset;
     int      cursor_plane_hotspot;   /* Linux supports_virtualized_cursor_plane */
     int      was_master;             /* Linux was_master: the opener may take master back without root */
     int32_t  opener_process_id;
-    uint32_t magic;                  /* Linux file_priv->magic from GET_MAGIC, 0 = none */
-    id_table_t handles;              /* GEM handle -> gem_object_t */
-    uint32_t object_count;           /* objects it created that still exist */
-    uint64_t memory_bytes;           /* guest memory of those objects */
+    uint32_t magic;                  /* Linux file_priv->magic from GET_MAGIC, 0 = none; under master_lock */
+    id_table_t handles;              /* GEM handle -> gem_object_t, under object_lock */
+    sleep_lock_t handle_lock;        /* one handle change at a time, so the first open and last close of an object pair up */
+    uint32_t object_count;           /* atomic: objects it created that still exist */
+    uint64_t memory_bytes;           /* atomic: guest memory of those objects */
     sleep_lock_t context_lock;       /* creation of the virgl context sleeps */
     uint32_t context_id;
-    int      context_created;
+    int      context_created;        /* set under context_lock, read atomically */
     int      context_initialized;
     uint32_t context_capset_id;
     uint32_t ring_count;
+    spinlock_t event_lock;            /* the event ring and reservations below */
     struct drm_event_vblank events[DRM_EVENT_QUEUE_SIZE];
     uint32_t event_head;
     uint32_t event_count;
@@ -134,7 +138,8 @@ typedef struct {
 /* Linux struct drm_device: the one GPU behind card0 and renderD128. */
 typedef struct {
     const drm_driver_t *driver;
-    drm_file_t *master;           /* Linux dev->master: the one primary-node file allowed to modeset */
+    sleep_lock_t master_lock;     /* Linux master_mutex: master changes, was_master and magic_map */
+    drm_file_t *master;           /* Linux dev->master: the one primary-node file allowed to modeset; read atomically */
     id_table_t magic_map;         /* Linux master->magic_map: GET_MAGIC tokens waiting for AUTH_MAGIC */
 } drm_device_t;
 
@@ -144,12 +149,16 @@ extern drm_device_t drm_device;
 void drm_copy(void *destination, const void *source, uint64_t length);
 void drm_zero(void *destination, uint64_t length);
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags);
-/* The vnode behind a descriptor of the caller, with a reference the caller drops; NULL without one. */
-vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor);
-/* Whether the caller's descriptor is a node with these operations (a sync file, a dma-buf). */
-int      drm_file_descriptor_has_operations(int32_t file_descriptor, const vnode_ops_t *operations);
+/* The node behind a descriptor if it has these operations, referenced for the caller; 0, -EBADF or -EINVAL. */
+int64_t drm_file_descriptor_vnode(int32_t file_descriptor, const vnode_ops_t *operations, vnode_t **vnode);
+drm_file_t *drm_master(void);
+void drm_file_get(drm_file_t *file);
 void drm_file_put(drm_file_t *file);
-int  drm_event_space_available(const drm_file_t *file, uint32_t count);   /* room for count more events */
+void drm_file_activate(drm_file_t *file);   /* the caller already holds an active reference */
+/* Events are queued and reserved under mode_lock only, so a free slot seen there stays free (readers only add room). */
+int  drm_event_space_available(drm_file_t *file, uint32_t count);   /* room for count more events */
+void drm_event_reserve(drm_file_t *file);
+void drm_event_unreserve(drm_file_t *file);
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event);
 
 /* drm_gem.c: buffer objects, handles, mmap offsets, PRIME */

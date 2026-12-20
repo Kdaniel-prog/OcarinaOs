@@ -310,6 +310,14 @@ uint64_t pmm_free_block(uint64_t physical) {
     return page_count;
 }
 
+void pmm_split_block(uint64_t physical) {
+    uint64_t first = physical / PAGE_SIZE;
+    uint64_t flags = spinlock_acquire_save(&pmm_lock);
+    uint64_t page_count = block_head(first) ? block_length(first) : 0;
+    for (uint64_t page = first; page < first + page_count; page++) frames[page].flags = FRAME_BLOCK_HEAD;
+    spinlock_release_restore(&pmm_lock, flags);
+}
+
 static page_frame_t *allocated_frame(uint64_t physical) {
     uint64_t page = physical / PAGE_SIZE;
     return page < frame_count && frames[page].reference_count ? &frames[page] : NULL;

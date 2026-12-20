@@ -6,6 +6,7 @@
 #include <linux/list.h>
 #include <linux/slab.h>
 #include <linux/timerqueue.h>
+#include <linux/timekeeping.h>
 #include <linux/bug.h>
 #include "driver_compatibility/linux/kernel_bridge.h"
 #include "driver_compatibility/linux/internal.h"
@@ -47,6 +48,13 @@ void timer_init_key(struct timer_list *timer, void (*callback)(struct timer_list
     timer->expires = 0;
 }
 
+/* The tree key: Linux compares jiffies by signed difference, so jiffies + MAX_SCHEDULE_TIMEOUT (L2CAP) must sort last, not first. */
+static ktime_t timer_key(unsigned long expires)
+{
+    long remaining = (long)(expires - jiffies);
+    return (ktime_t)(jiffies + clamp(remaining, 0L, LONG_MAX / 2));
+}
+
 int mod_timer(struct timer_list *timer, unsigned long expires)
 {
     int was_pending = timer_pending(timer);
@@ -61,7 +69,7 @@ int mod_timer(struct timer_list *timer, unsigned long expires)
         timerqueue_init(&node->node);
     timer->expires = expires;
     node->timer = timer;
-    node->node.expires = (ktime_t)expires;
+    node->node.expires = timer_key(expires);
     timerqueue_add(&pending_timers, &node->node);
     timer->entry.next = (struct hlist_node *)node;
     timer->entry.pprev = &timer->entry.next;
@@ -87,7 +95,7 @@ int timer_delete(struct timer_list *timer)
     return was_pending;
 }
 
-/* Callbacks run on the event thread under the shim lock and never sleep, so none is mid-flight while the caller runs. */
+/* Callbacks run on the event thread under the Linux lock and never sleep, so none is mid-flight while the caller runs. */
 int timer_delete_sync(struct timer_list *timer)
 {
     return timer_delete(timer);
@@ -110,14 +118,14 @@ static struct timer_list *timer_take_expired(void)
     return timer;
 }
 
-/* Tick at which the event thread must run next: the earliest timer or hrtimer, 0 when none is queued. */
-static unsigned long next_event_tick(void)
+/* Monotonic nanoseconds at which the event thread must run next: the earliest timer or hrtimer, 0 when none can fire. */
+static u64 next_event_deadline(void)
 {
     struct timerqueue_node *earliest = timerqueue_getnext(&pending_timers);
-    unsigned long next = earliest ? (unsigned long)earliest->expires : 0;
-    unsigned long hrtimer_tick = linux_compatibility_hrtimers_next_tick();
-    if (hrtimer_tick && (!next || time_before(hrtimer_tick, next)))
-        next = hrtimer_tick;
+    u64 next = earliest && earliest->expires < KTIME_MAX / TICK_NSEC ? (u64)earliest->expires * TICK_NSEC : 0;
+    u64 hrtimer_deadline = linux_compatibility_hrtimers_next_deadline();
+    if (hrtimer_deadline && (!next || hrtimer_deadline < next))
+        next = hrtimer_deadline;
     return next;
 }
 
@@ -141,11 +149,11 @@ static void event_thread_main(void *argument)
             __set_current_state(TASK_RUNNING);
             continue;
         }
-        unsigned long next = next_event_tick();
+        u64 next = next_event_deadline();
         if (!next)
             schedule();
-        else if (time_after(next, jiffies))
-            schedule_timeout((long)(next - jiffies));
+        else if (next > (u64)ktime_get())
+            linux_compatibility_schedule_until(next);
         __set_current_state(TASK_RUNNING);
     }
 }

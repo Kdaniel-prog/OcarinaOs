@@ -60,8 +60,8 @@ uint64_t  *vmm_try_create_pte(pagemap_t *pml4, uint64_t virt);   /* NULL when no
 void *vmm_map_mmio(uint64_t physical, uint64_t size);
 /* Same with write-combining (PAT entry 5 in Limine's layout), for framebuffers and other linear device RAM. */
 void *vmm_map_mmio_write_combining(uint64_t physical, uint64_t size);
-/* Write-back aliases of borrowed RAM pages. Keep the pages alive until unmap returns. */
-void *vmm_map_page_array(const uint64_t *physical, uint32_t count);
+/* Aliases of borrowed RAM pages with memory_type's PTE bits (PWT, PCD, PAT; 0 = write-back). Keep the pages alive until unmap returns. */
+void *vmm_map_page_array(const uint64_t *physical, uint32_t count, uint64_t memory_type);
 uint64_t vmm_page_array_physical(const void *address);
 /* iounmap: takes any address inside a mapping; the range is reused only after every CPU has flushed it. */
 void  vmm_unmap_mmio(volatile void *address);

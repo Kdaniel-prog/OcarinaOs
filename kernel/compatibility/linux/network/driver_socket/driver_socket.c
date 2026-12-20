@@ -193,7 +193,7 @@ static const socket_family_operations_t driver_family = {
 
 static const file_operations_t driver_socket_operations = {
     .read = socket_file_read, .write = socket_file_write, .poll = driver_poll, .ioctl = driver_ioctl, .release = driver_release,
-    .lock_free = 1,   // the shim lock guards the Linux side (docs/drivers/bluetooth.md, "Locking")
+    .lock_free = 1,   // the Linux lock guards the Linux side (docs/drivers/bluetooth.md, "Locking")
 };
 
 int driver_socket_family_present(int domain) {

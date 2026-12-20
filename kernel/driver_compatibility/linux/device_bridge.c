@@ -1,6 +1,5 @@
 /* kernel/driver_compatibility/linux/device_bridge.c — kernel side of device_bridge.h: user memory, credentials, signals, poll wake-ups and input devices for the shim (see docs/drivers/bluetooth.md). */
 #include "device_bridge.h"
-#include "hal/platform/time/system_timer.h"
 #include "mm/virtual/user_memory.h"
 #include "sched/sched.h"
 #include "compatibility/linux/process/task.h"
@@ -17,6 +16,10 @@ unsigned long linux_compatibility_user_write(void *user_destination, const void 
     return copy_to_user((uint64_t)user_destination, source, length) < 0 ? length : 0;
 }
 
+long linux_compatibility_user_read_string(char *destination, const void *user_source, unsigned long capacity) {
+    return copy_string_from_user(destination, (uint64_t)user_source, capacity);
+}
+
 int linux_compatibility_capable(int capability) {
     return !linux_current_thread() || capable(capability);
 }
@@ -31,9 +34,9 @@ int linux_compatibility_signal_pending(void) {
     return thread && (signal_deliverable(thread) || thread->killed);
 }
 
-void linux_compatibility_thread_block_interruptible(unsigned long wake_tick) {
-    if (linux_current_thread()) linux_sleep(wake_tick);
-    else sched_block_current(wake_tick ? wake_tick * SYSTEM_TIMER_NANOSECONDS_PER_TICK : 0);
+void linux_compatibility_thread_block_interruptible(unsigned long long wake_time) {
+    if (linux_current_thread()) linux_sleep_until(wake_time);
+    else sched_block_current(wake_time);
 }
 
 void linux_compatibility_thread_exit(void) { thread_exit(); }

@@ -3,6 +3,8 @@
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/overflow.h>
+#include <linux/ctype.h>
+#include <linux/minmax.h>
 
 void *memcpy(void *destination, const void *source, size_t count)
 {
@@ -224,4 +226,34 @@ void memcpy_and_pad(void *destination, size_t destination_length, const void *so
     size_t copied = min(count, destination_length);
     memcpy(destination, source, copied);
     memset((char *)destination + copied, pad, destination_length - copied);
+}
+
+char *strnchr(const char *text, size_t count, int character)
+{
+    for (; count-- && *text; text++)
+        if (*text == (char)character)
+            return (char *)text;
+    return NULL;
+}
+
+/* lib/vsprintf.c: base 0 takes 16 after "0x", 8 after "0", else 10; parsing stops at the first non-digit. */
+long simple_strtol(const char *text, char **end, unsigned int base)
+{
+    bool negative = *text == '-';
+    text += negative;
+    bool hexadecimal_prefix = text[0] == '0' && tolower(text[1]) == 'x' && isxdigit(text[2]);
+    if (!base)
+        base = hexadecimal_prefix ? 16 : text[0] == '0' ? 8 : 10;
+    if (base == 16 && hexadecimal_prefix)
+        text += 2;
+    unsigned long value = 0;
+    for (;; text++) {
+        int digit = isdigit(*text) ? *text - '0' : isalpha(*text) ? tolower(*text) - 'a' + 10 : (int)base;
+        if (digit >= (int)base)
+            break;
+        value = value * base + digit;
+    }
+    if (end)
+        *end = (char *)text;
+    return negative ? -(long)value : (long)value;
 }

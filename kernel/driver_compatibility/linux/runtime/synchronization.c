@@ -1,9 +1,8 @@
-/* kernel/driver_compatibility/linux/runtime/synchronization.c — bit waits, woken waits and sleepable RCU (Tiny SRCU) over the shim's wait queues. */
+/* kernel/driver_compatibility/linux/runtime/synchronization.c — bit waits and woken waits over the shim's wait queues. */
 #include <linux/wait.h>
 #include <linux/wait_bit.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
-#include <linux/srcu.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/hash.h>
@@ -13,12 +12,6 @@
 #define BIT_WAIT_TABLE_BITS 5   /* 32 queues hashed by word and bit, like Linux's bit_wait_table */
 
 static struct wait_queue_head bit_wait_table[1 << BIT_WAIT_TABLE_BITS];
-
-/* Woken whenever an SRCU reader leaves its last read-side section. */
-static DECLARE_WAIT_QUEUE_HEAD(srcu_grace_period_waiters);
-
-/* One grace period at a time, as Tiny SRCU's srcu_gp_running guarantees. */
-static DEFINE_MUTEX(srcu_grace_period_lock);
 
 /* ── Bit waits ────────────────────────────────────────────────────────────────────────────────────── */
 
@@ -104,38 +97,4 @@ int woken_wake_function(struct wait_queue_entry *entry, unsigned int mode, int s
 void __wake_up_sync_key(struct wait_queue_head *head, unsigned int mode, void *key)
 {
     __wake_up(head, mode, 1, key);
-}
-
-/* ── Tiny SRCU: srcu_idx flips readers to the other counter, then the grace period waits for the old one ── */
-
-int init_srcu_struct(struct srcu_struct *srcu)
-{
-    *srcu = (struct srcu_struct){};
-    init_swait_queue_head(&srcu->srcu_wq);
-    return 0;
-}
-
-void cleanup_srcu_struct(struct srcu_struct *srcu)
-{
-    WARN_ON(srcu->srcu_lock_nesting[0] || srcu->srcu_lock_nesting[1]);
-}
-
-void __srcu_read_unlock(struct srcu_struct *srcu, int index)
-{
-    short nesting = READ_ONCE(srcu->srcu_lock_nesting[index]) - 1;
-    WRITE_ONCE(srcu->srcu_lock_nesting[index], nesting);
-    if (!nesting && READ_ONCE(srcu->srcu_gp_waiting))
-        wake_up_all(&srcu_grace_period_waiters);
-}
-
-void synchronize_srcu(struct srcu_struct *srcu)
-{
-    mutex_lock(&srcu_grace_period_lock);
-    WRITE_ONCE(srcu->srcu_idx, srcu->srcu_idx + 1);
-    int old_index = (int)(srcu->srcu_idx & 0x2) / 2;
-    WRITE_ONCE(srcu->srcu_gp_waiting, true);
-    wait_event(srcu_grace_period_waiters, !READ_ONCE(srcu->srcu_lock_nesting[old_index]));
-    WRITE_ONCE(srcu->srcu_gp_waiting, false);
-    WRITE_ONCE(srcu->srcu_idx, srcu->srcu_idx + 1);
-    mutex_unlock(&srcu_grace_period_lock);
 }

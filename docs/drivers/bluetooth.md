@@ -21,7 +21,7 @@ links no Linux code and has no `AF_BLUETOOTH` family (`socket()` returns `EAFNOS
 BlueZ (btmgmt, bluetoothd, btvirt, testers) / bluetooth_guest_test     unmodified Ubuntu packages, Linux ABI
         │ socket(AF_BLUETOOTH) · socket(AF_ALG) · /dev/vhci · /dev/uhid · /dev/input/event*
 kernel/compatibility/linux/network/driver_socket/   socket families implemented by the shim
-kernel/driver_compatibility/linux/character_device_bridge.c   /dev nodes of Linux misc devices
+kernel/driver_compatibility/linux/kernel_bridge_files.c   /dev nodes and files of Linux character devices
         │ device_bridge.h (plain C types, kernel side in device_bridge.c)
 kernel/driver_compatibility/linux/network/socket/    struct socket, sock, proto_ops, sock_register, cmsg
 kernel/driver_compatibility/linux/network/algorithm/ AF_ALG: ecb(aes) and cmac(aes) for BlueZ's emulator
@@ -61,17 +61,19 @@ two algorithms it opens: `skcipher` `ecb(aes)` on `lib/crypto/aes.c` and `hash` 
 digest. Each socket's state is guarded by `lock_sock`.
 
 ## Character devices
-- `misc_register` in the shim (`device/character_device.c`) registers `/dev/<name>` with the misc major (10) and the
-  driver's minor through `linux_compatibility_character_register`; `hci_vhci` gives `/dev/vhci` (10:137), `uhid`
-  gives `/dev/uhid` (10:239).
+- `misc_register` in the shim (`device/misc_device.c`) registers the misc major (10) on the shim's character devices,
+  as `drivers/char/misc.c` does, and makes `/dev/<name>` for the driver's minor through
+  `linux_compatibility_device_node_create`, the same path as DRM's nodes
+  ([linux-driver-compatibility.md](linux-driver-compatibility.md#files-and-device-nodes)); `hci_vhci` gives
+  `/dev/vhci` (10:137), `uhid` gives `/dev/uhid` (10:239), both mode 0600 as devtmpfs makes them.
 - Each `open` makes its own Linux `struct file` and calls the driver's `open`; `read`, `write`, `poll`, `ioctl` and
-  `release` go to the driver's `file_operations` (`read_iter`/`write_iter` when present).
+  `release` go to the driver's `file_operations` (`read_iter`/`write_iter` when there is no `read`/`write`).
 - `readv`/`writev` reach the driver as one call with all segments (`file_operations_t.whole_vectors`), because Linux
   drivers treat one `write_iter` as one packet: BlueZ writes an HCI packet as a type byte plus the payload.
 
 ## User memory
-- System calls copy user buffers into kernel memory before the shim sees them (`driver_socket.c`, the character
-  bridge), so most Linux code never touches user memory.
+- System calls copy user buffers into kernel memory before the shim sees them (`driver_socket.c`, the files of
+  `kernel_bridge_files.c`), so most Linux code never touches user memory.
 - Drivers that do call `copy_to_user`/`copy_from_user`, `get_user`/`put_user` (ioctls such as `HIDPCONNADD` and the HCI
   ioctls) reach `system_call/user_access.c`, which uses OcarinaOs `copy_from_user`/`copy_to_user` (SMAP-safe,
   `-EFAULT` on a bad address).
@@ -116,47 +118,48 @@ digest. Each socket's state is guarded by `lock_sock`.
 
 ## Locking (KLOCK-1)
 Nothing in the Bluetooth stack depends on the kernel lock for its own correctness.
-- **The shim lock.** All Linux code runs under one sleeping lock in `kernel_bridge.c`
-  (`linux_compatibility_lock_acquire`), not under the kernel lock:
+- **The Linux lock.** All Linux code runs under one sleeping lock in `kernel_bridge.c`
+  (`linux_compatibility_lock_acquire`), not under the kernel lock
+  ([linux-driver-compatibility.md](linux-driver-compatibility.md#threads-and-the-linux-lock)):
   - shim threads (kthreads, workqueue workers, `linux-events`, `irq` threads) hold it from start to end, and
     drop it only while they block or yield (`task_block`, `task_yield`), then take it again and refresh `current`;
-  - other threads (system calls, the network thread) take it in `linux_compatibility_call_enter` and drop it in
-    `call_leave` at the outermost nesting level.
+  - other threads (system calls, the network thread) take it in `linux_compatibility_call_enter` unless they hold it
+    already, and drop it in `call_leave` at the outermost nesting level.
   - So the `CONFIG_SMP=n` assumptions (spinlocks that compile to nothing, one `current`) stay true on every CPU count:
     the upstream locks of the stack (`hdev->lock`, the L2CAP channel and connection locks, the RFCOMM mutex, the
     SMP work items, the skb queue spinlocks of `hci_vhci`) are shim mutexes or no-op spinlocks inside it.
   - Interrupt handlers never take it: the bridge's interrupt routine only wakes the line's `irq` thread. A future
     `btusb` URB completion runs on such a thread too, never in interrupt context.
 - **Lock order:** address-space locks, the network lock, the kernel lock (dropped whenever its holder sleeps), the
-  shim lock, then driver spinlocks and the wait-queue lock. The shim lock is like the old big kernel lock: its holder
+  Linux lock, then driver spinlocks and the wait-queue lock. The Linux lock is like the old big kernel lock: its holder
   gives it up wherever Linux code may sleep, so it never waits for a lock taken before it while holding it.
   - The network thread holds the network lock when it transmits into a Linux netdev (Wi-Fi). The bridge calls that
-    take the network lock (netdev register and unregister, ifindex allocation, administrative state) drop the shim
-    lock around the call (`shim_lock_drop` in `kernel_bridge.c`) and refresh `current` afterwards.
+    take the network lock (netdev register and unregister, ifindex allocation, administrative state) drop the Linux
+    lock around the call (`linux_lock_drop` in `kernel_bridge.c`) and refresh `current` afterwards.
   - `copy_from_user`/`copy_to_user` inside Linux code (ioctl arguments, socket data) may fault and take the
-    address-space lock, which comes before the shim lock: `user_copy_unlocked` (`system_call/user_access.c`) drops
-    the shim lock around the copy unless the caller is atomic. Linux code never copies user memory under a spinlock
+    address-space lock, which comes before the Linux lock: `user_copy_unlocked` (`system_call/user_access.c`) drops
+    the Linux lock around the copy unless the caller is atomic. Linux code never copies user memory under a spinlock
     or an RCU read lock, so nothing it protects is left half-changed meanwhile.
 - **Files without the kernel lock** (`file_operations_t.lock_free`: read, write, readv, writev, poll, epoll, send,
   recv and their `mmsg` forms, close):
-  - `AF_BLUETOOTH` and `AF_ALG` sockets (`driver_socket.c`, family `network_stack = 0`): the shim lock guards the
+  - `AF_BLUETOOTH` and `AF_ALG` sockets (`driver_socket.c`, family `network_stack = 0`): the Linux lock guards the
     Linux side; the OcarinaOs side is the file's private data, owned by the file. A blocking `recv` sleeps in Linux's
-    `sk_wait_event` and so drops the shim lock.
+    `sk_wait_event` and so drops the Linux lock.
   - `/dev/vhci`: the driver only queues frames to the HCI core's workqueue.
 - **Still under the kernel lock**, all outside the Bluetooth code:
-  - `/dev/uhid`: its input reports reach native evdev from the writer's thread, and evdev relies on the kernel lock
-    until KLOCK-1 stage 7. HIDP's input reports come from the HIDP session kthread, which holds the kernel lock like
+  - `/dev/uhid` (its node is `kernel_locked`): its input reports reach native evdev from the writer's thread, and
+    evdev relies on the kernel lock until KLOCK-1 stage 7. HIDP's input reports come from the HIDP session kthread, which holds the kernel lock like
     every kernel thread between sleeps.
   - Creating and removing `/dev/input/eventN` and misc device nodes (the VFS, KLOCK-1 stage 6).
   - `socket`, `bind`, `connect`, `listen`, `accept`, `setsockopt`, `getsockopt`, `shutdown`, `getsockname` and
     `ioctl`: the system-call dispatcher takes the kernel lock for them on every family (AF_INET too).
 - Per structure:
-  - `driver_socket_t`, `driver_character_node_t`: immutable after creation, freed on the last file reference.
-  - `poll_forward` (two queues per file): changed only by the poller under the shim lock; the kernel wait queue it
+  - `driver_socket_t`: immutable after creation, freed on the last file reference.
+  - `poll_forward` (two queues per socket): changed only by the poller under the Linux lock; the kernel wait queue it
     wakes has its own spinlock.
   - `algorithm_sock`: `lock_sock`.
   - The bit-wait hash table (`runtime/synchronization.c`, 32 queues): each queue's own lock.
-  - Shim device children lists (`device/device.c`): the shim lock.
+  - Shim device children lists (`device/device.c`) and the misc minors (`device/misc_device.c`): the Linux lock.
 - The step-30 race check runs two threads on two L2CAP channels at once on two CPUs (`OCARINA-BT-RACE-OK`).
 
 ## Tests

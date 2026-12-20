@@ -29,6 +29,14 @@ void linux_compatibility_memory_initialize(void)
     page_offset_base = linux_compatibility_direct_map_offset();
     phys_base = linux_compatibility_kernel_physical_base();
     vmemmap_base = linux_compatibility_vmemmap_base();
+    linux_compatibility_reclaim_register();
+}
+
+void si_meminfo(struct sysinfo *information)
+{
+    unsigned long total_pages, free_pages;
+    linux_compatibility_memory_pages(&total_pages, &free_pages);
+    *information = (struct sysinfo){ .totalram = total_pages, .freeram = free_pages, .mem_unit = PAGE_SIZE };
 }
 
 static void *small_allocate(size_t size)
@@ -170,10 +178,12 @@ void *kvrealloc_node_align_noprof(const void *pointer, size_t size, unsigned lon
 
 pteval_t __default_kernel_pte_mask = ~0ULL;
 
-/* vmap borrows the caller's pages. Reject ownership transfer and incompatible cache modes. */
+/* vmap borrows the caller's pages with PAGE_KERNEL's rights; only the memory type (write-combining for TTM) may differ. */
 void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t protection)
 {
-    if (!pages || !count || (flags & ~VM_MAP) || pgprot_val(protection) != pgprot_val(PAGE_KERNEL))
+    unsigned long memory_type = pgprot_val(protection) & _PAGE_CACHE_MASK;
+    if (!pages || !count || (flags & ~VM_MAP) ||
+        (pgprot_val(protection) & ~_PAGE_CACHE_MASK) != (pgprot_val(PAGE_KERNEL) & ~_PAGE_CACHE_MASK))
         return NULL;
     unsigned long *frames = kmalloc_array(count, sizeof(*frames), GFP_KERNEL);
     if (!frames)
@@ -184,7 +194,7 @@ void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_
             goto out;
         frames[index] = page_to_phys(pages[index]);
     }
-    mapping = linux_compatibility_map_frames(frames, count);
+    mapping = linux_compatibility_map_frames(frames, count, memory_type);
 out:
     kfree(frames);
     return mapping;

@@ -545,9 +545,9 @@ Take locks in this order; never the reverse.
    both before it scans or frees one (memory.md, "Reclaim"). NT and Mach calls add no
    lock: they take the VFS lock, or the kernel lock first for a file that is not `lock_free` (kernel-hardening.md,
    "Locking").
-   The Linux driver shim's **shim lock** (sleeping, `kernel_bridge.c`) comes after the kernel lock, the network lock and
-   the address-space locks: Linux code holds it while it runs and drops it around user copies and network-lock calls
-   ([bluetooth.md](../drivers/bluetooth.md#locking-klock-1)).
+   The Linux driver shim's **Linux lock** (sleeping, `kernel_bridge.c`) comes after the kernel lock, the network lock and
+   the address-space locks: Linux code holds it while it runs and drops it around sleeps, user copies and network-lock
+   calls ([linux-driver-compatibility.md](../drivers/linux-driver-compatibility.md#threads-and-the-linux-lock)).
 2. **Driver and subsystem spinlocks** (`keyboard_lock`, `motion_lock`, `identifier_lock` for the PID/TID hash,
    `counts_lock` for the per-user counts, the AHCI port lock and NVMe queue locks, which interrupt handlers take with interrupts off).
 3. **Wait queue lock** (`wait_queue_t.lock`).

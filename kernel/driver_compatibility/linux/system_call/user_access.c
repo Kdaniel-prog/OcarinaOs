@@ -36,18 +36,39 @@ static bool kernel_buffer_holds(const void *address, unsigned long length)
 
 typedef unsigned long (*user_copy_t)(void *destination, const void *source, unsigned long length);
 
-/* A fault may wait for the address-space lock, whose holders may call into Linux code: the shim lock is dropped meanwhile, as Linux may sleep in a fault. */
-static unsigned long user_copy_unlocked(user_copy_t copy, void *destination, const void *source, unsigned long length)
+/* A fault may wait for the address-space lock, whose holders may call into Linux code: the Linux lock is dropped meanwhile, as Linux may sleep in a fault. */
+static bool fault_unlock(void)
 {
     bool dropped = !preempt_count() && !pagefault_disabled() && linux_compatibility_lock_held();
     if (dropped)
         linux_compatibility_lock_release();
+    return dropped;
+}
+
+static void fault_relock(bool dropped)
+{
+    if (!dropped)
+        return;
+    linux_compatibility_lock_acquire();
+    linux_compatibility_current_refresh();
+}
+
+static unsigned long user_copy_unlocked(user_copy_t copy, void *destination, const void *source, unsigned long length)
+{
+    bool dropped = fault_unlock();
     unsigned long left = copy(destination, source, length);
-    if (dropped) {
-        linux_compatibility_lock_acquire();
-        linux_compatibility_current_refresh();
-    }
+    fault_relock(dropped);
     return left;
+}
+
+long strncpy_from_user(char *destination, const char __user *source, long count)
+{
+    if (count <= 0)
+        return 0;
+    bool dropped = fault_unlock();
+    long length = linux_compatibility_user_read_string(destination, (const void __force *)source, count);
+    fault_relock(dropped);
+    return length;
 }
 
 unsigned long _copy_from_user(void *to, const void __user *from, unsigned long length)
@@ -197,9 +218,10 @@ size_t _copy_from_iter(void *address, size_t bytes, struct iov_iter *iterator)
     return kvec_copy(iterator, address, bytes, from_segment);
 }
 
+/* mm/util.c: kernel copies of user buffers and strings, as ERR_PTR on failure. */
 void *memdup_user(const void __user *source, size_t length)
 {
-    void *copy = kmalloc(length, GFP_USER);
+    void *copy = kmalloc(length, GFP_USER | __GFP_NOWARN);
     if (!copy)
         return ERR_PTR(-ENOMEM);
     if (copy_from_user(copy, source, length)) {
@@ -209,23 +231,49 @@ void *memdup_user(const void __user *source, size_t length)
     return copy;
 }
 
-/* ── Process ids and credentials: shim tasks carry no struct pid and no cred (see shared_signal) ──── */
-
-pid_t __task_pid_nr_ns(struct task_struct *task, enum pid_type type, struct pid_namespace *namespace)
+void *vmemdup_user(const void __user *source, size_t length)
 {
-    (void)type;   // thread ids read as the process id
-    (void)namespace;
-    return task == current ? linux_compatibility_process_id() : 0;
+    void *copy = kvmalloc(length, GFP_USER);
+    if (!copy)
+        return ERR_PTR(-ENOMEM);
+    if (copy_from_user(copy, source, length)) {
+        kvfree(copy);
+        return ERR_PTR(-EFAULT);
+    }
+    return copy;
 }
+
+void *memdup_user_nul(const void __user *source, size_t length)
+{
+    char *copy = kmalloc(length + 1, GFP_USER);
+    if (!copy)
+        return ERR_PTR(-ENOMEM);
+    if (copy_from_user(copy, source, length)) {
+        kfree(copy);
+        return ERR_PTR(-EFAULT);
+    }
+    copy[length] = '\0';
+    return copy;
+}
+
+/* A string longer than limit - 1 bytes is -EINVAL, as strnlen_user finds no NUL in it. */
+char *strndup_user(const char __user *source, long limit)
+{
+    char *copy = limit > 0 ? kmalloc(limit, GFP_USER) : NULL;
+    if (!copy)
+        return ERR_PTR(limit > 0 ? -ENOMEM : -EINVAL);
+    long length = strncpy_from_user(copy, source, limit);
+    if (length >= 0 && length < limit)
+        return copy;
+    kfree(copy);
+    return ERR_PTR(length < 0 ? length : -EINVAL);
+}
+
+/* ── Process ids and credentials: shim tasks carry no cred (see shared_signal in scheduling.c) ──── */
 
 pid_t pid_vnr(struct pid *pid)
 {
     return pid ? pid->numbers[0].nr : 0;
-}
-
-void put_pid(struct pid *pid)
-{
-    WARN_ON_ONCE(pid);
 }
 
 void __put_cred(struct cred *credentials)

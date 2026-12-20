@@ -5,6 +5,7 @@
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
 #include "vfs/vfs_lock.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
 #include "sched/kernel_lock.h"
 #include <stddef.h>

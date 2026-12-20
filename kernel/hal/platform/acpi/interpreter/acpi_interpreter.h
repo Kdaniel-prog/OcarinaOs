@@ -14,10 +14,14 @@ typedef struct acpi_work {
 void acpi_interpreter_initialize(void);
 /* Buttons, lid, batteries, AC and GPEs: needs /dev/input and /sys (after devfs_init); enables the GPEs that have AML handlers. */
 void acpi_events_initialize(void);
+/* The lid as Linux's acpi_lid_open reports it: 1 open, 0 closed, -ENODEV without a lid device. */
+int  acpi_lid_state(void);
 /* Batteries and AC adapters in /sys/class/power_supply, kept current by Notify and a re-read while discharging. */
 void acpi_power_supply_initialize(void);
 /* Outputs with _BCL and _BCM: /sys/class/backlight and the brightness keys. */
 void acpi_video_initialize(void);
+/* A Linux GPU driver registered its panel backlight: /sys/class/backlight/acpi_video* go away, as in Linux. */
+void acpi_video_native_backlight_registered(void);
 /* Fills line with the IOAPIC input of the device's INTx pin from the _PRT tables; returns 0 when ACPI does not describe it. */
 int  acpi_pci_interrupt_line(const pci_device_t *device, io_apic_line_t *line);
 

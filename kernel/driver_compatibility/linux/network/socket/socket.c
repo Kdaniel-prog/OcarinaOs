@@ -1,7 +1,7 @@
 /* kernel/driver_compatibility/linux/network/socket/socket.c — the Linux socket core for families in the shim (AF_BLUETOOTH): struct socket and sock, datagram queues and the bridge entry points of every socket call (see docs/drivers/bluetooth.md, "Sockets"). */
 #include <linux/net.h>
 #include <linux/file.h>
-#include <linux/file_ref.h>
+#include <linux/anon_inodes.h>
 #include <linux/slab.h>
 #include <linux/uio.h>
 #include <linux/sched/signal.h>
@@ -15,9 +15,9 @@
 #define SOCKET_BUFFER_MAXIMUM 212992   /* net.core.rmem_max and wmem_max */
 #define SOCKET_BACKLOG_MAXIMUM 4096    /* net.core.somaxconn */
 
+/* socket.file's f_ref counts the descriptor's reference and in-kernel ones (HIDP). */
 struct shim_socket {
     struct socket       socket;
-    struct file         file;       /* f_ref counts the descriptor's reference and in-kernel ones (HIDP) */
     struct poll_forward forward;
 };
 
@@ -65,54 +65,48 @@ static struct shim_socket *shim_socket_of(struct socket *socket)
     return container_of(socket, struct shim_socket, socket);
 }
 
-static struct shim_socket *shim_socket_allocate(short type, void *poll_queue)
+/* Linux __sock_release, run by the socket file's last fput: the protocol lets go of sk, then the socket goes. */
+static int socket_file_release(struct inode *inode, struct file *file)
 {
-    struct shim_socket *shim = kzalloc(sizeof(*shim), GFP_KERNEL);
-    if (!shim)
-        return NULL;
-    shim->socket.type = type;
-    shim->socket.state = SS_UNCONNECTED;
-    shim->socket.file = &shim->file;
-    init_waitqueue_head(&shim->socket.wq.wait);
-    file_ref_init(&shim->file.f_ref, 1);
-    shim->file.private_data = &shim->socket;
-    shim->file.f_mode = FMODE_READ | FMODE_WRITE;
-    poll_forward_initialize(&shim->forward, poll_queue);
-    if (!poll_queue)
-        return shim;   // an in-kernel socket (RFCOMM's L2CAP link) has no poller
-    struct poll_forward_table table;
-    poll_forward_table_initialize(&table, &shim->forward);
-    poll_wait(&shim->file, &shim->socket.wq.wait, &table.table);
-    return shim;
-}
-
-/* Linux __sock_release: the protocol lets go of sk, then the socket goes. */
-static void shim_socket_destroy(struct shim_socket *shim)
-{
+    (void)inode;
+    struct shim_socket *shim = shim_socket_of(file->private_data);
     if (shim->socket.ops) {
         shim->socket.ops->release(&shim->socket);
         shim->socket.ops = NULL;
     }
     poll_forward_detach(&shim->forward);
     kfree(shim);
+    return 0;
 }
 
-bool __file_ref_put(file_ref_t *ref, unsigned long count)
+static const struct file_operations socket_file_operations = { .release = socket_file_release };
+
+static struct shim_socket *shim_socket_allocate(short type, void *poll_queue)
 {
-    if (count == FILE_REF_NOREF) {
-        long expected = (long)count;
-        return atomic_long_try_cmpxchg_release(&ref->refcnt, &expected, FILE_REF_DEAD);
+    struct shim_socket *shim = kzalloc(sizeof(*shim), GFP_KERNEL);
+    struct file *file = shim ? anon_inode_getfile("socket", &socket_file_operations, &shim->socket, O_RDWR) : NULL;
+    if (IS_ERR_OR_NULL(file)) {
+        kfree(shim);
+        return NULL;
     }
-    if (count > FILE_REF_MAXREF)
-        atomic_long_set(&ref->refcnt, FILE_REF_DEAD);
-    return false;
+    shim->socket.type = type;
+    shim->socket.state = SS_UNCONNECTED;
+    shim->socket.file = file;
+    init_waitqueue_head(&shim->socket.wq.wait);
+    poll_forward_initialize(&shim->forward, poll_queue);
+    if (!poll_queue)
+        return shim;   // an in-kernel socket (RFCOMM's L2CAP link) has no poller
+    struct poll_forward_table table;
+    poll_forward_table_initialize(&table, &shim->forward);
+    poll_wait(file, &shim->socket.wq.wait, &table.table);
+    return shim;
 }
 
-/* Only socket files reach fput: the shim's character files belong to their open file description alone. */
-void fput(struct file *file)
+/* A socket whose create or accept failed: nothing to release in the protocol. */
+static void shim_socket_discard(struct shim_socket *shim)
 {
-    if (file_ref_put(&file->f_ref))
-        shim_socket_destroy(container_of(file, struct shim_socket, file));
+    shim->socket.ops = NULL;
+    fput(shim->socket.file);
 }
 
 void linux_compatibility_socket_hold(void *socket)
@@ -510,8 +504,7 @@ static int socket_create(const linux_compatibility_socket_request_t *request, vo
         return -ENOMEM;
     int error = family->create(&init_net, &shim->socket, request->protocol, !poll_queue);
     if (error) {
-        shim->socket.ops = NULL;   // a failed create leaves nothing to release
-        shim_socket_destroy(shim);
+        shim_socket_discard(shim);
         return error;
     }
     *socket = &shim->socket;
@@ -566,8 +559,7 @@ static int socket_accept(struct socket *socket, int file_flags, void *poll_queue
     struct proto_accept_arg argument = { .flags = file_flags };
     int error = socket->ops->accept(socket, &shim->socket, &argument);
     if (error) {
-        shim->socket.ops = NULL;
-        shim_socket_destroy(shim);
+        shim_socket_discard(shim);
         return error;
     }
     *accepted = &shim->socket;
@@ -750,7 +742,7 @@ unsigned int linux_compatibility_socket_poll(void *socket)
 static int socket_release(struct shim_socket *shim)
 {
     poll_forward_detach(&shim->forward);
-    fput(&shim->file);
+    fput(shim->socket.file);
     return 0;
 }
 
