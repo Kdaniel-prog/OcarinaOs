@@ -165,6 +165,7 @@ void toolkit_focus_reset(toolkit_canvas_t *canvas) {
     interaction->first_focus_open = 1;
     interaction->focus_moved = interaction->moved_area_frames = interaction->focus_initial = 0;
     toolkit_dropdown_close(canvas->window);
+    toolkit_input_repeat_stop(canvas->window);   /* a held Enter must not go on through the next page */
 }
 
 int toolkit_focus_moved_area(toolkit_canvas_t *canvas, toolkit_rectangle_t *area) {

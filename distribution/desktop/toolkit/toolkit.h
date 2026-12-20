@@ -350,7 +350,7 @@ void toolkit_next(toolkit_canvas_t *canvas, const toolkit_next_t *next);
 
 /* Records a hit region for this frame (cut to the clip area) and returns its TOOLKIT_HOVERED... state. */
 uint32_t toolkit_region(toolkit_canvas_t *canvas, const toolkit_region_t *region);
-/* Forgets the keyboard focus, the pressed widget and an open dropdown; call before the first region of a new page. */
+/* Forgets the keyboard focus, the pressed widget, an open dropdown and the key repeat; call before the first region of a new page. */
 void toolkit_focus_reset(toolkit_canvas_t *canvas);
 /* The whole area (not cut to a clip) of the region the keyboard focus moved to in the last frame; 0 if none moved. */
 int  toolkit_focus_moved_area(toolkit_canvas_t *canvas, toolkit_rectangle_t *area);

@@ -169,6 +169,10 @@ static const struct wl_keyboard_listener keyboard_listener = {
     .modifiers = keyboard_modifiers, .repeat_info = keyboard_repeat_info,
 };
 
+void toolkit_input_repeat_stop(toolkit_window_t *window) {
+    repeat_arm(&window->input, 0);
+}
+
 void toolkit_input_repeat(toolkit_window_t *window) {
     toolkit_input_t *input = &window->input;
     uint64_t expirations = 0;

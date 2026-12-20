@@ -188,6 +188,8 @@ struct toolkit_window {
 
 int  toolkit_input_initialize(toolkit_window_t *window);
 void toolkit_input_repeat(toolkit_window_t *window);
+/* The held key stops repeating until it is pressed again. */
+void toolkit_input_repeat_stop(toolkit_window_t *window);
 void toolkit_interaction_reset(toolkit_interaction_t *interaction);
 void toolkit_interaction_frame_begin(toolkit_interaction_t *interaction);
 void toolkit_interaction_frame_end(toolkit_window_t *window);

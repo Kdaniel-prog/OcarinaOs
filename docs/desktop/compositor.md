@@ -49,7 +49,7 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   scrolled page). A disabled region keeps its place in the order but is never hovered, pressed, focused or activated. Regions
   of one radio group (numbers 1 to 31 per frame) share the focus: Tab stops only at the checked member and the arrow
   keys move focus and choice to the neighbouring member. `toolkit_focus_reset` forgets focus, press and an open
-  dropdown when an application shows a new page.
+  dropdown when an application shows a new page, and stops the key repeat: a held Enter never runs on through pages.
 - **Shapes** (`draw.c`): rounded boxes are four corner quarters of a cached anti-aliased circle (or ring) mask, coverage
   from each pixel centre's distance to the arc, plus plain rectangles. Linear gradients take CSS angles; radial ones
   are ellipses (a pixman transform squeezes the circle).
