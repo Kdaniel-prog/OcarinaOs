@@ -46,7 +46,7 @@ bios_checks=(
     "[wayland] listening on wayland-0|compositor started"
     "[setup] page 1: Language|setup wizard: a toolkit window over the compositor shows its first page"
     "[setup] answers saved|setup wizard: leaving a page writes the answers to /etc (docs/desktop/setup-wizard.md)"
-    "[setup] page 7: Personal or work|setup wizard: Enter on page 1 goes to the next page with a table row"
+    "[setup] page 2: Text size and voice|setup wizard: Enter on page 1 goes to the next page"
 )
 uefi_checks=(
     "[VGPU] VirtIO-GPU ready.|VirtIO-GPU driver"
@@ -62,6 +62,7 @@ uefi_checks=(
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
     "[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents intact|DRM without the kernel lock: 4 threads on 4 CPUs share one card0 file"
+    "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once, started after the DRM test has exited (ready=exit)"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
@@ -275,6 +276,7 @@ scheduler_checks=(
     "OCARINA-SCHED-CREATE-SCALING-OK|eventfd2 and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (one table lock, as for dup)"
     "OCARINA-SCHED-FILE-RACES-OK|lock-free files: pipe writes of at most PIPE_BUF stay whole, reads race close safely, epoll_wait wakes, AF_UNIX streams, hangups and SCM_RIGHTS work, concurrent dup never shares a descriptor"
     "OCARINA-SCHED-INET-RACES-OK|AF_INET under the network lock: 4 threads keep loopback TCP streams and UDP datagrams intact, a TCP hangup wakes a blocked receiver"
+    "OCARINA-SCHED-SOCKET-RACES-OK|socket setup calls, fcntl and ioctl without the kernel lock: 3 threads connect to an AF_UNIX listener and to one that closes and reopens, each connection accepted once with its value; fcntl and ioctl close-on-exec flags stay per descriptor"
     "OCARINA-SCHED-VFS-RACES-OK|path calls and ramfs files under the VFS lock: 4 threads create, rename, link and remove files while the cwd flips, two readers of one descriptor get each record once"
     "OCARINA-SCHED-FILE-CALL-RACES-OK|file and filesystem calls without the kernel lock: 4 threads mkdir, rename, ftruncate, fchmod and rmdir while getdents64 lists and fchdir flips, two readers of one directory descriptor get each entry once, flock never overlaps, inotify watches race file changes, epoll_ctl races epoll_wait and close, timerfd_settime races itself"
     "OCARINA-SCHED-MEMORY-RACES-OK|memory calls under the address-space lock: 4 threads mmap, mprotect, mremap, madvise and munmap with their data intact while /proc/self/maps is read, F_SEAL_WRITE never next to a writable mapping"
@@ -283,6 +285,8 @@ scheduler_checks=(
     "OCARINA-SCHED-CGROUP-RACES-OK|clone(CLONE_THREAD) and thread exit under the cgroup lock: 2 threads start and join 300 threads each while the process moves between two cgroups; the pids counts settle at 0 and both cgroups are removed"
     "OCARINA-SCHED-PI-RACES-OK|priority-inheritance futexes under the PI lock: 300 threads exit holding a robust PI mutex while 3 threads lock it; every owner death is seen once and the counter stays intact"
     "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
+    "OCARINA-SCHED-EXEC-RACES-OK|execve without the kernel lock: children exec three times each with a second thread running while two threads read, write and list their /proc files"
+    "OCARINA-SCHED-MOUNT-RACES-OK|mount, umount2, swapon and swapoff without the kernel lock: two threads mount and unmount an ext4 volume while two swap a partition on and off, each also trying the other's device; one claim per block device"
     "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
     "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
     "OCARINA-SCHED-RECLAIM-RACES-OK|reclaim and file, swap and low-memory faults without the kernel lock: 4 threads fault anonymous, ext4 file and mlock'ed pages in a cgroup at memory.max 4 MiB while reclaim swaps them out, msync meanwhile; data intact, no OOM kill"
@@ -377,8 +381,19 @@ panic_checks=(
 )
 wayland_checks=(
     "[wayland-test] window shown, frame callback received, keyboard focus and xkb keymap received|upstream libwayland client: xdg-shell window, frame callback, keyboard focus, xkb keymap"
+    "[wayland-test] frame reports done|Wayland test client asked for the compositor's frame count once a second"
     "[init] wayland-test exited with status 0|Wayland test client exits cleanly"
 )
+wayland_kms_checks=(
+    "[wayland] KMS: /dev/dri/card0 (virtio_gpu) drives the screen: Virtual-1 connected|KMS: the card is chosen by its connected connector and logged"
+    " on /dev/dri/card0 (KMS)|compositor output on virtio-gpu through KMS (a dumb buffer drawn in place, page flips for motion)"
+    "[wayland] KMS: atomic commits, hardware cursor plane|KMS: atomic commits and the virtio-gpu cursor plane"
+    "[wayland] KMS: DRM master acquired|KMS: the compositor holds DRM master"
+    "[wayland] listening on wayland-0|compositor started on KMS"
+    "${wayland_checks[@]}"
+)
+IDLE_SECONDS=3            # after start-up has settled (one second without a frame), this long must pass without a single frame
+SCREEN_COLOR_MINIMUM=64   # distinct colours of a drawn desktop; a flat or blank screen has a handful
 machine_check_checks=(
     "[MCE] 10 banks, machine-check exception on|machine-check banks and CR4.MCE enabled at boot"
     "[PANIC] Kernel panic - not syncing: Fatal exception #MC Machine Check|an injected uncorrected error ends in the panic path"
@@ -505,6 +520,41 @@ power_checks=(
 
 expect_pattern() {        # expect_pattern <log> <extended regular expression> <test name>
     if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
+}
+
+# expect_idle_frames <log> <test name>: in the compositor's reports, one a second, start-up has settled at the first
+# report after the shell's layer surfaces (taskbar, desktop) are mapped with no frame since the report before; the
+# IDLE_SECONDS after it must show no frame. A window holding the taskbar clock's minute tick (it redraws just after
+# second 0) is skipped for the next settled report.
+expect_idle_frames() {
+    local verdict
+    verdict=$(grep -aoE '\[wayland\] (frames presented: [0-9]+ at second [0-9]+|layer surface (taskbar|desktop) mapped)' "$1" | awk -v idle="$IDLE_SECONDS" '
+        /layer surface/ { mapped[$4] = 1; next }
+        { reports++; count[reports] = $4; second[reports] = $7; shell[reports] = mapped["taskbar"] && mapped["desktop"] }
+        END {
+            for (report = 2; report + idle <= reports; report++) {
+                if (!shell[report - 1] || count[report] != count[report - 1]) continue
+                start = second[report]; end = second[report + idle]
+                if (end < start || start <= 1) continue
+                printf "%d frames in %d s from second %d\n", count[report + idle] - count[report], idle, start
+                exit
+            }
+            print "start-up never settled (" reports " reports)"
+        }')
+    if [[ "$verdict" == "0 frames"* ]]; then report PASS "$2 ($verdict)"; else report FAIL "$2 ($verdict)"; fi
+}
+
+# expect_varied_screen <PPM screendump> <test name>: the screen shows a drawn desktop, not one flat colour.
+expect_varied_screen() {
+    local colors
+    colors=$(python3 - "$1" 2>/dev/null <<'PYTHON'
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(len({pixels[index:index + 3] for index in range(0, len(pixels), 3)}))
+PYTHON
+)
+    if [ "${colors:-0}" -ge "$SCREEN_COLOR_MINIMUM" ]; then report PASS "$2 ($colors colours)"; else report FAIL "$2 (${colors:-no} colours)"; fi
 }
 
 expect_period_interrupts() {  # expect_period_interrupts <log> <PCM node> <test name>
@@ -696,7 +746,9 @@ write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU,+rdtscp" -smp 4 -cdrom ocarina-tsc-test.iso -m 512M "${thermal_table[@]}" \
-        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 \
+        -drive file="$work_directory/mount_races.img",if=none,id=mount0,format=raw -device ide-hd,drive=mount0,bus=ide.1 \
+        -drive file="$work_directory/swap_races.img",if=none,id=swap0,format=raw -device ide-hd,drive=swap0,bus=ide.3 &
     wait "$!"
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"
@@ -779,11 +831,17 @@ qmp_when_ready "$work_directory/machine_check.log" "$work_directory/machine_chec
     '{"execute": "human-monitor-command", "arguments": {"command-line": "mce 0 1 0xbd00000000000000 0x5 0x1000 0"}}' &
 EXPECT_PANIC=1 boot_until "$work_directory/machine_check.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/machine_check.expected" -- \
     -machine pc -smp 2 -cdrom ocarina.iso -m 512M -nic none -qmp unix:"$work_directory/machine_check-qmp.socket",server,nowait &
-# Step 29: an upstream libwayland client on the compositor.
+# Step 29: an upstream libwayland client on the compositor: on /dev/fb0 (standard VGA), then on KMS (virtio-gpu) with a screendump.
 if [ "$wayland_test_available" -eq 1 ]; then
     write_expected_lines "$work_directory/wayland.expected" "${wayland_checks[@]}"
     boot_until "$work_directory/wayland.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wayland.expected" -- \
         -machine pc -cdrom ocarina-wayland-test.iso -m 512M -nic none &
+    write_expected_lines "$work_directory/wayland_kms.expected" "${wayland_kms_checks[@]}"
+    qmp_when_ready "$work_directory/wayland_kms.log" "$work_directory/wayland_kms-qmp.socket" "[wayland-test] window shown" 1 \
+        '{"execute": "screendump", "arguments": {"filename": "'"$work_directory/wayland_kms.ppm"'"}}' &
+    boot_until "$work_directory/wayland_kms.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/wayland_kms.expected" -- \
+        -machine pc -cdrom ocarina-wayland-test.iso -m 512M -nic none -vga virtio \
+        -qmp unix:"$work_directory/wayland_kms-qmp.socket",server,nowait &
 fi
 wait
 
@@ -973,6 +1031,9 @@ if [ "$block_test_available" -eq 1 ]; then   # steps 33-36 one after another: ea
 fi
 if [ "$linux_compatibility_available" -eq 1 ]; then
     bash tools/test/bluetooth/bluetooth_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/bluetooth.report" 2>&1 &
+fi
+if [ "$uefi_variables_available" -eq 1 ]; then
+    OCARINA_TEST_SLOT_HELD=1 bash tools/test/system/setup_install_test.sh "$UEFI_CODE" "$UEFI_VARIABLES_TEMPLATE" "$PROTECTED_CPU" >"$work_directory/setup_install.report" 2>&1 &
 fi
 wait
 
@@ -1227,13 +1288,18 @@ echo "== 28. Storage (QEMU: mounted USB disk unplugged and its slot reused)"
 cat "$work_directory/storage.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/storage.report")))
 
-echo "== 29. Wayland client (upstream libwayland client on the compositor)"
+echo "== 29. Wayland client (upstream libwayland client on the compositor: /dev/fb0, then KMS on virtio-gpu)"
 if [ "$wayland_test_available" -ne 1 ]; then
     report FAIL "Wayland test ISO build (make iso-wayland-test)"
     tail -5 "$work_directory/wayland_build.log"
 else
     report_checks "$work_directory/wayland.log" "${wayland_checks[@]}"
+    expect_idle_frames "$work_directory/wayland.log" "fbdev: no repaint while the desktop is idle"
     expect_no_crash "$work_directory/wayland.log" "no CPU exception (Wayland)"
+    report_checks "$work_directory/wayland_kms.log" "${wayland_kms_checks[@]}"
+    expect_idle_frames "$work_directory/wayland_kms.log" "KMS: page flips only on damage, none while the desktop is idle"
+    expect_varied_screen "$work_directory/wayland_kms.ppm" "KMS: the scanout shows the drawn desktop (QMP screendump)"
+    expect_no_crash "$work_directory/wayland_kms.log" "no CPU exception (Wayland on KMS)"
 fi
 
 echo "== 30. System sleep (q35, 4 CPUs: S3 and s2idle woken by the RTC alarm, QMP, a USB key and the power button)"
@@ -1271,6 +1337,14 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     failures=$((failures + $(grep -c '^  FAIL' "$work_directory/bluetooth.report")))
 else
     echo "  SKIP Bluetooth (run make linux-compatibility-fetch first)"
+fi
+
+echo "== 38. Setup wizard end to end (every page by keyboard, install onto an empty disk, boot it with the answers; docs/desktop/setup-wizard.md#end-to-end-test)"
+if [ "$uefi_variables_available" -ne 1 ]; then
+    echo "  SKIP setup wizard: no $UEFI_CODE or $UEFI_VARIABLES_TEMPLATE"
+else
+    cat "$work_directory/setup_install.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/setup_install.report")))
 fi
 
 echo

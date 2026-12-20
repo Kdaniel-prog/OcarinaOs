@@ -217,7 +217,7 @@ static void inherit_process_state(linux_process_t *child, const linux_process_t 
     process_lock_acquire();
     child->process_group    = parent->process_group;
     child->session          = parent->session;
-    child->execution_domain = parent->execution_domain;
+    child->execution_domain = __atomic_load_n(&parent->execution_domain, __ATOMIC_RELAXED);
     child->no_network       = parent->no_network;
     memory_copy(child->resource_limits, parent->resource_limits, sizeof(child->resource_limits));
     child->oom_score_adjust = parent->oom_score_adjust;
@@ -427,9 +427,9 @@ void linux_thread_release(thread_t *thread) {
     linux_process_put(process);
 }
 
+/* execve and the exit may race in two threads of the child: the exchange wakes the parent once. */
 void linux_release_vfork_parent(linux_process_t *process) {
-    if (process->vfork_done) return;
-    process->vfork_done = 1;
+    if (__atomic_exchange_n(&process->vfork_done, 1, __ATOMIC_ACQ_REL)) return;
     linux_wait_queue_wake_all(&process->vfork_waiters);
 }
 

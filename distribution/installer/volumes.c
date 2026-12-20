@@ -7,8 +7,6 @@
 #define MOUNTS_CAPACITY  16384
 #define PATH_CAPACITY    256
 
-typedef int (*volume_visit_t)(const char *mount_point);
-
 static char mounts_text[MOUNTS_CAPACITY];
 
 static int is_digit(char character) { return character >= '0' && character <= '9'; }
@@ -36,8 +34,7 @@ static void field_take(const char **cursor, char *field) {
     field[length] = '\0';
 }
 
-/* Calls visit with the mount point of every volume of disk; the count visited, or -1 on the first failure. */
-static int volumes_visit(const char *disk, volume_visit_t visit) {
+int volumes_visit(const char *disk, volume_visit_t visit) {
     int64_t descriptor = system_open(MOUNTS_FILE, OPEN_READ_ONLY, 0);
     if (descriptor < 0) return -1;
     int64_t length = system_read((int)descriptor, mounts_text, sizeof(mounts_text) - 1);

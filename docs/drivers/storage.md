@@ -83,8 +83,8 @@ Code: `kernel/block/queue/request_queue.c`, like Linux blk-mq with one tag set p
 - **Block device files** (`/dev/sdX`, `/dev/nvmeXnY`) are `lock_free` (KLOCK-1): `read`, `write`, `pread64`, `pwrite64`
   and `poll` never take the kernel lock. A node's device pointer is read and retained under `block_file_lock` (a leaf
   spinlock), which removal also takes to clear it, so a descriptor of an unplugged disk gets EIO and never a freed
-  device. The position of a shared descriptor races like Linux's for block devices. They send no inotify access and
-  modify events (inotify still needs the kernel lock); open and close events still arrive. The cgroup io hooks take
+  device. The position of a shared descriptor races like Linux's for block devices. They send inotify access, modify,
+  open and close events like other files (inotify takes its own locks). The cgroup io hooks take
   the controller's own lock ([linux-abi.md](../kernel/linux-abi.md), "cgroup v2").
 - **What still takes the kernel lock:** `ioctl` (the system call takes it; the block ioctls do not need it, except
   `BLKRRPART`, whose partition rescan adds and removes driver-model devices and `/dev` nodes), and disk registration
@@ -133,7 +133,7 @@ disk's queue, so tags, flush and hot-unplug work unchanged. Names follow Linux: 
   used (`[part] nvme0n1: primary GPT damaged, using the backup header`). Entries must lie inside the usable range;
   unused entries (zero type GUID) are skipped, and partition numbers keep their table index.
 - `block_partitions_rescan` (the `BLKRRPART` ioctl on `/dev/<disk>`) drops the disk's partitions and scans again; it
-  fails with `EBUSY` while one of them is mounted (`block_device_t.mounted`).
+  fails with `EBUSY` while one of them is mounted or swap (`block_device_t.mounted`, set by `block_device_claim`).
 - `/dev/<name>` nodes for disks and partitions are created by `kernel/vfs/block_device/block_device_files.c`
   ([../filesystems.md](../kernel/filesystems.md#block-devices-and-partitions)). File data is cached above this layer by the page cache
 ([../memory.md](../kernel/memory.md#user-memory-copy-on-write-and-the-page-cache)).

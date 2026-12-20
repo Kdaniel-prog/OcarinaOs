@@ -4,6 +4,7 @@
 set -u
 cd "$(dirname "$0")/../../.."
 source tools/test/boot_helpers.sh
+source tools/test/system/disk_helpers.sh
 source tools/test/package_cache.sh
 work_directory=$1 uefi_code=$2 uefi_variables_template=$3 cpu=$4
 INSTALL_TIMEOUT_SECONDS=600
@@ -20,25 +21,6 @@ else
     fsck_fat=""
 fi
 
-# partition_extract <disk> <sector size> <partition number> <output>: the partition's sectors as a sparse file, found in the GPT entry array.
-partition_extract() {
-    local range
-    range=$(python3 - "$1" "$2" "$3" <<'PYTHON'
-import struct, sys
-path, sector_size, number = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-with open(path, "rb") as disk:
-    disk.seek(sector_size)
-    header = disk.read(92)
-    entries_sector, entry_size = struct.unpack_from("<Q", header, 72)[0], struct.unpack_from("<I", header, 84)[0]
-    disk.seek(entries_sector * sector_size + (number - 1) * entry_size)
-    first, last = struct.unpack_from("<QQ", disk.read(entry_size), 32)
-print(first, last)
-PYTHON
-    )
-    local first=${range% *} last=${range#* }
-    dd if="$1" of="$4" bs="$2" skip="$first" count=$((last - first + 1)) conv=sparse status=none
-}
-
 # disk_checks <variant> <sector size> <stage>: the host's view of the disk after a power-off (sgdisk reads 512-byte sectors only).
 disk_checks() {
     local variant="$1" sector_size="$2" stage="$3" directory="$work_directory/install-$1"
@@ -52,10 +34,6 @@ disk_checks() {
     if [ -n "$fsck_fat" ] && "$fsck_fat" -n "$directory/esp.img" >/dev/null 2>&1; then report PASS "$variant $stage: ESP is a clean FAT32 volume (host fsck.fat -n)"; else report FAIL "$variant $stage: ESP is a clean FAT32 volume (host fsck.fat -n)"; fi
     if e2fsck -fn "$directory/root.img" >"$directory/e2fsck-$stage.log" 2>&1; then report PASS "$variant $stage: root is a consistent ext4 volume (host e2fsck -fn)"; else report FAIL "$variant $stage: root is a consistent ext4 volume (host e2fsck -fn)"; tail -5 "$directory/e2fsck-$stage.log"; fi
     if dumpe2fs -h "$directory/root.img" 2>/dev/null | grep -q "Filesystem state: *clean" && ! dumpe2fs -h "$directory/root.img" 2>/dev/null | grep -q needs_recovery; then report PASS "$variant $stage: ext4 marked clean, journal needs no recovery after the orderly power-off"; else report FAIL "$variant $stage: ext4 marked clean, journal needs no recovery"; fi
-}
-
-root_file_is() {          # root_file_is <image> <path> <text>
-    [ "$(debugfs -R "cat $2" "$1" 2>/dev/null)" = "$3" ]
 }
 
 # preformatted_checks <log>: the old volume blocks umount while in use, stops the installer without --erase, then is unmounted.

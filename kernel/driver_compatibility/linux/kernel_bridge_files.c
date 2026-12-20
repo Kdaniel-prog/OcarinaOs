@@ -114,7 +114,7 @@ static void character_file_release(open_file_t *open_file) {
 
 static const file_operations_t character_file_operations = {
     .read = linux_file_read, .write = linux_file_write, .poll = linux_file_poll, .ioctl = linux_file_ioctl,
-    .release = character_file_release, .lock_free = 1, .ioctl_lock_free = 1, .whole_vectors = 1,
+    .release = character_file_release, .lock_free = 1, .whole_vectors = 1,
 };
 /* The same calls for a node whose driver reaches code that still relies on the kernel lock. */
 static const file_operations_t kernel_locked_character_file_operations = {
@@ -123,7 +123,7 @@ static const file_operations_t kernel_locked_character_file_operations = {
 };
 static const file_operations_t anonymous_file_operations = {
     .read = linux_file_read, .write = linux_file_write, .poll = linux_file_poll, .ioctl = linux_file_ioctl,
-    .release = vnode_file_release, .lock_free = 1, .ioctl_lock_free = 1, .whole_vectors = 1,
+    .release = vnode_file_release, .lock_free = 1, .whole_vectors = 1,
 };
 
 /* Last reference to the node: under the Linux lock, so a descriptor install that finds the wrapper revives it instead. */
@@ -180,10 +180,8 @@ static int64_t placeholder_ioctl(open_file_t *file, uint64_t request, uint64_t a
 static const file_operations_t placeholder_operations = { .ioctl = placeholder_ioctl };
 
 /* The table is referenced: close_range may unshare it while a lock-free ioctl runs. */
-static fd_table_t *descriptor_table(void) { return fd_table_current() ? fd_table_current_reference() : NULL; }
-
 int linux_compatibility_descriptor_reserve(int close_on_exec) {
-    fd_table_t *table = descriptor_table();
+    fd_table_t *table = fd_table_current_reference();
     if (!table) return -EBADF;
     open_file_t *placeholder = open_file_create(&placeholder_operations, O_RDONLY, VFS_TYPE_CHR);
     int descriptor = placeholder ? fd_install(table, placeholder, 0, close_on_exec) : -ENOMEM;
@@ -192,7 +190,7 @@ int linux_compatibility_descriptor_reserve(int close_on_exec) {
 }
 
 void linux_compatibility_descriptor_unreserve(int descriptor) {
-    fd_table_t *table = descriptor_table();
+    fd_table_t *table = fd_table_current_reference();
     if (!table) return;
     fd_close(table, descriptor);
     fd_table_release(table);
@@ -200,7 +198,7 @@ void linux_compatibility_descriptor_unreserve(int descriptor) {
 
 /* fd_install consumes the caller's Linux reference; a file that already has its node keeps the one that node holds. */
 void linux_compatibility_descriptor_install(int descriptor, void *linux_file, unsigned int status_flags) {
-    fd_table_t *table = descriptor_table();
+    fd_table_t *table = fd_table_current_reference();
     linux_file_t *file = file_of_poll_queue(*linux_compatibility_file_poll_queue(linux_file));
     if (file) linux_compatibility_file_put(linux_file);
     else file = file_wrap(linux_file);
@@ -216,7 +214,7 @@ void linux_compatibility_descriptor_install(int descriptor, void *linux_file, un
 
 /* fget: the Linux file behind a descriptor, with a new Linux reference; NULL for other files. */
 void *linux_compatibility_descriptor_file(int descriptor) {
-    open_file_t *open_file = fd_table_current() ? fd_get_current_reference(descriptor) : NULL;
+    open_file_t *open_file = linux_current_process() ? fd_get_current_reference(descriptor) : NULL;
     if (!open_file) return NULL;
     void *linux_file = NULL;
     if (open_file->operations == &anonymous_file_operations || open_file->operations == &character_file_operations ||

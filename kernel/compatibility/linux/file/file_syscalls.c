@@ -7,6 +7,7 @@
 #include "vfs/vfs_lock.h"
 #include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define ANONYMOUS_FILE_PERMISSIONS    0600
@@ -19,7 +20,6 @@
 #define SMALL_TRANSFER_MAX            256           /* tiny transfers (eventfd, single bytes) use the stack, not the heap */
 #define MAX_RW_COUNT                  0x7FFFF000ULL /* Linux caps one transfer at INT_MAX rounded down to a page */
 
-static fd_table_t *current_files(void) { return linux_current_process()->files; }
 /* A referenced descriptor for calls that only use its vnode, whose operations lock themselves (vfs_operation_begin). */
 static open_file_t *current_file(int64_t fd) { return fd_get_current_reference((int)fd); }
 /* Keeps the file alive if another thread closes fd during a sleep (docs/kernel/scheduler.md, "Files without the kernel lock"). */
@@ -56,7 +56,7 @@ static void bounce_free(uint8_t *bounce, const uint8_t *small_buffer) {
 static int64_t chunk_read(open_file_t *file, uint8_t *bounce, uint64_t chunk, int64_t *offset) {
     if (*offset < 0) return file->operations->read(file, bounce, chunk);
     int64_t result = vfs_read(file->vnode, bounce, (uint64_t)*offset, chunk);
-    if (result > 0) { *offset += result; if (!file->operations->lock_free) file_notify(file, VFS_NOTIFY_ACCESS); }   /* inotify needs the kernel lock */
+    if (result > 0) { *offset += result; file_notify(file, VFS_NOTIFY_ACCESS); }
     return result;
 }
 
@@ -64,7 +64,7 @@ static int64_t chunk_write(open_file_t *file, const uint8_t *bounce, uint64_t ch
     if (*offset < 0) return file->operations->write(file, bounce, chunk);
     if (file->status_flags & O_APPEND) *offset = (int64_t)file->vnode->size;   /* Linux pwrite appends on O_APPEND */
     int64_t result = vfs_write(file->vnode, bounce, (uint64_t)*offset, chunk);
-    if (result > 0) { *offset += result; if (!file->operations->lock_free) file_notify(file, VFS_NOTIFY_MODIFY); }
+    if (result > 0) { *offset += result; file_notify(file, VFS_NOTIFY_MODIFY); }
     return result;
 }
 
@@ -322,15 +322,18 @@ static int64_t position_set(open_file_t *file, int64_t offset, uint64_t whence) 
     return (int64_t)file->position;
 }
 
-/* A lock-free file's position moves under the VFS lock, as its reads and writes do; other files hold the kernel lock. */
+/* The position moves under both locks that reads and writes keep it with: the position lock (filesystems that lock
+   themselves, getdents64's cursor) and the VFS lock (ramfs); other files hold the kernel lock as well. */
 static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
     int64_t result = -ESPIPE;
     if (file->vnode) {
+        sleep_lock_acquire(&file->position_lock);
         vfs_lock_acquire();
         result = position_set(file, offset, whence);
         vfs_lock_release();
+        sleep_lock_release(&file->position_lock);
     }
     open_file_release(file);
     return result;
@@ -421,7 +424,7 @@ static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > INT32_MAX) return 0;
     fd_table_t *table = fd_table_current_reference();
     if (!table) return 0;
-    for (int fd = fd_next_open_locked(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open_locked(table, fd + 1)) {
+    for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {
         if (flags & CLOSE_RANGE_CLOEXEC) fd_close_on_exec_set(table, fd, 1);
         else fd_close(table, fd);
     }
@@ -458,17 +461,39 @@ static int64_t sys_dup2(int64_t old_fd, int64_t new_fd) {
     return new_fd;
 }
 
-/* file is held by the caller's reference: a close in another thread may free it without the kernel lock. */
-static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uint64_t argument) {
-    fd_table_t *table = current_files();
+/* A descriptor and its table, both held by references: another thread may close it or unshare the table. */
+typedef struct descriptor_reference {
+    fd_table_t  *table;
+    open_file_t *file;
+    int          fd;
+} descriptor_reference_t;
+
+static int descriptor_reference_take(int64_t fd, descriptor_reference_t *descriptor) {
+    descriptor->table = fd_table_current_reference();
+    descriptor->file = fd_get_reference(descriptor->table, (int)fd);
+    descriptor->fd = (int)fd;
+    if (descriptor->file) return 0;
+    if (descriptor->table) fd_table_release(descriptor->table);
+    return -EBADF;
+}
+
+static void descriptor_reference_drop(descriptor_reference_t *descriptor) {
+    open_file_release(descriptor->file);
+    fd_table_release(descriptor->table);
+}
+
+static int64_t file_control(const descriptor_reference_t *descriptor, uint64_t command, uint64_t argument) {
+    fd_table_t *table = descriptor->table;
+    open_file_t *file = descriptor->file;
+    int fd = descriptor->fd;
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
         if (argument >= fd_open_limit()) return -EINVAL;
         open_file_retain(file);
         return fd_install(table, file, (int)argument, command == F_DUPFD_CLOEXEC);
-    case F_GETFD: return fd_close_on_exec_get(table, (int)fd) ? FD_CLOEXEC : 0;
-    case F_SETFD: fd_close_on_exec_set(table, (int)fd, (argument & FD_CLOEXEC) != 0); return 0;
+    case F_GETFD: return fd_close_on_exec_get(table, fd) ? FD_CLOEXEC : 0;
+    case F_SETFD: fd_close_on_exec_set(table, fd, (argument & FD_CLOEXEC) != 0); return 0;
     case F_GETFL: return file->status_flags;
     case F_SETFL: {   /* a lock-free FIONBIO may change the same word meanwhile */
         uint32_t old = __atomic_load_n(&file->status_flags, __ATOMIC_RELAXED), wanted;
@@ -478,7 +503,7 @@ static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uin
     }
     case F_GETLK: case F_SETLK: case F_SETLKW:
     case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
-        return file_lock_fcntl(file, &(record_lock_call_t){ (int)fd, (int)command, argument });
+        return file_lock_fcntl(file, &(record_lock_call_t){ fd, (int)command, argument });
     case F_ADD_SEALS: return memfd_add_seals(file, (uint32_t)argument);
     case F_GET_SEALS: return memfd_get_seals(file);
     default:
@@ -487,18 +512,19 @@ static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uin
 }
 
 static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    int64_t result = file_control(file, fd, command, argument);
-    open_file_release(file);
+    descriptor_reference_t descriptor;
+    if (descriptor_reference_take(fd, &descriptor) < 0) return -EBADF;
+    int64_t result = file_control(&descriptor, command, argument);
+    descriptor_reference_drop(&descriptor);
     return result;
 }
 
-static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
+static int64_t file_ioctl(const descriptor_reference_t *descriptor, uint64_t request, uint64_t argument) {
+    open_file_t *file = descriptor->file;
     int32_t nonblocking;
     switch (request) {
-    case FIOCLEX:  fd_close_on_exec_set(current_files(), (int)fd, 1); return 0;
-    case FIONCLEX: fd_close_on_exec_set(current_files(), (int)fd, 0); return 0;
+    case FIOCLEX:  fd_close_on_exec_set(descriptor->table, descriptor->fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(descriptor->table, descriptor->fd, 0); return 0;
     case FIONBIO:
         if (get_user(nonblocking, argument) < 0) return -EFAULT;
         if (nonblocking) __atomic_fetch_or(&file->status_flags, O_NONBLOCK, __ATOMIC_RELAXED);
@@ -509,29 +535,16 @@ static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint6
     }
 }
 
-/* Lock-free (KLOCK-1): only a file whose ioctl takes its own locks (ioctl_lock_free) skips the kernel lock. */
+/* A file that is not lock_free runs its ioctl under the kernel lock, like its read and write. */
 static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    int locked = !file->operations->ioctl_lock_free;
-    if (locked) kernel_lock_acquire();
-    int64_t result = file_ioctl(file, fd, request, argument);
-    open_file_release(file);
-    if (locked) kernel_lock_release();
+    descriptor_reference_t descriptor;
+    if (descriptor_reference_take(fd, &descriptor) < 0) return -EBADF;
+    int kernel_lock_needed = !descriptor.file->operations->lock_free;
+    if (kernel_lock_needed) kernel_lock_acquire();
+    int64_t result = file_ioctl(&descriptor, request, argument);
+    if (kernel_lock_needed) kernel_lock_release();
+    descriptor_reference_drop(&descriptor);
     return result;
-}
-
-/* Both ends go into table; Linux reports EFAULT and leaves no descriptors behind. */
-static int64_t pipe_install(fd_table_t *table, open_file_t *ends[2], uint64_t fds_address, int close_on_exec) {
-    int read_fd = fd_install(table, ends[0], 0, close_on_exec);
-    if (read_fd < 0) { open_file_release(ends[1]); return read_fd; }
-    int write_fd = fd_install(table, ends[1], 0, close_on_exec);
-    if (write_fd < 0) { fd_close(table, read_fd); return write_fd; }
-    int32_t descriptors[2] = { read_fd, write_fd };
-    if (copy_to_user(fds_address, descriptors, sizeof(descriptors)) == 0) return 0;
-    fd_close(table, read_fd);
-    fd_close(table, write_fd);
-    return -EFAULT;
 }
 
 static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
@@ -540,15 +553,7 @@ static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
     if (pipe_create(&ends[0], &ends[1]) < 0) return -ENOMEM;
     ends[0]->status_flags |= (uint32_t)flags & O_NONBLOCK;
     ends[1]->status_flags |= (uint32_t)flags & O_NONBLOCK;
-    fd_table_t *table = fd_table_current_reference();   /* calls without the kernel lock hold the table */
-    if (!table) {
-        open_file_release(ends[0]);
-        open_file_release(ends[1]);
-        return -EBADF;
-    }
-    int64_t result = pipe_install(table, ends, fds_address, (flags & O_CLOEXEC) != 0);
-    fd_table_release(table);
-    return result;
+    return fd_install_pair_current(ends, fds_address, (flags & O_CLOEXEC) != 0);
 }
 
 static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0); }

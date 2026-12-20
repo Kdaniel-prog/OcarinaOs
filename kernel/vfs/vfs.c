@@ -41,18 +41,21 @@ static int string_length(const char *text) {
 
 /* ── Operation locks ─────────────────────────────────────────────────── */
 
+typedef enum { OPERATION_UNDER_VFS_LOCK, OPERATION_UNDER_KERNEL_LOCK, OPERATION_LOCKS_ITSELF } operation_lock_t;
+
 int vfs_operation_begin(const vnode_t *vnode) {
+    if (vnode->ops && vnode->ops->locks_itself) return OPERATION_LOCKS_ITSELF;
     if (vnode->ops && vnode->ops->lock_free) {
         vfs_lock_acquire();
-        return 0;
+        return OPERATION_UNDER_VFS_LOCK;
     }
     kernel_lock_acquire();
-    return 1;
+    return OPERATION_UNDER_KERNEL_LOCK;
 }
 
-void vfs_operation_end(int kernel_lock_taken) {
-    if (kernel_lock_taken) kernel_lock_release();
-    else vfs_lock_release();
+void vfs_operation_end(int lock_taken) {
+    if (lock_taken == OPERATION_UNDER_KERNEL_LOCK) kernel_lock_release();
+    else if (lock_taken == OPERATION_UNDER_VFS_LOCK) vfs_lock_release();
 }
 
 /* ── Vnode references ────────────────────────────────────────────────── */

@@ -1,6 +1,5 @@
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/process/process_lock.h"
-#include "sched/kernel_lock.h"
 #include "mm/physical/pmm.h"
 #include "vfs/pseudo_filesystems/devfs/devfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
@@ -108,14 +107,6 @@ static int64_t limit_exchange(linux_process_t *process, limit_change_t *change) 
     return result;
 }
 
-/* Another process's address space may be replaced by its execve, which runs under the kernel lock. */
-static void memory_limits_apply(linux_process_t *process) {
-    int other = process != linux_current_process();
-    if (other) kernel_lock_acquire();
-    linux_process_apply_memory_limits(process);
-    if (other) kernel_lock_release();
-}
-
 /* Linux order: copy the new limit (EFAULT), find the process (ESRCH), permission (EPERM), check it (EINVAL), store the old one. */
 static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
     limit_change_t change = { .resource = resource, .store = new_limit != 0 };
@@ -127,7 +118,7 @@ static int64_t sys_prlimit64(int64_t pid, uint64_t resource, uint64_t new_limit,
     process_lock_release();
     if (result < 0) return result;
     if (change.store) {
-        memory_limits_apply(process);
+        linux_process_apply_memory_limits(process);   // holds the space by a reference: execve may replace it
         linux_process_put(process);
     }
     return old_limit ? copy_to_user(old_limit, &change.previous, sizeof(change.previous)) : 0;

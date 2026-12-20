@@ -296,7 +296,7 @@ static const file_operations_t ring_file_operations = { .poll = ring_file_poll, 
 
 /* The ring behind fd with a file reference (io_uring_enter may sleep), or NULL with *error set. */
 static open_file_t *ring_file_reference(int64_t fd, int64_t *error) {
-    open_file_t *file = fd_get_reference(fd_table_current(), (int)fd);
+    open_file_t *file = fd_get_current_reference((int)fd);
     if (!file) { *error = -EBADF; return NULL; }
     if (io_uring_is_ring_file(file)) return file;
     open_file_release(file);
@@ -412,7 +412,7 @@ static int64_t sys_io_uring_setup(uint64_t entries, uint64_t parameters_address)
     ring->file         = file;
     ring_parameters_fill(ring, &parameters);
     if (copy_to_user(parameters_address, &parameters, sizeof(parameters)) < 0) { open_file_release(file); return -EFAULT; }
-    return fd_install(fd_table_current(), file, 0, 1);
+    return fd_install_current(file, 1);
 }
 
 /* Runs woken requests, submits, then waits with IORING_ENTER_GETEVENTS; returns the submitted count, else the wait result. */

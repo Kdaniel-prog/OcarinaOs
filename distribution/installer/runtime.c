@@ -3,6 +3,7 @@
 #include "system.h"
 
 #define NO_LOOP_PATTERNS __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#define STANDARD_ERROR         2
 #define GUID_VERSION_BYTE      7
 #define GUID_VARIANT_BYTE      8
 #define GUID_VERSION_4         0x40
@@ -51,6 +52,18 @@ int text_starts_with(const char *text, const char *prefix) {
 int text_ends_with_digit(const char *text) {
     uint64_t length = text_length(text);
     return length && text[length - 1] >= '0' && text[length - 1] <= '9';
+}
+
+int text_parse_decimal(const char *text, uint32_t *value) {
+    uint64_t result = 0;
+    if (!*text) return -1;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9') return -1;
+        result = result * 10 + (uint64_t)(*text - '0');
+        if (result > UINT32_MAX) return -1;
+    }
+    *value = (uint32_t)result;
+    return 0;
 }
 
 int text_append(char *destination, uint64_t capacity, const char *source) {
@@ -109,14 +122,42 @@ void log_line_add_guid(log_line_t *line, const uint8_t guid[GUID_SIZE]) {
     log_line_add(line, text);
 }
 
-void log_line_emit(log_line_t *line) {
+void log_line_write(log_line_t *line, int descriptor) {
     line->text[line->length++] = '\n';
-    system_write(2, line->text, line->length);
+    system_write(descriptor, line->text, line->length);
     line->length = 0;
+}
+
+void log_line_emit(log_line_t *line) {
+    log_line_write(line, STANDARD_ERROR);
 }
 
 void log_message(const char *text) {
     log_line_t line;
     log_line_begin(&line, text);
     log_line_emit(&line);
+}
+
+static const char *last_failure = "unknown error";
+
+void log_failure(const char *step) {
+    last_failure = step;
+    log_line_t line;
+    log_line_begin(&line, "[installer] FAILED: ");
+    log_line_add(&line, step);
+    log_line_emit(&line);
+}
+
+const char *log_last_failure(void) {
+    return last_failure;
+}
+
+int partition_node_path(const char *disk, uint32_t number, char *path, uint64_t capacity) {
+    log_line_t digits;
+    log_line_begin(&digits, "");
+    log_line_add_decimal(&digits, number);
+    path[0] = '\0';
+    if (text_append(path, capacity, disk) < 0) return -1;
+    if (text_ends_with_digit(disk) && text_append(path, capacity, "p") < 0) return -1;
+    return text_append(path, capacity, digits.text);
 }

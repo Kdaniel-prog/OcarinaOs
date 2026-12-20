@@ -1,4 +1,5 @@
 command=/usr/bin/ocarina-compositor
+after=drm_test
 restart=always
 ready=notify
 oom_protect=yes

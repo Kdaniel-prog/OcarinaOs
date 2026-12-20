@@ -20,6 +20,7 @@
 #include "compatibility/linux/terminal/pseudoterminal/pseudoterminal.h"
 #include "device/device.h"
 #include "core/boot_parameters.h"
+#include "hal/platform/time/rtc.h"
 #include "power/sleep/system_sleep.h"
 #include <stdint.h>
 
@@ -503,6 +504,7 @@ void devfs_init(vnode_t *dev_dir) {
 
     /* /dev/dri/card0 + renderD128 — DRM/KMS (see docs/drivers/graphics.md); with ocarina.drm=linux Linux's DRM makes them */
     if (!boot_parameters.linux_graphics) drm_create_device_nodes(dev_dir);
+    rtc_device_node_create(dev_dir);
 
     serial_puts("[VFS] devfs: /dev/{null,zero,serial,clipboard,fb0,input/event{0,1},ntsync,shm} registered.\n");
 }

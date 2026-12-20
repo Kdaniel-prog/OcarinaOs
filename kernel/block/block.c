@@ -71,6 +71,10 @@ void block_device_retain(block_device_t *device) { device_retain(&device->device
 
 void block_device_release(block_device_t *device) { device_release(&device->device); }
 
+int block_device_claim(block_device_t *device) { return !__atomic_exchange_n(&device->mounted, 1, __ATOMIC_ACQ_REL); }
+
+void block_device_unclaim(block_device_t *device) { __atomic_store_n(&device->mounted, 0, __ATOMIC_RELEASE); }
+
 /* The device model calls this after the last reference; a partition then lets go of its disk. */
 static void block_device_free(device_t *model) {
     block_device_t *device = (block_device_t *)((char *)model - offsetof(block_device_t, device));

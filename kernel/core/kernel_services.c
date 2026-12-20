@@ -63,10 +63,10 @@ static void request_reap(void) {
     kernel_services_request(KERNEL_SERVICE_REAP);
 }
 
-/* Process teardown, the sound card list and deferred wakes still need the kernel lock; the others lock for themselves. */
-static void run_under_kernel_lock(void (*service)(void)) {
+/* Deferred wakes run io_uring hooks, which still need the kernel lock; the other services lock for themselves. */
+static void deferred_wakes_run(void) {
     kernel_lock_acquire();
-    service();
+    linux_wait_run_deferred();
     kernel_lock_release();
 }
 
@@ -75,11 +75,11 @@ static void kernel_services_thread(void) {
     for (;;) {
         wait_queue_wait(&services_wait_queue, services_pending, NULL);
         uint32_t services = __atomic_exchange_n(&pending_services, 0, __ATOMIC_SEQ_CST);
-        if (services & KERNEL_SERVICE_REAP) run_under_kernel_lock(release_finished_threads);
+        if (services & KERNEL_SERVICE_REAP) release_finished_threads();
         if (services & KERNEL_SERVICE_THERMAL) thermal_poll();
         if (services & KERNEL_SERVICE_CGROUP) cgroup_memory_dying_release();
-        if (services & KERNEL_SERVICE_SOUND) run_under_kernel_lock(sound_service);
-        if (services & KERNEL_SERVICE_IO_NOTIFY) run_under_kernel_lock(linux_wait_run_deferred);
+        if (services & KERNEL_SERVICE_SOUND) sound_service();
+        if (services & KERNEL_SERVICE_IO_NOTIFY) deferred_wakes_run();
         if (services & KERNEL_SERVICE_LOG_SCREEN) log_screen_flush();
     }
 }

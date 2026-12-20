@@ -87,7 +87,7 @@ struct block_device {
     block_device_t           *next_partition;                 /* the next partition of the same disk */
     char                      model[BLOCK_MODEL_LENGTH];      /* product name the disk reports, "" when unknown */
     int                       removable;                      /* removable medium (SCSI RMB bit): USB sticks, card readers */
-    int                       mounted;                        /* a filesystem uses it, so no partition rescan */
+    int                       mounted;                        /* claimed by a filesystem or swap area, so no partition rescan */
     int                       removed;                        /* unplugged or rescanned away: every request fails */
     struct vnode             *file_node;                      /* held until unplug or partition rescan */
     block_request_queue_t    *queue;                          /* a disk's requests in flight; partitions use their disk's */
@@ -107,6 +107,9 @@ void block_device_unregister(block_device_t *device);
 /* A mount, swap area or open request keeps its device alive with a reference; a removed device stays allocated but fails every request. */
 void block_device_retain(block_device_t *device);
 void block_device_release(block_device_t *device);
+/* One filesystem or swap area at a time: 1 if the caller got the device, 0 while another holds it (Linux bd_prepare_to_claim). */
+int  block_device_claim(block_device_t *device);
+void block_device_unclaim(block_device_t *device);
 block_device_t *block_device_find(const char *name);
 /* The GPT partition with this unique GUID (bytes as stored on disk), or NULL. */
 block_device_t *block_device_find_by_partition_guid(const uint8_t guid[BLOCK_GUID_SIZE]);

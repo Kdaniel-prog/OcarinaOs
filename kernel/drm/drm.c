@@ -37,19 +37,15 @@ void drm_zero(void *destination, uint64_t length) {
 
 /* ── File descriptors for PRIME buffers and fences ──────────────────────── */
 
-/* The table is referenced, since close_range may unshare it while the ioctl runs without the kernel lock. */
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags) {
-    fd_table_t *table = fd_table_current() ? fd_table_current_reference() : NULL;
-    if (!table) return -EBADF;
     open_file_t *file;
-    int64_t result = open_file_from_vnode(vnode, "/dmabuf:", flags & DRM_RDWR, &file);
-    if (result >= 0) result = fd_install(table, file, 0, (flags & DRM_CLOEXEC) != 0);
-    fd_table_release(table);
-    return result;
+    int result = open_file_from_vnode(vnode, "/dmabuf:", flags & DRM_RDWR, &file);
+    if (result < 0) return result;
+    return fd_install_current(file, (flags & DRM_CLOEXEC) != 0);
 }
 
 int64_t drm_file_descriptor_vnode(int32_t file_descriptor, const vnode_ops_t *operations, vnode_t **vnode) {
-    open_file_t *file = fd_table_current() ? fd_get_current_reference(file_descriptor) : NULL;
+    open_file_t *file = fd_get_current_reference(file_descriptor);
     if (!file) return -EBADF;
     int64_t result = file->vnode && file->vnode->ops == operations ? 0 : -EINVAL;
     if (!result) {
@@ -388,7 +384,7 @@ static void drm_file_release(open_file_t *open_file) {
 
 static const file_operations_t drm_file_operations = {
     .read = drm_file_read, .poll = drm_file_poll, .ioctl = drm_file_ioctl, .release = drm_file_release,
-    .lock_free = 1, .ioctl_lock_free = 1,
+    .lock_free = 1,
 };
 
 /* Every open() gets its own DRM state, as in Linux drm_open; the first primary-node file becomes master (drm_master_open). */

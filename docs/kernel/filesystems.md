@@ -64,6 +64,15 @@ when it is linked, and each directory keeps its entries in cookie order. The `ge
 the last entry returned (plus 2, after `.` and `..`), so unlinking or creating names during a directory scan never
 skips or repeats a surviving entry, as on Linux.
 
+### Boot archives
+A Limine module whose command line is `archive:<name>` is a cpio archive in the `newc` format (what `cpio -H newc` and
+Linux initramfs use) that `boot_archive_install` (`kernel/vfs/pseudo_filesystems/ramfs/boot_archive.c`) unpacks into
+the ramfs at boot: directories, regular files (their data stays in the module's memory) and symbolic links; missing
+parent directories are created, other entry types are refused. The log says `[VFS] archive: unpacked <name>` or `damaged <name>`.
+`tools/cpio_archive.py` packs them at build time. The release ISO carries three: `keymaps` (the compositor's keymaps,
+[compositor.md](../desktop/compositor.md#keyboard-layouts)), `zoneinfo` (`/usr/share/zoneinfo`) and `voice` (the voice
+service, [voice.md](../desktop/voice.md)); one module instead of hundreds keeps the Limine configuration short.
+
 ### Change notification (`kernel/vfs/notify.c`)
 inotify (`kernel/compatibility/linux/file/inotify/inotify.c`) rests on a generic watch layer in the VFS, in the style of Linux fsnotify. A watch is
 attached to a vnode (`vfs_notify_watch_attach`); the vnodes with watches live in an AVL tree keyed by address, so an
@@ -94,12 +103,16 @@ copy it under the lock) and the ramfs. A filesystem chooses the lock of its oper
 - A driver's table may be `lock_free` too once the driver locks its own state: evdev (`/dev/input/event*`, a
   spinlock per device that its interrupt handlers share). Its `open`, `read`, `poll` and `release` then run under
   the VFS lock, its `ioctl` under no lock at all, so the ioctl copies to user memory freely.
-- Every other table (ext4, FAT, exFAT, NTFS, procfs, sysfs, cgroup2, other device nodes) still runs under the kernel lock.
+- A table with `locks_itself` takes no lock in `vfs_operation_begin`: every operation takes the subsystem's own locks,
+  and an open file gets operations that keep the shared position with the file's position lock (Linux `f_pos_lock`).
+  `/proc/<pid>` is the first: a node holds its process by a reference (Linux `get_pid_task`), the generated files and
+  the writes run under the process lock, `exe` is copied under the process lock and `cwd` under the VFS lock.
+- Every other table (ext4, FAT, exFAT, NTFS, the fixed procfs files, sysfs, cgroup2, other device nodes) still runs under the kernel lock.
   Their namespace operations (`lookup`, `create`, `unlink`, `rename`, `symlink`, `readdir`, `follow`, `readlink`) are
   called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
   `ioctl`, `poll`, `page`) hold only the kernel lock.
 
-So every file and filesystem system call except `mount` and `umount2` runs without the kernel lock and leaves the choice
+So every file and filesystem system call, `mount` and `umount2` included, runs without the kernel lock and leaves the choice
 to `vfs_operation_begin` (the list is in [scheduler.md](scheduler.md#lock-free-system-calls)). Calls on a descriptor
 hold the open file by a reference. `chmod` and `chown` hold the vnode's operation lock across the permission check and
 the change, so two of them never lose an update. Page-cache write-back writes each dirty page under its own vnode's

@@ -73,8 +73,9 @@ address-space limit is `USER_SPACE_END = 0x7FFFFFFFF000` and `MAP_FIXED` below 6
 [kernel-hardening.md](kernel-hardening.md).
 
 ## Threads and processes
-Process creation, exit and wait run without the kernel lock, the address-space copy of a new process included; `execve`
-still takes it, except while it builds the new address space ([scheduler.md](scheduler.md#lock-free-system-calls)). A new process inherits its group, session, limits and
+Process creation, `execve`, exit and wait run without the kernel lock, the address-space copy of a new process included
+([scheduler.md](scheduler.md#lock-free-system-calls)); `/proc/<pid>` reads a process under the process lock and holds
+it by a reference ([filesystems.md](filesystems.md#locking)). A new process inherits its group, session, limits and
 controlling terminal from the calling process; with `CLONE_PARENT` only its parent link goes to the caller's parent,
 read in the same hold of the process lock that publishes it.
 
@@ -592,14 +593,19 @@ cannot free it under them.
 rings, the peer pointers, the passed files, `shutdown` and the change to disconnected, so `sendto`, `recvfrom`,
 `sendmsg`, `recvmsg`, `read` and `write` run without the kernel lock. A sender waits for room and a receiver waits for
 data before taking the mutex; each end's `receive_mutex` keeps one reader's peek, copy and consume together. Files
-passed with `SCM_RIGHTS` are collected under the mutex and installed or closed after it is dropped (installing takes
-the kernel lock), so passing a socket end over its own connection cannot deadlock. `MSG_DONTWAIT` is the calling
-thread's `call_nonblocking` flag, never the shared file's status flags.
+passed with `SCM_RIGHTS` are collected under the mutex and installed or closed after it is dropped (into the table
+held by a reference), so passing a socket end over its own connection cannot deadlock. `MSG_DONTWAIT` is the calling
+thread's `call_nonblocking` flag, never the shared file's status flags. The setup calls run without the kernel lock
+too: each endpoint has a **state lock** for `bind`, `listen`, `connect` and its accept queue (Linux `unix_state_lock`;
+a connecting socket takes its own, then the listener's) and a reference count (Linux `sock_hold`). Lookups by name
+take a reference under the socket list lock, and the last reference unlinks the endpoint in the same hold; a listener
+that closes while a `connect` holds it is marked `SOCK_ST_CLOSED` under its state lock, so the connect gets
+`ECONNREFUSED`, and its queued connections are detached and dropped.
 
 **AF_INET, AF_INET6 and AF_PACKET locking.** These families keep their state in `kernel/net`, so `socket_family.c`
 runs every family call under the network stack's own lock and drains looped-back frames before it drops it; their
 files are `lock_free`, and a socket that waits drops the network lock ([network-stack.md](network-stack.md#locking)).
-Netlink sockets still take the kernel lock.
+Netlink sockets still take the kernel lock (their file is not `lock_free`, so every call's descriptor lookup takes it).
 
 | Family | Notes |
 |--------|-------|
@@ -647,6 +653,13 @@ Shared file regions that may become writable count in `vnode_t.writable_mappings
 `region_vnode_take`/`region_vnode_drop` in `address_space.c`), so `F_SEAL_WRITE` gives `EBUSY` while one exists. Under a write
 seal a writable shared `mmap` is `EPERM` and a read-only one cannot be made writable by `mprotect` (`EACCES`), as since
 Linux 6.7. Checked by `OCARINA-ABI-MEMFD-SEALS`.
+
+## Real-time clock
+`/dev/rtc0` (and the link `/dev/rtc`, character device 252:0, mode 0600) is the CMOS clock, kept in UTC, as Linux
+`drivers/rtc/dev.c` (`kernel/hal/platform/time/rtc_device.c`). `RTC_RD_TIME` fills a `struct rtc_time`; `RTC_SET_TIME`
+needs `CAP_SYS_TIME` (`EACCES` without it), checks the fields as `rtc_valid_tm` does (`EINVAL`) and writes the clock
+(`[RTC] set to <date> UTC` on the serial port); other requests give `ENOTTY`. The time daemon and the setup wizard's
+Date and time page use it after setting `CLOCK_REALTIME` ([time-sync.md](../desktop/time-sync.md)).
 
 ## Known gaps
 - Sleeps use nanosecond deadlines, but poll/epoll/futex/timerfd timeouts round to 10 ms ticks. `CLOCK_REALTIME` starts

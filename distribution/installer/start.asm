@@ -1,17 +1,17 @@
 ; distribution/installer/start.asm
-; ELF entry point: passes argc and argv to installer_main, then exits with its status.
+; ELF entry point of ocarina-install and ocarina-mount: passes argc and argv to program_main, then exits with its status.
 
 bits 64
 section .text
 global _start
-extern installer_main
+extern program_main
 
 _start:
     xor rbp, rbp          ; ABI: clear frame pointer
     mov rdi, [rsp]        ; argc
     lea rsi, [rsp + 8]    ; argv
     and rsp, -16
-    call installer_main
+    call program_main
     mov edi, eax
     mov eax, 60           ; exit
     syscall

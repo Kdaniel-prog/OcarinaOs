@@ -283,7 +283,7 @@ void process_information_status(const process_view_t *view, text_t *text) {
         status_identifiers(text, "Uid", (const uint32_t[4]){ credentials->uid, credentials->euid, credentials->suid, credentials->fsuid });
         status_identifiers(text, "Gid", (const uint32_t[4]){ credentials->gid, credentials->egid, credentials->sgid, credentials->fsgid });
     }
-    status_number_line(text, "FDSize", process->files ? process->files->capacity : 0);
+    status_number_line(text, "FDSize", fd_table_capacity_of(process));
     if (credentials) status_groups(text, credentials);
     status_memory(text, view);
     status_number_line(text, "Threads", process->live_threads);
@@ -340,6 +340,7 @@ void process_information_comm(const process_view_t *view, text_t *text) {
     text_append_line(text, view->process->command_name);
 }
 
+/* execve and prctl(PR_SET_NAME) set the name under the process lock as well. */
 int64_t process_information_comm_write(const process_view_t *view, const void *buffer, uint64_t length) {
     char name[OWN_COMMAND_LENGTH + 1];
     uint64_t kept = length < OWN_COMMAND_LENGTH ? length : OWN_COMMAND_LENGTH;
@@ -382,23 +383,30 @@ int64_t process_information_oom_score_adjust_write(const process_view_t *view, c
 /* ── cmdline and environ: the strings of the startup stack, read from the target's pages ── */
 
 static int64_t space_range_read(address_space_t *space, const uint64_t range[2], void *buffer, const uint64_t window[2]) {
-    if (!space || range[0] >= range[1] || window[0] >= range[1] - range[0]) return 0;
+    if (range[0] >= range[1] || window[0] >= range[1] - range[0]) return 0;
     uint64_t available = range[1] - range[0] - window[0];
     return (int64_t)address_space_read(space, range[0] + window[0], buffer, window[1] < available ? window[1] : available);
 }
 
+/* The space is held by a reference: the read may sleep in a fault while the process execs or exits. */
+static int64_t startup_strings_read(const process_view_t *view, int environment, void *buffer, const uint64_t window[2]) {
+    address_space_t *space = linux_process_address_space_hold(view->process);
+    if (!space) return 0;
+    const uint64_t range[2] = { environment ? space->environment_start : space->argument_start,
+                                environment ? space->environment_end : space->argument_end };
+    int64_t result = space_range_read(space, range, buffer, window);
+    address_space_release(space);
+    return result;
+}
+
 int64_t process_information_cmdline(const process_view_t *view, void *buffer, uint64_t offset, uint64_t length) {
-    address_space_t *space = view_space(view);
-    const uint64_t range[2] = { space ? space->argument_start : 0, space ? space->argument_end : 0 };
     const uint64_t window[2] = { offset, length };
-    return space_range_read(space, range, buffer, window);
+    return startup_strings_read(view, 0, buffer, window);
 }
 
 int64_t process_information_environ(const process_view_t *view, void *buffer, uint64_t offset, uint64_t length) {
-    address_space_t *space = view_space(view);
-    const uint64_t range[2] = { space ? space->environment_start : 0, space ? space->environment_end : 0 };
     const uint64_t window[2] = { offset, length };
-    return space_range_read(space, range, buffer, window);
+    return startup_strings_read(view, 1, buffer, window);
 }
 
 /* ── /proc/<pid>/maps, streamed so a large address space is not buffered ── */
@@ -460,11 +468,11 @@ static void maps_line(text_t *text, const address_space_t *space, const memory_r
 }
 
 int64_t process_information_maps(const process_view_t *view, void *buffer, uint64_t offset, uint64_t length) {
-    address_space_t *space = view_space(view);
+    address_space_t *space = linux_process_address_space_hold(view->process);
     if (!space) return 0;
     output_window_t window = { .buffer = buffer, .skip = offset, .capacity = length };
     char line[LINE_CAPACITY];
-    address_space_shared_acquire(space);   /* munmap runs without the kernel lock */
+    address_space_shared_acquire(space);   /* mmap and munmap change the regions under the space lock alone */
     for (memory_region_t *region = address_space_next_region(space, 0); region && window.used < window.capacity;
          region = address_space_next_region(space, region->range.end)) {
         text_t text = TEXT_INITIALIZER(line);
@@ -472,5 +480,6 @@ int64_t process_information_maps(const process_view_t *view, void *buffer, uint6
         window_append(&window, line, text.length);
     }
     address_space_shared_release(space);
+    address_space_release(space);
     return (int64_t)window.used;
 }
