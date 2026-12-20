@@ -1,5 +1,6 @@
 /* distribution/desktop/setup_wizard/frame.c — the wizard window: wallpaper, step sidebar and footer bar (docs/design/setup-mockup.html). */
 #include "setup_wizard.h"
+#include <math.h>
 #include <stdio.h>
 
 #define WINDOW_MARGIN_X        20.0f
@@ -127,13 +128,13 @@ static void step_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, int inde
     if (active || (state & TOOLKIT_HOVERED))
         toolkit_draw_box(canvas, &(toolkit_box_t){ *row, STEP_RADIUS, TOOLKIT_COLOR_CARD_HOVER, NULL, 0, 0 });
     if (active)
-        toolkit_draw_box(canvas, &(toolkit_box_t){ { row->x, row->y + (STEP_HEIGHT - MARKER_HEIGHT) / 2, MARKER_WIDTH, MARKER_HEIGHT },
+        toolkit_draw_box(canvas, &(toolkit_box_t){ { row->x, row->y + (row->height - MARKER_HEIGHT) / 2, MARKER_WIDTH, MARKER_HEIGHT },
                                                    MARKER_RADIUS, TOOLKIT_COLOR_ACCENT, NULL, 0, 0 });
-    toolkit_rectangle_t circle = { row->x + STEP_PADDING, row->y + (STEP_HEIGHT - STEP_CIRCLE) / 2, STEP_CIRCLE, STEP_CIRCLE };
+    toolkit_rectangle_t circle = { row->x + STEP_PADDING, row->y + (row->height - STEP_CIRCLE) / 2, STEP_CIRCLE, STEP_CIRCLE };
     step_circle(canvas, &circle, index, done ? STEP_DONE : active ? STEP_ACTIVE : STEP_LATER);
     toolkit_color_t color = active ? TOOLKIT_COLOR_TEXT_PRIMARY : done ? TOOLKIT_COLOR_TEXT_SECONDARY : TOOLKIT_COLOR_TEXT_TERTIARY;
     toolkit_draw_text(canvas, &(toolkit_text_t){ setup_step_name((setup_step_t)index), circle.x + STEP_CIRCLE + BRAND_GAP,
-                                                 row->y + (STEP_HEIGHT - toolkit_text_line_height(canvas, STEP_LABEL_SIZE)) / 2, STEP_LABEL_SIZE,
+                                                 row->y + (row->height - toolkit_text_line_height(canvas, STEP_LABEL_SIZE)) / 2, STEP_LABEL_SIZE,
                                                  active ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR, color, 0 });
     if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, row, STEP_RADIUS);
 }
@@ -174,23 +175,30 @@ static toolkit_rectangle_t window_area(const toolkit_canvas_t *canvas) {
                                   toolkit_canvas_height(canvas) - 2 * WINDOW_MARGIN_Y };
 }
 
+/* The line above the hints at the bottom of the sidebar. */
+static float hints_top(toolkit_canvas_t *canvas, const toolkit_rectangle_t *window) {
+    float rows_width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X - 2 * HINT_INSET, rows_height = (SIDEBAR_HINT_COUNT - 1) * HINT_ROW_GAP;
+    for (int index = 0; index < SIDEBAR_HINT_COUNT; index++) rows_height += hint_height(canvas, &sidebar_hints[index], rows_width);
+    return window->y + window->height - SIDEBAR_PADDING_BOTTOM - HINT_PADDING_TOP - rows_height;
+}
+
+/* The rows get shorter on a low screen (a 768-line laptop), so the last step stays above the hints. */
 static void steps_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard) {
     toolkit_rectangle_t window = window_area(canvas);
     float left = window.x + SIDEBAR_PADDING_X, width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X;
     float y = window.y + SIDEBAR_PADDING_TOP + BRAND_LOGO_SIZE + BRAND_BOTTOM;
-    for (int index = 0; index < SETUP_STEP_COUNT; index++, y += STEP_HEIGHT + STEP_GAP)
-        step_draw(canvas, wizard, index, &(toolkit_rectangle_t){ left, y, width, STEP_HEIGHT });
+    float pitch = fminf(STEP_HEIGHT + STEP_GAP, (hints_top(canvas, &window) - STEP_GAP - y) / SETUP_STEP_COUNT);
+    for (int index = 0; index < SETUP_STEP_COUNT; index++, y += pitch)
+        step_draw(canvas, wizard, index, &(toolkit_rectangle_t){ left, y, width, pitch - STEP_GAP });
 }
 
 static void sidebar_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *window) {
     sidebar_background(canvas, window);
     float left = window->x + SIDEBAR_PADDING_X, width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X;
     brand_draw(canvas, wizard, left + BRAND_INSET, window->y + SIDEBAR_PADDING_TOP);
-    float rows_width = width - 2 * HINT_INSET, rows_height = (SIDEBAR_HINT_COUNT - 1) * HINT_ROW_GAP;
-    for (int index = 0; index < SIDEBAR_HINT_COUNT; index++) rows_height += hint_height(canvas, &sidebar_hints[index], rows_width);
-    float hints_top = window->y + window->height - SIDEBAR_PADDING_BOTTOM - HINT_PADDING_TOP - rows_height;
-    line_draw(canvas, &(toolkit_rectangle_t){ left, hints_top, width, 1 });
-    float y = hints_top + HINT_PADDING_TOP;
+    float rows_width = width - 2 * HINT_INSET, top = hints_top(canvas, window);
+    line_draw(canvas, &(toolkit_rectangle_t){ left, top, width, 1 });
+    float y = top + HINT_PADDING_TOP;
     for (int index = 0; index < SIDEBAR_HINT_COUNT; index++)
         y += hint_row(canvas, &sidebar_hints[index], &(toolkit_rectangle_t){ left + HINT_INSET, y, rows_width, 0 }) + HINT_ROW_GAP;
 }
