@@ -1,6 +1,7 @@
 /* distribution/desktop/toolkit/draw.c — rounded boxes with anti-aliased corners, gradients and icons, drawn with pixman. */
 #include "toolkit_private.h"
 #include <math.h>
+#include <string.h>
 
 #define CHANNEL_MAXIMUM     255u
 #define CHANNEL_TO_16_BITS  257u
@@ -264,10 +265,18 @@ void toolkit_draw_gradient(toolkit_canvas_t *canvas, const toolkit_gradient_t *g
     pixman_image_unref(source);
 }
 
+/* Fluent colour icons (names ending in "_color") are never tinted; every other icon is a glyph drawn in one colour. */
+static int icon_has_colors(const char *name) {
+    static const char suffix[] = "_color";
+    size_t length = strlen(name);
+    return length >= sizeof(suffix) - 1 && memcmp(name + length - (sizeof(suffix) - 1), suffix, sizeof(suffix) - 1) == 0;
+}
+
 void toolkit_draw_icon(toolkit_canvas_t *canvas, const toolkit_icon_t *icon) {
     if (!canvas->window->icons) return;
     device_box_t area = device_box(canvas, &icon->area);
-    icon_request_t request = { icon->name, area.x1 - area.x0, toolkit_text_color(canvas, icon->color) };
+    uint32_t color = icon_has_colors(icon->name) ? ICON_KEEP_COLORS : toolkit_text_color(canvas, icon->color);
+    icon_request_t request = { icon->name, area.x1 - area.x0, color };
     pixman_image_t *image = icon_library_image(canvas->window->icons, &request);
     if (!image) return;
     pixman_image_composite32(PIXMAN_OP_OVER, image, NULL, canvas->image, 0, 0, 0, 0, area.x0, area.y0, request.size, request.size);
