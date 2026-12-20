@@ -1,5 +1,6 @@
 /* Scheduler, SMP and timer test (glibc -static, run inside OcarinaOs by make test step 10); see docs/kernel/scheduler.md. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -2447,6 +2448,91 @@ static void test_process_races(void) {
     report("PROCESS-RACES", !atomic_load(&process_race_failures) && reaped_once, detail);
 }
 
+/* ── execve without the kernel lock: /proc readers hold the process and its old space while it is replaced ── */
+
+#define EXEC_RACE_ROUNDS   40
+#define EXEC_RACE_CHAIN    3     /* execs per child, each from a process with a second thread running */
+#define EXEC_RACE_READERS  2
+
+static atomic_int  exec_race_child;
+static atomic_int  exec_race_finished;
+static atomic_int  exec_race_failures;
+static atomic_long exec_race_reads;
+
+static const char *const exec_race_files[] = { "stat", "status", "statm", "cmdline", "environ", "maps", "comm", "limits" };
+
+static void *exec_chain_spinner(void *argument) {
+    char text[TEXT_CAPACITY];
+    for (;;) read_text("/proc/self/status", text, sizeof(text));
+    return argument;
+}
+
+/* "exec-chain N": a thread reads /proc/self while the main thread execs the next link, N times. */
+static int exec_chain(int remaining) {
+    if (remaining <= 0) return EXEC_CHILD_STATUS;
+    if (!self_path_known()) return 1;
+    pthread_t spinner;
+    pthread_create(&spinner, NULL, exec_chain_spinner, NULL);
+    char count[16];
+    snprintf(count, sizeof(count), "%d", remaining - 1);
+    char *arguments[] = { self_path, "exec-chain", count, NULL };
+    execv(self_path, arguments);
+    return 1;
+}
+
+/* A file may vanish with the process; what is read must still belong to it. */
+static void exec_race_read_all(pid_t child) {
+    char path[64], text[TEXT_CAPACITY];
+    for (size_t index = 0; index < sizeof(exec_race_files) / sizeof(exec_race_files[0]); index++) {
+        snprintf(path, sizeof(path), "/proc/%d/%s", (int)child, exec_race_files[index]);
+        if (read_text(path, text, sizeof(text)) && index == 0 && strtol(text, NULL, 10) != child)
+            atomic_fetch_add(&exec_race_failures, 1);
+        atomic_fetch_add(&exec_race_reads, 1);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)child);
+    write_text(path, "exec-racer");
+    snprintf(path, sizeof(path), "/proc/%d/exe", (int)child);
+    ssize_t length = readlink(path, text, sizeof(text) - 1);
+    if (length > 0 && text[0] != '/') atomic_fetch_add(&exec_race_failures, 1);
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)child);
+    DIR *directory = opendir(path);
+    if (!directory) return;
+    while (readdir(directory)) {}
+    closedir(directory);
+}
+
+static void *exec_race_reader(void *argument) {
+    while (!atomic_load(&exec_race_finished)) {
+        pid_t child = atomic_load(&exec_race_child);
+        if (child > 0) exec_race_read_all(child);
+        else sched_yield();
+    }
+    return argument;
+}
+
+static void test_exec_races(void) {
+    if (!self_path_known()) { report("EXEC-RACES", 0, "readlink /proc/self/exe"); return; }
+    pthread_t readers[EXEC_RACE_READERS];
+    for (int index = 0; index < EXEC_RACE_READERS; index++) pthread_create(&readers[index], NULL, exec_race_reader, NULL);
+    int failed_children = 0;
+    for (int round = 0; round < EXEC_RACE_ROUNDS; round++) {
+        pid_t child = fork();
+        if (child == 0) _exit(exec_chain(EXEC_RACE_CHAIN));
+        atomic_store(&exec_race_child, child);
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != EXEC_CHILD_STATUS)
+            failed_children++;
+        atomic_store(&exec_race_child, 0);
+    }
+    atomic_store(&exec_race_finished, 1);
+    for (int index = 0; index < EXEC_RACE_READERS; index++) pthread_join(readers[index], NULL);
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d children exec %d times each with a second thread running while %d threads read, write "
+             "and list their /proc files (%ld reads); %d children failed, %d wrong readings", EXEC_RACE_ROUNDS, EXEC_RACE_CHAIN,
+             EXEC_RACE_READERS, atomic_load(&exec_race_reads), failed_children, atomic_load(&exec_race_failures));
+    report("EXEC-RACES", !failed_children && !atomic_load(&exec_race_failures), detail);
+}
+
 /* ── pseudoterminals: one lock per terminal; job control signals go through the process lock ── */
 
 #define TERMINAL_RACE_WRITERS    2
@@ -2761,6 +2847,7 @@ static void test_reclaim_races(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
+    if (argc > 2 && strcmp(argv[1], "exec-chain") == 0) return exec_chain(atoi(argv[2]));
     test_cpu_frequency();
     test_thermal();
     test_parallel();
@@ -2778,6 +2865,7 @@ int main(int argc, char **argv) {
     test_cgroup_races();
     test_pi_races();
     test_process_races();
+    test_exec_races();
     test_terminal_races();
     test_io_uring_exit_races();
     test_reclaim_races();

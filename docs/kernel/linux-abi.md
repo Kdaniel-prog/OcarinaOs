@@ -73,8 +73,9 @@ address-space limit is `USER_SPACE_END = 0x7FFFFFFFF000` and `MAP_FIXED` below 6
 [kernel-hardening.md](kernel-hardening.md).
 
 ## Threads and processes
-Process creation, exit and wait run without the kernel lock, the address-space copy of a new process included; `execve`
-still takes it, except while it builds the new address space ([scheduler.md](scheduler.md#lock-free-system-calls)). A new process inherits its group, session, limits and
+Process creation, `execve`, exit and wait run without the kernel lock, the address-space copy of a new process included
+([scheduler.md](scheduler.md#lock-free-system-calls)); `/proc/<pid>` reads a process under the process lock and holds
+it by a reference ([filesystems.md](filesystems.md#locking)). A new process inherits its group, session, limits and
 controlling terminal from the calling process; with `CLONE_PARENT` only its parent link goes to the caller's parent,
 read in the same hold of the process lock that publishes it.
 

@@ -103,7 +103,11 @@ copy it under the lock) and the ramfs. A filesystem chooses the lock of its oper
 - A driver's table may be `lock_free` too once the driver locks its own state: evdev (`/dev/input/event*`, a
   spinlock per device that its interrupt handlers share). Its `open`, `read`, `poll` and `release` then run under
   the VFS lock, its `ioctl` under no lock at all, so the ioctl copies to user memory freely.
-- Every other table (ext4, FAT, exFAT, NTFS, procfs, sysfs, cgroup2, other device nodes) still runs under the kernel lock.
+- A table with `locks_itself` takes no lock in `vfs_operation_begin`: every operation takes the subsystem's own locks,
+  and an open file gets operations that keep the shared position with the file's position lock (Linux `f_pos_lock`).
+  `/proc/<pid>` is the first: a node holds its process by a reference (Linux `get_pid_task`), the generated files and
+  the writes run under the process lock, `exe` is copied under the process lock and `cwd` under the VFS lock.
+- Every other table (ext4, FAT, exFAT, NTFS, the fixed procfs files, sysfs, cgroup2, other device nodes) still runs under the kernel lock.
   Their namespace operations (`lookup`, `create`, `unlink`, `rename`, `symlink`, `readdir`, `follow`, `readlink`) are
   called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
   `ioctl`, `poll`, `page`) hold only the kernel lock.

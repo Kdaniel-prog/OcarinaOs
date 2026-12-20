@@ -31,7 +31,7 @@ typedef struct open_file {
     uint32_t                 type;           /* VFS_TYPE_* reported by fstat */
     uint64_t                 position;
     uint64_t                 directory_cursor;
-    sleep_lock_t             position_lock;  /* getdents: holds directory_cursor across the user copies (Linux f_pos_lock) */
+    sleep_lock_t             position_lock;  /* getdents, lseek and the reads and writes of self-locking files keep the position with it (Linux f_pos_lock) */
     vnode_t                 *vnode;          /* VFS-backed files and directories, referenced */
     struct dentry           *dentry;         /* name the file was opened by, referenced; NULL for anonymous files */
     char                    *anonymous_name; /* /proc/self/fd text of files without a dentry ("/dmabuf:", "/memfd:x") */
@@ -72,6 +72,8 @@ void         fd_table_retain(fd_table_t *table);
 struct linux_process;
 /* A process's table with a reference (Linux get_files_struct); NULL after exit. */
 fd_table_t  *fd_table_reference_of(struct linux_process *process);
+/* The slot count of a process's table, 0 after exit; takes no reference, so it never closes files (/proc status). */
+uint32_t     fd_table_capacity_of(struct linux_process *process);
 /* The calling process's table with a reference; NULL after exit and in kernel threads. */
 fd_table_t  *fd_table_current_reference(void);
 /* fd_install at the lowest free descriptor of the calling process's table, held with a reference meanwhile. */

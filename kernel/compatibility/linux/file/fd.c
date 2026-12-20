@@ -150,6 +150,21 @@ static int64_t locked_vnode_file_write(open_file_t *file, const void *buffer, ui
     return result;
 }
 
+/* Files of a filesystem that locks itself: the position lock keeps the shared position in step (Linux f_pos_lock). */
+static int64_t positioned_vnode_file_read(open_file_t *file, void *buffer, uint64_t count) {
+    sleep_lock_acquire(&file->position_lock);
+    int64_t result = vnode_file_read(file, buffer, count);
+    sleep_lock_release(&file->position_lock);
+    return result;
+}
+
+static int64_t positioned_vnode_file_write(open_file_t *file, const void *buffer, uint64_t count) {
+    sleep_lock_acquire(&file->position_lock);
+    int64_t result = vnode_file_write(file, buffer, count);
+    sleep_lock_release(&file->position_lock);
+    return result;
+}
+
 static int vnode_file_poll(open_file_t *file, poll_table_t *table) {
     vnode_t *vn = file->vnode;
     if (!vn->ops || !vn->ops->poll) return POLLIN | POLLOUT;
@@ -189,10 +204,19 @@ static const file_operations_t lock_free_vnode_file_operations = {
     .ioctl = vnode_file_ioctl, .release = vnode_file_release, .lock_free = 1, .release_lock_free = 1,
 };
 
+static const file_operations_t self_locking_vnode_file_operations = {
+    .read = positioned_vnode_file_read, .write = positioned_vnode_file_write, .poll = vnode_file_poll,
+    .ioctl = vnode_file_ioctl, .release = vnode_file_release, .lock_free = 1, .release_lock_free = 1,
+};
+
+static const file_operations_t *vnode_file_operations_for(const vnode_t *vnode) {
+    if (vnode->ops && vnode->ops->locks_itself) return &self_locking_vnode_file_operations;
+    return vnode->ops && vnode->ops->lock_free ? &lock_free_vnode_file_operations : &vnode_file_operations;
+}
+
 /* New open file description on vnode; the driver's open runs here and its error goes back to the caller. */
 static int open_file_attach(vnode_t *vnode, uint32_t status_flags, open_file_t **out) {
-    const file_operations_t *operations = vnode->ops && vnode->ops->lock_free ? &lock_free_vnode_file_operations : &vnode_file_operations;
-    open_file_t *file = open_file_create(operations, status_flags, vnode->type);
+    open_file_t *file = open_file_create(vnode_file_operations_for(vnode), status_flags, vnode->type);
     if (!file) return -ENOMEM;
     if (vnode->ops && vnode->ops->open && !(status_flags & O_PATH)) {   /* O_PATH opens never reach the driver */
         int kernel = vfs_operation_begin(vnode);
@@ -252,6 +276,13 @@ fd_table_t *fd_table_reference_of(linux_process_t *process) {
     if (table) __atomic_add_fetch(&table->reference_count, 1, __ATOMIC_RELAXED);
     spinlock_release_restore(&process->files_lock, flags);
     return table;
+}
+
+uint32_t fd_table_capacity_of(linux_process_t *process) {
+    uint64_t flags = spinlock_acquire_save(&process->files_lock);
+    uint32_t capacity = process->files ? __atomic_load_n(&process->files->capacity, __ATOMIC_RELAXED) : 0;
+    spinlock_release_restore(&process->files_lock, flags);
+    return capacity;
 }
 
 fd_table_t *fd_table_current_reference(void) {

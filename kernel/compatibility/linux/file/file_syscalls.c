@@ -321,15 +321,18 @@ static int64_t position_set(open_file_t *file, int64_t offset, uint64_t whence) 
     return (int64_t)file->position;
 }
 
-/* A lock-free file's position moves under the VFS lock, as its reads and writes do; other files hold the kernel lock. */
+/* The position moves under both locks that reads and writes keep it with: the position lock (filesystems that lock
+   themselves, getdents64's cursor) and the VFS lock (ramfs); other files hold the kernel lock as well. */
 static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
     int64_t result = -ESPIPE;
     if (file->vnode) {
+        sleep_lock_acquire(&file->position_lock);
         vfs_lock_acquire();
         result = position_set(file, offset, whence);
         vfs_lock_release();
+        sleep_lock_release(&file->position_lock);
     }
     open_file_release(file);
     return result;

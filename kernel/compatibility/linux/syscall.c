@@ -67,6 +67,7 @@ static const uint16_t lock_free_syscalls[] = {
     56,  /* clone */
     57,  /* fork */
     58,  /* vfork */
+    59,  /* execve */
     60,  /* exit */
     61,  /* wait4 */
     62,  /* kill */
@@ -214,6 +215,7 @@ static const uint16_t lock_free_syscalls[] = {
     316, /* renameat2 */
     318, /* getrandom */
     319, /* memfd_create */
+    322, /* execveat */
     325, /* mlock2 */
     326, /* copy_file_range */
     332, /* statx */
