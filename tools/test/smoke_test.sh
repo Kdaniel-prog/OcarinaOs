@@ -357,17 +357,18 @@ panic_checks=(
 )
 wayland_checks=(
     "[wayland-test] window shown, frame callback received, keyboard focus and xkb keymap received|upstream libwayland client: xdg-shell window, frame callback, keyboard focus, xkb keymap"
-    "[wayland-test] idle for 3 s|Wayland test client waits while the desktop is idle"
+    "[wayland-test] frame reports done|Wayland test client asked for the compositor's frame count once a second"
     "[init] wayland-test exited with status 0|Wayland test client exits cleanly"
 )
 wayland_kms_checks=(
-    " on /dev/dri/card0 (KMS)|compositor output on virtio-gpu through KMS (two dumb buffers, page flips)"
+    "[wayland] KMS: /dev/dri/card0 (virtio_gpu) drives the screen: Virtual-1 connected|KMS: the card is chosen by its connected connector and logged"
+    " on /dev/dri/card0 (KMS)|compositor output on virtio-gpu through KMS (a dumb buffer drawn in place, page flips for motion)"
     "[wayland] KMS: atomic commits, hardware cursor plane|KMS: atomic commits and the virtio-gpu cursor plane"
     "[wayland] KMS: DRM master acquired|KMS: the compositor holds DRM master"
     "[wayland] listening on wayland-0|compositor started on KMS"
     "${wayland_checks[@]}"
 )
-IDLE_FRAME_LIMIT=20       # frames the compositor may present in the client's 3 s idle wait (a slow shell start); a flip storm shows a hundred
+IDLE_SECONDS=3            # after start-up has settled (one second without a frame), this long must pass without a single frame
 SCREEN_COLOR_MINIMUM=64   # distinct colours of a drawn desktop; a flat or blank screen has a handful
 machine_check_checks=(
     "[MCE] 10 banks, machine-check exception on|machine-check banks and CR4.MCE enabled at boot"
@@ -487,15 +488,26 @@ expect_pattern() {        # expect_pattern <log> <extended regular expression> <
     if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
 }
 
-# expect_idle_frames <log> <test name>: the compositor's two "frames presented" reports around the client's idle wait.
+# expect_idle_frames <log> <test name>: in the compositor's reports, one a second, start-up has settled at the first
+# report after the shell's layer surfaces (taskbar, desktop) are mapped with no frame since the report before; the
+# IDLE_SECONDS after it must show no frame. A window holding the taskbar clock's minute tick (it redraws just after
+# second 0) is skipped for the next settled report.
 expect_idle_frames() {
-    local counts
-    mapfile -t counts < <(grep -aoE '\[wayland\] frames presented: [0-9]+' "$1" | tail -2 | grep -oE '[0-9]+$')
-    if [ "${#counts[@]}" -eq 2 ] && [ $((counts[1] - counts[0])) -le "$IDLE_FRAME_LIMIT" ]; then
-        report PASS "$2 ($((counts[1] - counts[0])) frames in 3 s)"
-    else
-        report FAIL "$2 (reports: ${counts[*]:-none})"
-    fi
+    local verdict
+    verdict=$(grep -aoE '\[wayland\] (frames presented: [0-9]+ at second [0-9]+|layer surface (taskbar|desktop) mapped)' "$1" | awk -v idle="$IDLE_SECONDS" '
+        /layer surface/ { mapped[$4] = 1; next }
+        { reports++; count[reports] = $4; second[reports] = $7; shell[reports] = mapped["taskbar"] && mapped["desktop"] }
+        END {
+            for (report = 2; report + idle <= reports; report++) {
+                if (!shell[report - 1] || count[report] != count[report - 1]) continue
+                start = second[report]; end = second[report + idle]
+                if (end < start || start <= 1) continue
+                printf "%d frames in %d s from second %d\n", count[report + idle] - count[report], idle, start
+                exit
+            }
+            print "start-up never settled (" reports " reports)"
+        }')
+    if [[ "$verdict" == "0 frames"* ]]; then report PASS "$2 ($verdict)"; else report FAIL "$2 ($verdict)"; fi
 }
 
 # expect_varied_screen <PPM screendump> <test name>: the screen shows a drawn desktop, not one flat colour.

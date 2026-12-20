@@ -230,9 +230,11 @@ Compositor: `distribution/desktop/wayland_compositor/` (`main.c`, `surface.c`, `
 `wl_shm`, `wl_output` 4, `wl_seat` 7, `xdg_wm_base` 2 with toplevels, fullscreen, move, resize, maximize, minimize and
 snapping; popups are dismissed at once). `distribution/userspace/wayland_test/` is the boot check: an upstream
 libwayland-client window that must get a configure, a frame callback, keyboard focus and the keymap; then it finds the
-compositor through `SO_PEERCRED`, waits 5 s for the shell to start and sends SIGUSR1 before and after 3 idle seconds.
-`make test` step 29 runs it on `/dev/fb0` (standard VGA) and on KMS (virtio-gpu, with a QMP screendump) and allows at
-most 20 frames in the idle wait ([testing.md](../testing.md)).
+compositor through `SO_PEERCRED` and sends it SIGUSR1 once a second, 30 times. `make test` step 29 runs it on
+`/dev/fb0` (standard VGA) and on KMS (virtio-gpu, with a QMP screendump); in the reports it takes the first second in
+which start-up has settled (the shell's taskbar and desktop layers mapped, no frame since the report before) and
+requires no frame in the 3 seconds after it, skipping a window that holds the taskbar clock's minute tick
+([testing.md](../testing.md)).
 
 Setup wizard ([setup-wizard.md](setup-wizard.md)): all 14 pages, every answer saved and applied, the install through
 `ocarina-install`; `make test` step 2 checks the first page change and step 38 walks every page, installs and boots the
