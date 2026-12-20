@@ -65,6 +65,11 @@ uint32_t window_send_configure(window_t *window, int activated) {
     return serial;
 }
 
+/* The middle of the free room plus the cascade, wrapped so the window never reaches past the far edge. */
+static int32_t cascaded_offset(int32_t free_room, int cascade) {
+    return free_room > 0 ? (free_room / 2 + cascade) % (free_room + 1) : 0;
+}
+
 /* New windows open in the middle of the usable area, each a little lower and to the right of the last. */
 static void window_place(window_t *window) {
     compositor_t *compositor = window->surface->compositor;
@@ -72,8 +77,8 @@ static void window_place(window_t *window) {
     if (window->fullscreen) { window->x = window->y = 0; return; }
     const box_t *usable = &compositor->output.usable;
     int32_t free_width = usable->width - window->surface->width, free_height = usable->height - window->surface->height;
-    window->x = usable->x + (free_width > 0 ? free_width / 2 + cascade % (free_width + 1) : 0);
-    window->y = usable->y + (free_height > 0 ? free_height / 2 + cascade % (free_height + 1) : 0);
+    window->x = usable->x + cascaded_offset(free_width, cascade);
+    window->y = usable->y + cascaded_offset(free_height, cascade);
     cascade = (cascade + CASCADE_STEP) % (CASCADE_STEP * CASCADE_STEPS);
 }
 
