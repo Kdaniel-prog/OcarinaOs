@@ -74,6 +74,8 @@ static void initcalls_run(void *argument)
            ? "i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM" : "FAILED: i2c-algo-bit DDC read");
     printk(KERN_INFO "self-test: %s\n", linux_compatibility_backlight_self_test()
            ? "backlight class set and read a panel's brightness through /sys/class/backlight" : "FAILED: backlight class");
+    printk(KERN_INFO "self-test: %s\n", linux_compatibility_switcheroo_self_test()
+           ? "vga_switcheroo bound two GPUs and an audio function to a simulated ATPX/_DSM handler" : "FAILED: vga_switcheroo");
 }
 
 void linux_compatibility_initialize(void)

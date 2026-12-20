@@ -1,5 +1,6 @@
 /* kernel/driver_compatibility/linux/device/pci.c — Linux PCI bus over kernel/hal/bus/pci: delegated devices, driver matching, config space, BARs. */
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/bitfield.h>
@@ -572,6 +573,26 @@ struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
 {
     struct pci_dev slot = { .bus = bus, .devfn = devfn };
     return pci_device_find_after(NULL, pci_slot_matches, &slot);
+}
+
+static bool pci_bus_matches(const struct pci_dev *pdev, const void *key)
+{
+    return pdev->bus->number == ((const struct pci_bus *)key)->number;
+}
+
+/* vga_switcheroo's D3cold: the bridge above cut the power of every function on the GPU's bus. */
+void pci_bus_set_current_state(struct pci_bus *bus, pci_power_t state)
+{
+    for (struct pci_dev *pdev = pci_device_find_after(NULL, pci_bus_matches, bus); pdev;
+         pdev = pci_device_find_after(pdev, pci_bus_matches, bus))
+        pdev->current_state = state;
+}
+
+void pci_resume_bus(struct pci_bus *bus)
+{
+    for (struct pci_dev *pdev = bus ? pci_device_find_after(NULL, pci_bus_matches, bus) : NULL; pdev;
+         pdev = pci_device_find_after(pdev, pci_bus_matches, bus))
+        pm_request_resume(&pdev->dev);
 }
 
 void pci_lock_rescan_remove(void)

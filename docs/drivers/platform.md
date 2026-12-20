@@ -65,7 +65,8 @@ input devices start at `event3`.
 
 The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` switch `SW_LID` (1 = closed). Like
 Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
-still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend) is the desktop's choice.
+still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend) is the desktop's choice. `acpi_lid_state()` gives the last state to Linux GPU drivers (`acpi_lid_open`,
+[linux-driver-compatibility.md](linux-driver-compatibility.md#hybrid-graphics-vga_switcheroo-and-the-lid)).
 
 During sleep a button press or an opening lid ends s2idle and is the wake reason for S3; the `_PRW` wake GPEs of the
 buttons, the lid and the PS/2 keyboard and mouse are enabled for S3 ([sleep.md](sleep.md)).

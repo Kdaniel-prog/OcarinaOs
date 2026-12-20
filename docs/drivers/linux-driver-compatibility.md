@@ -394,6 +394,25 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
   (`[drm-test] PRIME offload: cirrus-qemu scanned out a buffer virtio_gpu rendered`). bochs cannot take part: its VRAM
   objects have no page list to share.
 
+### Hybrid graphics: vga_switcheroo and the lid
+- Linux's `drivers/gpu/vga/vga_switcheroo.c` is built unmodified (`CONFIG_VGA_SWITCHEROO`). The GPU drivers register
+  with it: amdgpu and radeon as clients plus their ATPX handler, nouveau as a client plus its Optimus `_DSM`
+  handler, i915 as the integrated client, and the HDA driver as the discrete GPU's audio client. Those handlers live in
+  the vendor drivers; this layer gives them the core: client ids from the handler, the audio function bound to its
+  GPU, DDC switching so the inactive GPU can read the panel's EDID, and the power domain whose runtime suspend
+  switches the mux to the integrated GPU and powers the discrete one off (D3cold, needs `CONFIG_PM`).
+- Not there yet: the switch control (Linux's `debugfs` file `vgaswitcheroo/switch`; there is no `debugfs`) and the VGA
+  arbiter (`CONFIG_VGA_ARB`), so no client is marked as the boot GPU and a mux switch cannot be asked for. Muxless
+  laptops (almost all current ones) need neither: they use PRIME offload and runtime D3cold.
+- Boot self-test (`graphics/switcheroo_self_test.c`): two simulated GPUs and the discrete GPU's audio function
+  register, then a simulated handler; vga_switcheroo enables itself, takes the client ids from the handler, tells the
+  audio client its GPU, switches DDC to the discrete GPU and back, and disables itself when the clients leave
+  (`[linux] self-test: vga_switcheroo bound two GPUs and an audio function to a simulated ATPX/_DSM handler`).
+- `acpi_lid_open` (`device/acpi_button.c`, `CONFIG_ACPI_BUTTON`) answers from the kernel's lid device
+  ([platform.md](platform.md)): 1 open, 0 closed, `-ENODEV` without a lid. nouveau and radeon use it to report a
+  closed laptop panel as disconnected. Turning the panel off when the lid closes is the compositor's job, as with
+  logind: the lid is an evdev `SW_LID` switch.
+
 ### Write-combining
 - A Linux driver's memory type reaches the user's page tables. `vmf_insert_pfn` records the area's `vm_page_prot`,
   `remap_pfn_range` its own protection; `linux_compatibility_mapping_page` returns the physical address with the

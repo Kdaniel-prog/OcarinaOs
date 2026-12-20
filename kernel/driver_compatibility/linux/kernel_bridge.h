@@ -88,6 +88,8 @@ void          linux_compatibility_pci_write16(int index, unsigned char offset, u
 int           linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pci_bar_t *bar);
 /* ocarina.drm=linux without nomodeset: GPUs go to Linux's DRM drivers instead of kernel/drm. */
 int           linux_compatibility_graphics_enabled(void);
+/* The laptop lid: 1 open, 0 closed, -ENODEV without one (GPU drivers drop a closed panel from their outputs). */
+int           linux_compatibility_lid_state(void);
 /* A Linux interrupt number's origin: a device's INTx line or one of its MSI/MSI-X vectors. */
 #define LINUX_COMPATIBILITY_INTX (-1)
 #define LINUX_COMPATIBILITY_MESSAGE_VECTORS_MAXIMUM 32   /* per device; the IDT has about 190 dynamic vectors for everyone */

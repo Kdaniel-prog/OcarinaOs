@@ -21,6 +21,7 @@
 #include "compatibility/linux/linux_uapi.h"
 #include "core/boot_parameters.h"
 #include "mm/reclaim/reclaim.h"
+#include "hal/platform/acpi/interpreter/acpi_interpreter.h"
 
 #define PAGE_BYTES            4096ULL
 #define PCI_OFFSET_COMMAND_REGISTER   0x04
@@ -484,6 +485,8 @@ int linux_compatibility_pci_bar(int index, int bar_index, linux_compatibility_pc
 int linux_compatibility_graphics_enabled(void) {
     return boot_parameters.linux_graphics && !boot_parameters.mode_setting_disabled;
 }
+
+int linux_compatibility_lid_state(void) { return acpi_lid_state(); }
 
 long linux_compatibility_firmware_size(const char *path) {
     vnode_t *file;

@@ -102,6 +102,7 @@ linux_compatibility_checks=(
     "[linux] self-test: page pool, fragments and lazy vmemmap backing|shim: page pool recycling and destroy, fragment refcounts and lazily backed vmemmap"
     "[linux] self-test: i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM|shim: I2C adapters, Linux i2c-algo-bit and DRM's DDC probe"
     "[linux] self-test: backlight class set and read a panel's brightness through /sys/class/backlight|shim: Linux backlight class and its sysfs attribute files"
+    "[linux] self-test: vga_switcheroo bound two GPUs and an audio function to a simulated ATPX/_DSM handler|shim: Linux vga_switcheroo for hybrid graphics (handler, GPU and audio clients, DDC switch)"
     ": bound to driver virtio-pci|Linux virtio-pci probed the device"
     ": bound to driver virtio_rng|Linux virtio-rng probed the virtio device"
     "(1af4:1005) interrupt: INTx|Linux virtio-pci handler runs on the device interrupt (INTx, the device has no MSI-X here)"
