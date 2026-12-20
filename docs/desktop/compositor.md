@@ -42,7 +42,8 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   that item takes Space but leaves Enter to the page's `key` handler (Next in setup) until Tab or a click moves the
   focus, as Enter on a chosen list item or radio button presses the default button in Windows. Typed text goes to a focused text field; other keys go to the application's `key` handler. The wheel moves
   the offset of the scrollable region under the pointer, and so does a press that moves 10 px up or down inside it (a
-  finger on a touch screen): it scrolls and presses nothing. Keys repeat from a timerfd at the compositor's rate.
+  finger on a touch screen): it scrolls and presses nothing. Keys repeat from a timerfd at the compositor's rate;
+  events read in the same wake-up are dispatched first, so a release that came while a slow frame drew stops the repeat.
   Regions recorded while a clip is set are cut to it, so a row scrolled half out of a list takes clicks only where it
   shows; clips nest (`toolkit_clip_narrow` returns the clip `toolkit_clip_restore` puts back, for a card inside a
   scrolled page). A disabled region keeps its place in the order but is never hovered, pressed, focused or activated. Regions
@@ -61,7 +62,7 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
 - **Icons** (`icon.c`): the Fluent SVGs that the sources name are packed by `tools/pack_icons.py` into
   `/usr/share/ocarina/icons.pack` (sorted names, found by binary search) and rasterized at run time by nanosvg at the
   size the scale asks for, then cached in a hash table keyed by name, size and colour. Glyph icons (`_regular`,
-  `_filled`) are recoloured. The compositor uses the same code for its pointer (`ic_fluent_cursor_24_filled` over
+  `_filled`) are recoloured in the caller's colour; colour icons (`_color`) always keep their own colours. The compositor uses the same code for its pointer (`ic_fluent_cursor_24_filled` over
   `ic_fluent_cursor_24_regular`, 32 px).
 - **Images** (`image.c`): raw premultiplied ARGB files made at build time (`tools/make_logo_image.py` writes the logo
   tile), scaled by pixman with a separable convolution when they shrink.
