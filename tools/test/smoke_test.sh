@@ -126,6 +126,12 @@ linux_bochs_checks=(
     "[drm-test] page flip event received|Linux bochs KMS: dumb buffer in VRAM scanned out, page flip"
     "[drm-test] KMS test passed, console restored|Linux bochs KMS: CRTC restored"
 )
+# Two GPUs as on a hybrid laptop: virtio-gpu renders, cirrus-vga displays (docs/drivers/linux-driver-compatibility.md, "PRIME render offload").
+linux_prime_checks=(
+    ": bound to driver cirrus-qemu|Linux cirrus-qemu probed QEMU's Cirrus VGA (GEM shmem helpers)"
+    "[drm] Initialized cirrus-qemu|Linux DRM core registered cirrus-qemu next to virtio_gpu (two cards)"
+    "[drm-test] PRIME offload: cirrus-qemu scanned out a buffer virtio_gpu rendered|PRIME render offload: a virtio_gpu dma-buf imported and scanned out by cirrus-qemu, its pages shared"
+)
 wifi_checks=(
     "[linux] genetlink: family nl80211 registered|cfg80211 registers nl80211"
     "[linux] genetlink: family MAC80211_HWSIM registered|mac80211_hwsim registers its netlink family"
@@ -708,6 +714,7 @@ write_expected_lines "$work_directory/linux.expected" "${linux_compatibility_che
 write_expected_lines "$work_directory/wifi.expected" "${wifi_checks[@]}"
 write_expected_lines "$work_directory/linux_graphics.expected" "${linux_graphics_checks[@]}"
 write_expected_lines "$work_directory/linux_bochs.expected" "${linux_bochs_checks[@]}"
+write_expected_lines "$work_directory/linux_prime.expected" "${linux_prime_checks[@]}"
 write_expected_lines "$work_directory/interrupts.expected" "${interrupt_checks[@]}"
 write_expected_lines "$work_directory/virtio_sound.expected" "${virtio_sound_checks[@]}"
 write_expected_lines "$work_directory/power.expected" "${power_checks[@]}"
@@ -959,6 +966,9 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
         -machine q35 -smp 4 -bios "$FIRMWARE" -m 512M -vga virtio -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
     boot_until "$work_directory/linux_bochs.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_bochs.expected" -- \
         -machine q35 -bios "$FIRMWARE" -m 512M -vga std -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
+    boot_until "$work_directory/linux_prime.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/linux_prime.expected" -- \
+        -machine q35 -bios "$FIRMWARE" -m 512M -vga none -device cirrus-vga -device virtio-gpu-pci \
+        -cdrom third_party/linux/build/ocarina-linux-graphics.iso &
 fi
 if [ "$venus_available" -eq 1 ]; then
     mesa_gpu_device=$VENUS_DEVICE
@@ -1085,6 +1095,8 @@ if [ "$linux_compatibility_available" -eq 1 ]; then
     expect_no_crash "$work_directory/linux_graphics.log" "no CPU exception or panic (Linux DRM, ocarina.drm=linux)"
     report_checks "$work_directory/linux_bochs.log" "${linux_bochs_checks[@]}"
     expect_no_crash "$work_directory/linux_bochs.log" "no CPU exception or panic (Linux bochs)"
+    report_checks "$work_directory/linux_prime.log" "${linux_prime_checks[@]}"
+    expect_no_crash "$work_directory/linux_prime.log" "no CPU exception or panic (Linux PRIME offload)"
 else
     echo "  SKIP Linux driver compatibility (run make linux-compatibility-fetch first)"
 fi

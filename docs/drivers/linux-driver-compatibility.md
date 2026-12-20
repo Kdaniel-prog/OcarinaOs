@@ -382,6 +382,18 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
   refused, `backlight_device_get_by_name` finds it, and after unregistering its files are gone
   (`[linux] self-test: backlight class set and read a panel's brightness through /sys/class/backlight`).
 
+### PRIME render offload
+- A hybrid laptop renders on one GPU and scans out on the other: the render card exports a buffer as a dma-buf
+  (`PRIME_HANDLE_TO_FD`), and the display card imports it (`PRIME_FD_TO_HANDLE`) and makes a framebuffer of it. Mesa
+  does this for `DRI_PRIME` and Vulkan device selection; the compositor does it for a game on the discrete GPU.
+- Smoke step 7 checks it with two Linux DRM drivers in one QEMU: `virtio_gpu` renders (shmem buffers, its own dma-buf
+  operations) and Linux's `cirrus-qemu` (`CONFIG_DRM_CIRRUS_QEMU`, GEM shmem helpers, `drm_gem_shmem_prime_import_no_map`)
+  displays. `drm_test` finds both cards, imports the render card's dumb buffer on the display card, sets it on the
+  display CRTC (the shadow-plane blit maps it through `dma_buf_vmap`), maps the dma-buf itself (Linux refuses
+  `MAP_DUMB` of an imported buffer) and sees a pixel the render card writes afterwards
+  (`[drm-test] PRIME offload: cirrus-qemu scanned out a buffer virtio_gpu rendered`). bochs cannot take part: its VRAM
+  objects have no page list to share.
+
 ### Write-combining
 - A Linux driver's memory type reaches the user's page tables. `vmf_insert_pfn` records the area's `vm_page_prot`,
   `remap_pfn_range` its own protection; `linux_compatibility_mapping_page` returns the physical address with the

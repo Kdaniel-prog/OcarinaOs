@@ -94,7 +94,8 @@ gives virtio-gpu to Linux 6.18's own DRM core and `virtio_gpu` driver instead, r
 shim; they make `/dev/dri/card0` and `renderD128`, with their class devices in `/sys` below the PCI function. That
 path does KMS (connector probe, dumb buffers, `SETCRTC`, `DIRTYFB`, page flips with events, `CLOSEFB`, the legacy
 cursor and the cursor plane), checked in smoke step 7, where a second boot runs the same KMS checks on Linux's `bochs`
-driver (QEMU's standard VGA, dumb buffers in VRAM through TTM). Unmodified Mesa renders on it too: virgl OpenGL ES and
+driver (QEMU's standard VGA, dumb buffers in VRAM through TTM) and a third boot checks PRIME render offload between two
+cards, `virtio_gpu` rendering and `cirrus-qemu` displaying ([details](linux-driver-compatibility.md#prime-render-offload)). Unmodified Mesa renders on it too: virgl OpenGL ES and
 Venus Vulkan with blob resources in the host-visible region (smoke step 13). Linux's `virtio_gpu` exposes no overlay
 plane, so the compositor must not rely on one there. Its files run without the kernel lock: every entry into Linux
 code takes the shim's Linux lock, which serializes it ([threads](linux-driver-compatibility.md#threads-and-the-linux-lock));

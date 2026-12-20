@@ -59,6 +59,7 @@ static const struct pci_device_id delegated_devices[] = {
 static const struct pci_device_id delegated_graphics_devices[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_REDHAT_QUMRANET, 0x1050) },  /* virtio-gpu and virtio-vga */
     { PCI_DEVICE(0x1234, 0x1111) },                          /* QEMU standard VGA and bochs-display (bochs driver) */
+    { PCI_DEVICE(PCI_VENDOR_ID_CIRRUS, PCI_DEVICE_ID_CIRRUS_5446) },  /* QEMU cirrus-vga (cirrus-qemu driver) */
     { 0 }
 };
 
