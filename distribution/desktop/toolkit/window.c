@@ -474,6 +474,7 @@ static int window_wait(toolkit_window_t *window) {
     if (poll(waits, (nfds_t)(WAIT_FIXED_COUNT + count), -1) < 0) { wl_display_cancel_read(window->display); return 0; }
     if (waits[WAIT_DISPLAY].revents & POLLIN) { if (wl_display_read_events(window->display) < 0) return -1; }
     else wl_display_cancel_read(window->display);
+    if (wl_display_dispatch_pending(window->display) < 0) return -1;   /* a key release read with the expired repeat timer stops it first */
     if (waits[WAIT_REPEAT].revents & POLLIN) toolkit_input_repeat(window);
     uint64_t expirations;
     if ((waits[WAIT_REDRAW].revents & POLLIN) && read(window->redraw_timer, &expirations, sizeof(expirations)) > 0) window->redraw_requested = 1;
