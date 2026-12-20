@@ -144,8 +144,12 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
     something changed; an idle desktop presents nothing. When the backend cannot show anything (no display, no DRM
     master) the damage and the frame callbacks wait, so clients pause instead of drawing unseen frames. SIGUSR1 logs
     `[wayland] frames presented: N at second S` (S is the second of the minute, for the idle check of step 29).
-  - `output/kms/`: KMS on `/dev/dri/card0`, the way wlroots and Weston drive DRM. It takes DRM master, picks the first
-    connected connector, its preferred mode, a CRTC its encoder can drive and (atomic) that CRTC's primary and cursor
+  - `output/kms/`: KMS on a `/dev/dri/cardN`, the way wlroots and Weston drive DRM. The card is chosen by its
+    connectors, not its number (`kms_card.c`): every card in `/dev/dri` is probed, and the one with a connected display
+    wins, a built-in panel (eDP, LVDS, DSI, like Mutter's `meta_output_is_laptop_panel`) before an external one, then
+    the lowest number. So on a laptop with an integrated and a discrete GPU the card wired to the panel or the HDMI port
+    drives the screen, whichever number it got. The log names it: `[wayland] KMS: /dev/dri/card1 (amdgpu) drives the
+    screen: eDP-1 connected`. It takes DRM master, picks the connected connector (the built-in panel first), its preferred mode, a CRTC its encoder can drive and (atomic) that CRTC's primary and cursor
     planes, found by their `type` property, with property ids looked up by name (`kms_probe.c`). Frames are drawn
     straight into XRGB8888 dumb buffers (`kms_buffer.c`, `kms_frame.c`), with no shadow image, the way wlroots' and
     Weston's pixman renderers do it. Each buffer keeps the damage it missed (buffer age), so a frame redraws only the
@@ -170,7 +174,7 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
     arranged again and fullscreen windows reconfigured; no connected display stops presenting until one comes back.
   - DRM master: taken once at start. Init starts the compositor only after the boot's `drm_test` has exited
     (`after=drm_test`, `ready=exit` in [init.md](../kernel/init.md)), so the card is free; if `SET_MASTER` still fails,
-    the log says `[wayland] KMS: cannot become DRM master of /dev/dri/card0: <error>` and the compositor uses
+    the log says `[wayland] KMS: cannot become DRM master of /dev/dri/cardN: <error>` and the compositor uses
     `/dev/fb0`. Our kernel never takes master from an open file; a driver that does (Linux under logind) refuses a
     commit or `DIRTYFB` with `EACCES`, and then frames wait. `SET_MASTER` is tried again only on an event: the next
     frame that has something to show, or a DRM uevent; with master back the next frame sets the mode and redraws the
@@ -178,9 +182,9 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   - `output/framebuffer/`: `/dev/fb0` through the fbdev ioctls. Frames are drawn into a shadow image (the fbdev memory
     is often video memory, slow to read) and the damage is copied out at once; the frame counts as shown one refresh
     (16 ms) later.
-  - The choice at start: KMS when `card0` has a connected connector, except on the firmware's display-only scanout
+  - The choice at start: KMS when a card has a connected connector, except on the firmware's display-only scanout
     (`simpledrm`) while `/dev/fb0` works, which shows the same pixels without dumb buffers and full-frame copies; then `/dev/fb0`; then KMS on the firmware scanout. A native driver that takes the display and releases
-    `/dev/fb0` therefore gets KMS. The log says which: `[wayland] output 1280x800 on /dev/dri/card0 (KMS)` or
+    `/dev/fb0` therefore gets KMS. The log says which: `[wayland] output 1280x800 on /dev/dri/card0 (KMS)` (the chosen card) or
     `on /dev/fb0`, and `[wayland] KMS: atomic commits, hardware cursor plane`.
 - Input: every keyboard and pointer in `/dev/input/` (`EVIOCGBIT`: relative or absolute axes, or the key `KEY_A`),
   handled by event type (relative and absolute motion, buttons, wheel, keys), so mice and tablets need no sorting;

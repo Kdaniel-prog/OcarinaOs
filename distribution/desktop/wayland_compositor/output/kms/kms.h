@@ -4,7 +4,7 @@
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 
-#define KMS_CARD_PATH          "/dev/dri/card0"
+#define KMS_PATH_SIZE          40                /* "/dev/dri/card" and any long */
 #define KMS_BUFFER_COUNT       2                 /* the one on the screen, and a second one only while frames come back to back */
 #define KMS_CONNECTOR_CONNECTED 1                /* Linux connector_status_connected */
 
@@ -29,7 +29,7 @@ typedef struct {
 
 /* The display path: connector, its mode, the CRTC that drives it and that CRTC's planes. */
 typedef struct {
-    uint32_t                 connector_id, crtc_id, crtc_index;
+    uint32_t                 connector_id, connector_type, connector_type_id, crtc_id, crtc_index;
     struct drm_mode_modeinfo mode;
     uint32_t                 connector_crtc_property, crtc_mode_property, crtc_active_property;
     kms_plane_t              primary, cursor;
@@ -48,6 +48,8 @@ typedef struct {
 typedef struct {
     compositor_t           *compositor;
     int                     card;
+    char                    path[KMS_PATH_SIZE];          /* /dev/dri/cardN, the card chosen at start */
+    char                    output_name[KMS_PATH_SIZE + sizeof(" (KMS)")];   /* "<path> (KMS)" for the [wayland] output line */
     int                     atomic;              /* DRM_CLIENT_CAP_ATOMIC accepted */
     int                     master;              /* we hold DRM master */
     int                     connected;           /* a display is connected and the pipe is set up */
@@ -69,14 +71,19 @@ typedef struct {
 
 /* kms.c */
 int64_t kms_ioctl(int card, unsigned long request, void *argument);
+uint64_t kms_capability(int card, uint64_t which, uint64_t fallback);
 /* Lost DRM master: frames wait until kms_master_regain() succeeds on a frame to show or a DRM uevent. */
 void    kms_master_lost(kms_device_t *device);
 int     kms_master_regain(kms_device_t *device);
 /* The wl_output refresh rate follows the pipe's mode. */
 void    kms_output_mode_apply(kms_device_t *device);
 
-/* kms_probe.c: the first connected connector, its preferred mode, a CRTC and (atomic) its planes and properties */
-int  kms_pipe_choose(const kms_device_t *device, kms_pipe_t *pipe);
+/* kms_probe.c: a connected connector (the built-in panel first), its preferred mode, a CRTC and (atomic) its planes and properties */
+int  kms_pipe_choose(int card, int atomic, kms_pipe_t *pipe);
+int  kms_pipe_is_internal(const kms_pipe_t *pipe);
+
+/* kms_card.c: of all /dev/dri/card*, the one whose connector has the display; sets card, path, atomic and pipe */
+int  kms_card_choose(kms_device_t *device, int accept_firmware);
 
 /* kms_buffer.c */
 int  kms_buffer_create(int card, kms_buffer_t *buffer, uint32_t format);

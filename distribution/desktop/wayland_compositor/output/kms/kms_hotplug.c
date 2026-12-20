@@ -59,7 +59,7 @@ static void display_connected(kms_device_t *device, const kms_pipe_t *pipe) {
 
 static void connectors_reprobe(kms_device_t *device) {
     kms_pipe_t pipe;
-    if (kms_pipe_choose(device, &pipe) < 0) { display_disconnected(device); return; }
+    if (kms_pipe_choose(device->card, device->atomic, &pipe) < 0) { display_disconnected(device); return; }
     if (device->connected && pipe_same(&pipe, &device->pipe)) return;
     display_connected(device, &pipe);
 }

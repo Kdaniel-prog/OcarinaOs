@@ -1,22 +1,19 @@
-/* distribution/desktop/wayland_compositor/output/kms/kms.c — KMS output on /dev/dri/card0: device set-up, DRM master, flip events (docs/desktop/compositor.md#output). */
+/* distribution/desktop/wayland_compositor/output/kms/kms.c — KMS output on the chosen /dev/dri/cardN: device set-up, DRM master, flip events (docs/desktop/compositor.md#output). */
 #include "kms.h"
 #include <drm/drm_fourcc.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define FIRMWARE_DRIVER_NAME      "simpledrm"   /* our firmware scanout, named like Linux's */
-#define DRIVER_NAME_SIZE          32
 #define EVENT_BUFFER_SIZE         1024
 #define DEFAULT_CURSOR_SIZE       64
 #define MILLIHERTZ_PER_HERTZ      1000
 
 kms_device_t kms_device;
 
-static const output_backend_t kms_backend = { KMS_CARD_PATH " (KMS)", kms_frame_begin, kms_present, kms_cursor_update };
+static output_backend_t kms_backend = { NULL, kms_frame_begin, kms_present, kms_cursor_update };   /* named after the chosen card */
 
 int64_t kms_ioctl(int card, unsigned long request, void *argument) {
     int result;
@@ -25,20 +22,9 @@ int64_t kms_ioctl(int card, unsigned long request, void *argument) {
     return result < 0 ? -errno : 0;
 }
 
-static int driver_is_firmware(int card) {
-    char name[DRIVER_NAME_SIZE] = { 0 };
-    struct drm_version version = { .name_len = sizeof(name) - 1, .name = name };
-    return kms_ioctl(card, DRM_IOCTL_VERSION, &version) == 0 && strcmp(name, FIRMWARE_DRIVER_NAME) == 0;
-}
-
-static uint64_t capability(int card, uint64_t which, uint64_t fallback) {
+uint64_t kms_capability(int card, uint64_t which, uint64_t fallback) {
     struct drm_get_cap request = { .capability = which };
     return kms_ioctl(card, DRM_IOCTL_GET_CAP, &request) == 0 ? request.value : fallback;
-}
-
-static int client_capability_set(int card, uint64_t which) {
-    struct drm_set_client_cap request = { .capability = which, .value = 1 };
-    return kms_ioctl(card, DRM_IOCTL_SET_CLIENT_CAP, &request) == 0;
 }
 
 void kms_display_restart(kms_device_t *device) {
@@ -94,29 +80,18 @@ static void cursor_initialize(kms_device_t *device) {
     cursor->legacy = !device->atomic;
     if (device->atomic && !device->pipe.cursor.id) return;
     for (int index = 0; index < KMS_BUFFER_COUNT; index++) {
-        cursor->buffers[index].width = (uint32_t)capability(device->card, DRM_CAP_CURSOR_WIDTH, DEFAULT_CURSOR_SIZE);
-        cursor->buffers[index].height = (uint32_t)capability(device->card, DRM_CAP_CURSOR_HEIGHT, DEFAULT_CURSOR_SIZE);
+        cursor->buffers[index].width = (uint32_t)kms_capability(device->card, DRM_CAP_CURSOR_WIDTH, DEFAULT_CURSOR_SIZE);
+        cursor->buffers[index].height = (uint32_t)kms_capability(device->card, DRM_CAP_CURSOR_HEIGHT, DEFAULT_CURSOR_SIZE);
         if (kms_buffer_create(device->card, &cursor->buffers[index], DRM_FORMAT_ARGB8888) < 0) return;
     }
     cursor->supported = 1;
 }
 
 static int device_open(kms_device_t *device, int accept_firmware) {
-    device->card = open(KMS_CARD_PATH, O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    if (device->card < 0) return -1;
-    if ((!accept_firmware && driver_is_firmware(device->card)) || !capability(device->card, DRM_CAP_DUMB_BUFFER, 0)) {
-        close(device->card);
-        return -1;
-    }
+    if (kms_card_choose(device, accept_firmware) < 0) return -1;
     int64_t master = master_acquire(device);
-    if (master) {
-        fprintf(stderr, "[wayland] KMS: cannot become DRM master of " KMS_CARD_PATH ": %s\n", strerror((int)-master));
-        close(device->card);
-        return -1;
-    }
-    device->atomic = client_capability_set(device->card, DRM_CLIENT_CAP_ATOMIC);
-    if (device->atomic) client_capability_set(device->card, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT);
-    if (kms_pipe_choose(device, &device->pipe) == 0 && kms_buffers_create(device) == 0) return 0;
+    if (master) fprintf(stderr, "[wayland] KMS: cannot become DRM master of %s: %s\n", device->path, strerror((int)-master));
+    if (!master && kms_buffers_create(device) == 0) return 0;
     close(device->card);
     return -1;
 }
@@ -146,6 +121,7 @@ int kms_output_initialize(compositor_t *compositor, int accept_firmware) {
     device->connected = 1;
     compositor->output.width = device->pipe.mode.hdisplay;
     compositor->output.height = device->pipe.mode.vdisplay;
+    kms_backend.name = device->output_name;
     compositor->output.backend = &kms_backend;
     kms_output_mode_apply(device);
     fprintf(stderr, "[wayland] KMS: %s, %s\n", device->atomic ? "atomic commits" : "legacy page flips",

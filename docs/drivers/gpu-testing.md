@@ -137,7 +137,10 @@ The desktop on a real card: as long as only the firmware scanout exists, the com
 `[wayland] output WxH on /dev/dri/card0 (KMS)` and `[wayland] KMS: atomic commits, hardware cursor plane` (or
 `legacy page flips`), then `[wayland] listening on wayland-0`. `KMS: commit failed`, `KMS: DIRTYFB failed` or
 `cannot become DRM master` points at the driver's atomic, dirty-framebuffer or master handling ([compositor.md](../desktop/compositor.md#output)).
-Plugging another monitor in must log a new `[wayland] output` line.
+Plugging another monitor in must log a new `[wayland] output` line. On a laptop with two GPUs the compositor drives the
+card whose connector has the display (the built-in panel first) and logs `[wayland] KMS: /dev/dri/cardN (<driver>)
+drives the screen: eDP-1 connected`; that line must name the GPU wired to the panel. Our kernel registers only
+`card0` today, so this needs the second GPU's DRM device first.
 
 ## Compatibility matrix
 ✅ verified on that hardware · 🧪 code ready, never run on that hardware · ❌ missing · ➖ does not apply.
