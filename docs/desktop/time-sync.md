@@ -28,7 +28,7 @@ Servers: `time-sync.conf` if it names any, otherwise the network's own (DHCP) be
 writes (`/run/ocarina/time-sync.pid`, `setup_time_sync_notify`).
 
 ## Status
-`/run/ocarina/time-sync.status`, replaced after every round:
+`/run/ocarina/time-sync.status`, replaced after a round that changed it (the taskbar redraws on every write to `/run/ocarina`, so the retries of an offline machine write nothing):
 ```
 clock=synchronized        # off, waiting, synchronized or unreachable
 synchronized_at=1797667200

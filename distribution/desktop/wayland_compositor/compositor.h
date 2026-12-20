@@ -158,7 +158,9 @@ typedef struct {
 /* A display device under the shared renderer (output/output.c): /dev/fb0, or KMS on /dev/dri/card0. */
 typedef struct {
     const char *name;                      /* the device in the "[wayland] output" line */
-    /* Shows the damaged part of output.screen; the backend calls output_presented() once it is on the screen. */
+    /* The image the frame is drawn into; damage grows by what that image missed. NULL: nothing can be shown now. */
+    pixman_image_t *(*frame_begin)(compositor_t *compositor, pixman_region32_t *damage);
+    /* Shows the frame drawn over damage; the backend calls output_presented() once it is on the screen. */
     void (*present)(compositor_t *compositor, pixman_region32_t *damage);
     /* The pointer moved, or its image changed too; returns 1 when a hardware cursor shows it. NULL: never. */
     int  (*cursor_update)(compositor_t *compositor, int image_changed);
@@ -170,7 +172,7 @@ typedef struct {
     const output_backend_t *backend;
     uint32_t           width, height;
     int32_t            refresh_millihertz;
-    pixman_image_t    *screen;             /* shadow image the frame is composed in */
+    pixman_image_t    *screen;             /* the image the current frame is drawn into (the backend's frame_begin) */
     pixman_region32_t  damage;             /* screen coordinates, repainted on the next idle */
     int                repaint_scheduled;
     int                presenting;         /* a frame is on its way to the screen: new damage waits for output_presented() */
@@ -206,12 +208,11 @@ void output_damage_region(compositor_t *compositor, pixman_region32_t *region);
 void output_damage_whole(compositor_t *compositor);
 /* The pointer moved, or its image changed too: the backend's cursor plane follows, or the frame draws it. */
 void output_cursor_update(compositor_t *compositor, int image_changed);
-/* For the backends: copy the screen image, report a shown frame, change the mode. */
-void output_copy_to(compositor_t *compositor, pixman_image_t *destination, pixman_region32_t *region);
+/* For the backends: report a shown frame, change the mode. */
 void output_presented(compositor_t *compositor);
 /* No flip event will come: the frame counts as shown one refresh later. */
 void output_presented_after_refresh(compositor_t *compositor);
-int  output_resize(compositor_t *compositor, uint32_t width, uint32_t height);
+void output_resize(compositor_t *compositor, uint32_t width, uint32_t height);
 
 /* output/framebuffer/framebuffer.c */
 int framebuffer_output_initialize(compositor_t *compositor);

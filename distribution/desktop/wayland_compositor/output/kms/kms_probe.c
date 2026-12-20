@@ -151,22 +151,42 @@ static int pipe_properties_find(int card, kms_pipe_t *pipe) {
     return planes_choose(card, pipe);
 }
 
+typedef struct {
+    int              card;
+    int              atomic;             /* the client asked for atomic commits: the pipe needs planes */
+    kms_resources_t  resources;
+} kms_probe_t;
+
 /* A connected connector with at least one mode, and a CRTC (with planes, for atomic commits) to drive it. */
-static int pipe_from_connector(const kms_device_t *device, const kms_resources_t *resources, uint32_t connector_id, kms_pipe_t *pipe) {
+static int pipe_from_connector(const kms_probe_t *probe, uint32_t connector_id, kms_pipe_t *pipe) {
     static kms_connector_t connector;   /* 9 KiB of modes: kept off the stack */
-    if (connector_read(device->card, connector_id, &connector) < 0 || connector.info.connection != KMS_CONNECTOR_CONNECTED ||
+    if (connector_read(probe->card, connector_id, &connector) < 0 || connector.info.connection != KMS_CONNECTOR_CONNECTED ||
         connector.info.count_modes == 0) return -1;
-    int crtc = crtc_choose(device->card, &connector, resources);
+    int crtc = crtc_choose(probe->card, &connector, &probe->resources);
     if (crtc < 0) return -1;
-    *pipe = (kms_pipe_t){ .connector_id = connector_id, .crtc_id = resources->crtcs[crtc], .crtc_index = (uint32_t)crtc,
-                          .mode = *mode_preferred(&connector) };
-    return device->atomic ? pipe_properties_find(device->card, pipe) : 0;
+    *pipe = (kms_pipe_t){ .connector_id = connector_id, .connector_type = connector.info.connector_type,
+                          .connector_type_id = connector.info.connector_type_id, .crtc_id = probe->resources.crtcs[crtc],
+                          .crtc_index = (uint32_t)crtc, .mode = *mode_preferred(&connector) };
+    return probe->atomic ? pipe_properties_find(probe->card, pipe) : 0;
 }
 
-int kms_pipe_choose(const kms_device_t *device, kms_pipe_t *pipe) {
-    kms_resources_t resources;
-    if (resources_read(device->card, &resources) < 0) return -1;
-    for (uint32_t index = 0; index < resources.connector_count; index++)
-        if (pipe_from_connector(device, &resources, resources.connectors[index], pipe) == 0) return 0;
-    return -1;
+/* A laptop's own panel, the way Mutter tells it apart (meta_output_is_laptop_panel). */
+int kms_pipe_is_internal(const kms_pipe_t *pipe) {
+    return pipe->connector_type == DRM_MODE_CONNECTOR_eDP || pipe->connector_type == DRM_MODE_CONNECTOR_LVDS ||
+           pipe->connector_type == DRM_MODE_CONNECTOR_DSI;
+}
+
+/* The built-in panel first, else the first connected display. */
+int kms_pipe_choose(int card, int atomic, kms_pipe_t *pipe) {
+    kms_probe_t probe = { .card = card, .atomic = atomic };
+    if (resources_read(card, &probe.resources) < 0) return -1;
+    int found = 0;
+    for (uint32_t index = 0; index < probe.resources.connector_count; index++) {
+        kms_pipe_t candidate;
+        if (pipe_from_connector(&probe, probe.resources.connectors[index], &candidate) < 0) continue;
+        if (!found || kms_pipe_is_internal(&candidate)) *pipe = candidate;
+        found = 1;
+        if (kms_pipe_is_internal(&candidate)) return 0;
+    }
+    return found ? 0 : -1;
 }

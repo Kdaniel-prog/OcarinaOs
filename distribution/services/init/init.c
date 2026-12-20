@@ -76,6 +76,7 @@ typedef struct service {
     int32_t          pid;            /* 0 while not running */
     int              started;        /* ran at least once */
     int              notifies_ready; /* ready=notify: dependants wait for its line on READY_DESCRIPTOR */
+    int              ready_on_exit;  /* ready=exit: a one-shot job, dependants wait until it has exited (systemd Type=oneshot) */
     int              ready;          /* services listing it in after= may start */
     int              ready_descriptor;   /* init's end of the readiness pipe while waiting, else NO_DESCRIPTOR */
     uint64_t         started_at;
@@ -162,6 +163,8 @@ static void service_parse_line(service_t *service, char *line) {
         service->draws_progress = 1;
     } else if (str_eq(line, "ready=notify")) {
         service->notifies_ready = 1;
+    } else if (str_eq(line, "ready=exit")) {
+        service->ready_on_exit = 1;
     } else if (str_eq(line, "display=yes")) {
         service->takes_display = 1;
     } else if (text_starts_with(line, "description=")) {
@@ -365,7 +368,7 @@ static void service_start(service_t *service, uint64_t now) {
     int32_t pid = (int32_t)sc0(SYS_fork);
     if (pid == 0) child_execute(service, ready_write);
     if (ready_write != NO_DESCRIPTOR) sys_close(ready_write);
-    if (ready_write == NO_DESCRIPTOR) service->ready = 1;   /* no readiness pipe: the start is the readiness */
+    if (ready_write == NO_DESCRIPTOR && !service->ready_on_exit) service->ready = 1;   /* no readiness pipe: the start is the readiness */
     if (pid < 0) { service->restart_at = now + service->restart_delay; return; }
     log_text(service->started ? "[init] restarted " : "[init] started ");
     log_text(service->name); log_text(" (pid "); log_number(pid); log_text(")\n");
@@ -407,6 +410,10 @@ static void service_exited(service_t *service, int status, uint64_t now) {
     if (status & 0x7F) { log_text(" killed by signal "); log_number(status & 0x7F); }
     else { log_text(" exited with status "); log_number((status >> 8) & 0xFF); }
     log_text("\n");
+    if (service->ready_on_exit && !service->ready) {
+        service->ready = 1;
+        log_text("[init] "); log_text(service->name); log_text(" is ready\n");
+    }
     if (service == boot_progress.splash) {
         boot_progress.splash = NULL;
         boot_progress.handoff_deadline = 0;
