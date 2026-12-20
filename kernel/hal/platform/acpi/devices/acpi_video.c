@@ -33,6 +33,8 @@ typedef struct {
 static acpi_video_t outputs[VIDEO_OUTPUT_MAXIMUM];
 static uint32_t output_count;
 static evdev_device_t *video_keys;
+static sleep_lock_t class_devices_lock = SLEEP_LOCK_INITIALIZER;   /* native_backlight and output_count change together */
+static int native_backlight;   /* a GPU driver registered the panel's own backlight */
 
 /* Reads _BCL into ascending, distinct levels; 0 when the output has no usable list. */
 static int levels_read(acpi_video_t *output) {
@@ -133,25 +135,36 @@ static uacpi_status video_notify(uacpi_handle context, uacpi_namespace_node *nod
     return UACPI_STATUS_OK;
 }
 
-static int video_probe(device_t *model_device) {
-    if (output_count == VIDEO_OUTPUT_MAXIMUM) return -ENOSPC;
-    acpi_video_t *output = &outputs[output_count];
-    output->node = acpi_bus_node(model_device);
-    output->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
-    if (!levels_read(output)) return -ENODEV;
-    output->brightness = brightness_query(output);
+/* /sys/class/backlight/acpi_videoN; 0 when the device model has no room. */
+static int class_device_add(acpi_video_t *output, device_t *model_device) {
     text_t name = TEXT_INITIALIZER(output->device.name);
     text_append(&name, "acpi_video");
     text_append_decimal(&name, output_count);
     output->device.parent = model_device;
     output->device.class = &backlight_class;
-    if (!device_add(&output->device)) return -ENOMEM;
-    output_count++;
+    if (!device_add(&output->device)) return 0;
     vnode_t *directory = output->device.sysfs_directory;
     sysfs_attribute_add(directory, &type_attribute, output, &output->device.bindings);
     sysfs_attribute_add(directory, &maximum_attribute, output, &output->device.bindings);
     sysfs_attribute_add(directory, &brightness_attribute, output, &output->device.bindings);
     sysfs_attribute_add(directory, &actual_attribute, output, &output->device.bindings);
+    return 1;
+}
+
+static int video_probe(device_t *model_device) {
+    sleep_lock_acquire(&class_devices_lock);
+    acpi_video_t *output = output_count < VIDEO_OUTPUT_MAXIMUM ? &outputs[output_count] : NULL;
+    int error = output ? 0 : -ENOSPC;
+    if (output) {
+        output->node = acpi_bus_node(model_device);
+        output->lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
+        if (!levels_read(output)) error = -ENODEV;
+        else if (!native_backlight && !class_device_add(output, model_device)) error = -ENOMEM;
+    }
+    if (!error) output_count++;
+    sleep_lock_release(&class_devices_lock);
+    if (error) return error;
+    output->brightness = brightness_query(output);
     keys_create();
     uacpi_install_notify_handler(output->node, video_notify, output);
     model_device->driver_data = output;
@@ -177,3 +190,12 @@ static const char *const video_identifiers[] = { "LNXVIDEO", NULL };
 static device_driver_t video_driver = { .name = "video", .bus = &acpi_bus_type, .identifiers = video_identifiers, .probe = video_probe, .power = &video_power };
 
 void acpi_video_initialize(void) { driver_register(&video_driver); }
+
+/* Linux's video_detect picks the native backlight on current firmware: the ACPI ones leave sysfs, their keys stay. */
+void acpi_video_native_backlight_registered(void) {
+    sleep_lock_acquire(&class_devices_lock);
+    uint32_t count = native_backlight ? 0 : output_count;   // a second native backlight finds them gone
+    native_backlight = 1;
+    sleep_lock_release(&class_devices_lock);
+    for (uint32_t index = 0; index < count; index++) device_remove(&outputs[index].device);   // takes the hot-plug lock
+}

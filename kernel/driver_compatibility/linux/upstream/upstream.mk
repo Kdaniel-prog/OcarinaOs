@@ -37,7 +37,7 @@ LINUX_DRM_SOURCES := $(LINUX_DRM_CORE_SOURCES) $(LINUX_DRM_KMS_HELPER_SOURCES) $
                      $(LINUX_DRM_PATH)/drm_gem_shmem_helper.c $(LINUX_DRM_PATH)/drm_panel_orientation_quirks.c \
                      $(LINUX_DRM_PATH)/drm_exec.c $(LINUX_DRM_PATH)/drm_gpuvm.c $(LINUX_DRM_PATH)/drm_buddy.c \
                      drivers/dma-buf/dma-buf.c drivers/dma-buf/sync_file.c drivers/virtio/virtio_dma_buf.c drivers/video/hdmi.c \
-                     drivers/i2c/algos/i2c-algo-bit.c
+                     drivers/i2c/algos/i2c-algo-bit.c drivers/video/backlight/backlight.c
 LINUX_GRAPHICS_SOURCES := $(LINUX_DRM_SOURCES) \
                           $(LINUX_TTM_SOURCES) \
                           $(addprefix $(LINUX_SCHEDULER_PATH)/,sched_main.c sched_entity.c sched_fence.c) \
@@ -83,7 +83,8 @@ LINUX_SHIM_OBJECTS     := $(addprefix $(LINUX_UPSTREAM_OUTPUT)/driver_compatibil
                 hw_random.o notifier.o crypto.o module.o kthread.o seq_file.o processor.o) \
             $(addprefix memory/, memory.o io.o dma.o page.o page_pool.o mapping.o shrinker.o) \
             system_call/user_access.o \
-            $(addprefix device/, device.o pci.o pci_vectors.o interrupt.o i2c.o i2c_bit_self_test.o) \
+            $(addprefix device/, device.o attribute.o pci.o pci_vectors.o interrupt.o i2c.o i2c_bit_self_test.o \
+                backlight_self_test.o) \
             $(addprefix filesystem/, file.o shmem.o) \
             $(addprefix network/, skbuff.o netdevice.o napi.o netlink.o) \
             $(addprefix graphics/, graphics.o graphics_address.o graphics_memory.o))

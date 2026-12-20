@@ -14,6 +14,7 @@
 #include <linux/component.h>
 #include <linux/fwnode.h>
 #include <linux/pci.h>
+#include <linux/backlight.h>
 
 struct bus_private {
     const struct bus_type *bus;
@@ -27,8 +28,16 @@ struct device_private {
     struct list_head bus_entry;
     struct list_head children;      /* child_entry of every added child, for device_find_child */
     struct list_head child_entry;
+    struct list_head class_entry;   /* on its class's devices, for class_find_device */
     struct device   *device;
     void            *node;        /* its /dev node and sysfs entry (linux_compatibility_device_node_create) */
+};
+
+/* A class's added devices; made on its first device, since class_create and class_register keep nothing. */
+struct class_private {
+    const struct class *class;
+    struct list_head    devices;
+    struct list_head    entry;
 };
 
 struct driver_private {
@@ -46,6 +55,7 @@ struct devres_node {
 };
 
 static LIST_HEAD(registered_buses);
+static LIST_HEAD(device_classes);
 
 static void devres_release_all(struct device *dev);
 
@@ -162,20 +172,31 @@ static int device_pci_index(const struct device *dev)
     return -1;
 }
 
-/* devtmpfs: a device with a device number gets its node in /dev, and its class entry in sysfs. */
+/* A GPU driver's own panel backlight (drivers/acpi/video_detect.c prefers it on current firmware). */
+static bool device_is_native_backlight(struct device *dev)
+{
+    return !strcmp(dev->class->name, "backlight") && to_backlight_device(dev)->props.type == BACKLIGHT_RAW;
+}
+
+/* devtmpfs: a device with a device number gets its node in /dev; it and a class device with attributes get sysfs. */
 static void device_node_create(struct device *dev)
 {
-    char *name = MAJOR(dev->devt) ? device_node_name(dev) : NULL;
-    if (!name)
+    bool attributed = dev->class && dev->class->dev_groups;
+    char *path = MAJOR(dev->devt) ? device_node_name(dev) : NULL;
+    if (!path && !attributed)
         return;
-    const linux_compatibility_device_node_t node = {
-        .path = name, .class_name = dev->class ? dev->class->name : NULL,
+    linux_compatibility_device_node_t node = {
+        .path = path, .name = dev_name(dev), .class_name = dev->class ? dev->class->name : NULL,
         .major = MAJOR(dev->devt), .minor = MINOR(dev->devt), .pci_index = device_pci_index(dev),
+        .native_backlight = attributed && device_is_native_backlight(dev), .device = dev,
     };
+    linux_compatibility_attribute_t *attributes = attributed ? linux_compatibility_device_attributes_collect(dev, &node.attribute_count) : NULL;
+    node.attributes = attributes;
     dev->p->node = linux_compatibility_device_node_create(&node);
     if (!dev->p->node)
-        printk(KERN_WARNING "%s: no /dev/%s node\n", dev_name(dev), name);
-    kfree(name);
+        printk(KERN_WARNING "%s: no /dev node or sysfs entry\n", dev_name(dev));
+    kfree(attributes);
+    kfree(path);
 }
 
 static void device_node_remove(struct device *dev)
@@ -195,8 +216,59 @@ static struct device_private *device_private_get(struct device *dev)
         INIT_LIST_HEAD(&dev->p->bus_entry);
         INIT_LIST_HEAD(&dev->p->children);
         INIT_LIST_HEAD(&dev->p->child_entry);
+        INIT_LIST_HEAD(&dev->p->class_entry);
     }
     return dev->p;
+}
+
+static struct class_private *class_private_find(const struct class *class)
+{
+    struct class_private *private;
+    list_for_each_entry(private, &device_classes, entry)
+        if (private->class == class)
+            return private;
+    return NULL;
+}
+
+static int device_class_link(struct device *dev)
+{
+    struct class_private *private = dev->class ? class_private_find(dev->class) : NULL;
+    if (dev->class && !private) {
+        private = kzalloc(sizeof(*private), GFP_KERNEL);
+        if (!private)
+            return -ENOMEM;
+        private->class = dev->class;
+        INIT_LIST_HEAD(&private->devices);
+        list_add_tail(&private->entry, &device_classes);
+    }
+    if (private)
+        list_add_tail(&dev->p->class_entry, &private->devices);
+    return 0;
+}
+
+static void class_private_remove(const struct class *class)
+{
+    struct class_private *private = class_private_find(class);
+    if (!private)
+        return;
+    list_del(&private->entry);
+    kfree(private);
+}
+
+struct device *class_find_device(const struct class *class, const struct device *start, const void *data,
+                                 device_match_t match)
+{
+    struct class_private *private = class_private_find(class);
+    struct device_private *device;
+    bool started = !start;
+    if (!private)
+        return NULL;
+    list_for_each_entry(device, &private->devices, class_entry) {
+        if (started && match(device->device, data))
+            return get_device(device->device);
+        started = started || device->device == start;
+    }
+    return NULL;
 }
 
 static int device_child_link(struct device *dev, struct device *parent)
@@ -225,8 +297,12 @@ int device_add(struct device *dev)
     if (!dev->kobj.name)
         return -EINVAL;
     int error = device_child_link(dev, dev->parent);
-    if (error)
+    if (!error)
+        error = device_class_link(dev);
+    if (error) {
+        list_del_init(&dev->p->child_entry);
         return error;
+    }
     dev->kobj.state_in_sysfs = 1;   // device_is_registered: Bluetooth's hci_conn_del_sysfs then unlinks with device_del
     get_device(dev->parent);
     device_node_create(dev);
@@ -250,6 +326,7 @@ void device_del(struct device *dev)
     driver_detach(dev);
     list_del_init(&dev->p->bus_entry);
     list_del_init(&dev->p->child_entry);
+    list_del_init(&dev->p->class_entry);
     dev->kobj.state_in_sysfs = 0;
     put_device(dev->parent);
 }
@@ -389,6 +466,11 @@ int device_match_any(struct device *dev, const void *unused)
     return 1;
 }
 
+int device_match_name(struct device *dev, const void *name)
+{
+    return sysfs_streq(dev_name(dev), name);
+}
+
 struct device *device_find_child(struct device *parent, const void *data, device_match_t match)
 {
     struct device_private *child;
@@ -510,7 +592,7 @@ int class_register(const struct class *class)
 
 void class_unregister(const struct class *class)
 {
-    (void)class;
+    class_private_remove(class);
 }
 
 struct class *class_create(const char *name)
@@ -524,8 +606,10 @@ struct class *class_create(const char *name)
 
 void class_destroy(const struct class *class)
 {
-    if (!IS_ERR_OR_NULL(class))
-        kfree(class);
+    if (IS_ERR_OR_NULL(class))
+        return;
+    class_private_remove(class);
+    kfree(class);
 }
 
 static void allocated_device_release(struct device *dev)
@@ -767,21 +851,38 @@ void devres_add(struct device *dev, void *resource)
     devres_node_add(dev, devres_node_of(resource));
 }
 
-int devres_destroy(struct device *dev, dr_release_t release, dr_match_t match, void *match_data)
+/* The resource release and match_data select, unlinked; NULL when none matches. */
+static struct devres_node *devres_node_remove(struct device *dev, dr_release_t release, dr_match_t match, void *match_data)
 {
-    struct devres_node *node;
+    struct devres_node *node, *found = NULL;
     unsigned long irq_flags;
     spin_lock_irqsave(&dev->devres_lock, irq_flags);
     list_for_each_entry(node, &dev->devres_head, entry) {
         if (node->release == release && (!match || match(dev, node->data, match_data))) {
             list_del(&node->entry);
-            spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
-            kfree(node);
-            return 0;
+            found = node;
+            break;
         }
     }
     spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
-    return -ENOENT;
+    return found;
+}
+
+int devres_destroy(struct device *dev, dr_release_t release, dr_match_t match, void *match_data)
+{
+    struct devres_node *node = devres_node_remove(dev, release, match, match_data);
+    kfree(node);
+    return node ? 0 : -ENOENT;
+}
+
+int devres_release(struct device *dev, dr_release_t release, dr_match_t match, void *match_data)
+{
+    struct devres_node *node = devres_node_remove(dev, release, match, match_data);
+    if (!node)
+        return -ENOENT;
+    release(dev, node->data);
+    kfree(node);
+    return 0;
 }
 
 void *devres_open_group(struct device *dev, void *id, gfp_t flags)

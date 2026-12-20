@@ -75,6 +75,13 @@ maps them onto OcarinaOs objects (`kernel_bridge_files.c`):
   the file the miscdevice's own operations, as `drivers/char/misc.c` does, and makes `/dev/<name>` and
   `/sys/class/misc/<name>`. `/dev/uhid`'s node is marked `kernel_locked`: its reports reach native evdev, which still
   relies on the kernel lock.
+- **Device attributes in sysfs.** A class device whose class has `dev_groups` (a backlight, a wiphy) becomes a class
+  device too, without a node. `device/attribute.c` collects the visible attributes of the unnamed groups of its class,
+  type and device (`is_visible` applied), and the bridge makes one sysfs file per attribute. A read or write retains the
+  OcarinaOs device, takes the Linux lock and calls the attribute's `show` (into a page of its own, for `sysfs_emit`) or
+  `store` (a NUL-terminated copy). `device_del` clears the file's Linux device under the same lock, so a late reader gets
+  `-ENODEV` instead of a freed device. Named groups (subdirectories) are not shown. `sysfs_notify` is Linux's stub
+  without `CONFIG_SYSFS`, which fits: native sysfs files never wake `poll`.
 - **Pseudo files.** `kern_mount`, `alloc_file_pseudo`, `anon_inode_getfile` (one shared inode) and `dentry_open`
   build `struct file`s with Linux's own reference counting (`file_ref`); the last `fput` runs the driver's `release`,
   then the dentry's `d_release` (dma-buf frees its buffer there) and the inode's `evict_inode`.
@@ -287,7 +294,7 @@ maps them onto OcarinaOs objects (`kernel_bridge_files.c`):
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_lookup("/lib/firmware/<name>")` | See "Firmware". |
 | `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM`, `%pMR` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
-| device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
+| device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | A class keeps its added devices for `class_find_device`. Class devices with a node or with `dev_groups` appear in `/sys` (see "Files and device nodes"); other sysfs attributes are accepted and ignored. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
 | `sock_register`, `struct socket`, `proto_ops`, `sk_*` callbacks, `sockfd_lookup` | `network/socket/` behind `kernel/compatibility/linux/network/driver_socket/` | Linux socket families become Linux-ABI socket families; buffers arrive as kernel copies ([bluetooth.md](bluetooth.md#sockets)). |
 | `AF_ALG` `ecb(aes)`, `cmac(aes)`; `crypto_kpp` `ecdh` | `network/algorithm/`, `runtime/crypto_kpp.c` on upstream `crypto/ecdh.c` | For BlueZ's emulator and SMP ([bluetooth.md](bluetooth.md#af_alg)). |
@@ -361,6 +368,19 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
 - Boot self-test (`device/i2c_bit_self_test.c`): a simulated EDID EEPROM at address 0x50 answers on two open-drain
   lines; `drm_probe_ddc` finds it, an offset write plus repeated-START read returns the 128-byte base block, and
   `drm_edid_valid` accepts it (`[linux] self-test: i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM`).
+
+### Backlight
+- Linux's `drivers/video/backlight/backlight.c` is built unmodified (`CONFIG_BACKLIGHT_CLASS_DEVICE`). A GPU driver's
+  panel backlight (`intel_backlight`, `amdgpu_bl0`, `nv_backlight`) appears as `/sys/class/backlight/<name>` with
+  `brightness`, `actual_brightness`, `max_brightness`, `type`, `scale` and `bl_power`, served through "Device attributes in sysfs".
+- A `BACKLIGHT_RAW` (native) backlight makes the ACPI video backlights (`acpi_videoN`, [platform.md](platform.md#backlight-kernelhalplatformacpidevicesacpi_videoc))
+  leave sysfs, as Linux's `video_detect` prefers the native one on current firmware. The ACPI video brightness keys
+  stay: they arrive as `KEY_BRIGHTNESSUP`/`DOWN` on the "Video Bus" evdev device, and the desktop writes the native
+  backlight's `brightness`.
+- Boot self-test (`device/backlight_self_test.c`): a simulated panel registers a platform backlight, its sysfs files
+  read back the properties, a write of 42 reaches `update_status` and `actual_brightness`, a write above the maximum is
+  refused, `backlight_device_get_by_name` finds it, and after unregistering its files are gone
+  (`[linux] self-test: backlight class set and read a panel's brightness through /sys/class/backlight`).
 
 ### Write-combining
 - A Linux driver's memory type reaches the user's page tables. `vmf_insert_pfn` records the area's `vm_page_prot`,
@@ -607,5 +627,5 @@ framebuffer.
 - Linux code runs on one CPU at a time (the Linux lock; SHIM-SMP lifts it), even on an SMP machine.
 - `unmap_mapping_range` forgets recorded frames, but PTEs already in a process stay until it unmaps them.
 - The direct map stays write-back under write-combined or uncached pages (see "Write-combining").
-- sysfs attributes and class files are accepted and dropped; only class devices with a device number appear in `/sys`.
+- Class files, named attribute groups, binary attributes and kobject attributes are accepted and dropped; only class devices with a device number or `dev_groups` appear in `/sys`.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

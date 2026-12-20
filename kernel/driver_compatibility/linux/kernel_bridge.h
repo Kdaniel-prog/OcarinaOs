@@ -114,17 +114,34 @@ int           linux_compatibility_descriptor_reserve(int close_on_exec);
 void          linux_compatibility_descriptor_unreserve(int descriptor);
 void          linux_compatibility_descriptor_install(int descriptor, void *linux_file, unsigned int status_flags);
 void         *linux_compatibility_descriptor_file(int descriptor);
-/* devtmpfs and sysfs for one Linux character device (docs: "Files and device nodes"). */
+/* One Linux device attribute as a sysfs file; reads and writes run its show and store (docs: "Device attributes in sysfs"). */
 typedef struct {
-    const char  *path;         /* below /dev: "dri/card0" */
+    const char  *name;
+    unsigned int mode;        /* after the group's is_visible */
+    void        *attribute;   /* the Linux struct device_attribute */
+} linux_compatibility_attribute_t;
+/* devtmpfs and sysfs for one Linux device (docs: "Files and device nodes"). */
+typedef struct {
+    const char  *path;         /* below /dev: "dri/card0"; NULL = no node (a class device such as a backlight) */
+    const char  *name;         /* its sysfs name: "card0", "intel_backlight" */
     const char  *class_name;   /* its Linux class ("drm") for /sys/class and /sys/dev/char, NULL = none */
     unsigned int major, minor;
     int          pci_index;    /* the PCI function it sits on, its sysfs parent; -1 = none */
     int          kernel_locked;   /* its file calls take the kernel lock (uhid's reports reach native evdev) */
+    int          native_backlight;   /* a GPU driver's own panel backlight: the ACPI video backlight steps aside */
+    void        *device;       /* the Linux struct device the attributes' show and store receive */
+    const linux_compatibility_attribute_t *attributes;   /* copied by the bridge */
+    unsigned int attribute_count;
 } linux_compatibility_device_node_t;
-/* The node's handle for linux_compatibility_device_node_remove, NULL when /dev/<path> could not be made. */
+/* The node's handle for linux_compatibility_device_node_remove, NULL when neither the node nor its sysfs entry could be made. */
 void         *linux_compatibility_device_node_create(const linux_compatibility_device_node_t *node);
 void          linux_compatibility_device_node_remove(void *handle);
+/* A file's text read at offset 0 and a write of text, for the backlight self-test; byte count or -errno. */
+long          linux_compatibility_sysfs_read(const char *path, char *buffer, unsigned long size);
+long          linux_compatibility_sysfs_write(const char *path, const char *text, unsigned long length);
+/* Implemented by the shim (device/attribute.c): show writes at most size bytes; both return a byte count or -errno. */
+long          linux_compatibility_attribute_show(void *device, void *attribute, char *buffer, unsigned long size);
+long          linux_compatibility_attribute_store(void *device, void *attribute, const char *buffer, unsigned long length);
 /* Implemented by the shim (file.c, mapping.c), called by the bridge; files are struct file pointers. */
 int           linux_compatibility_character_open(unsigned int major, unsigned int minor, unsigned int flags, void **opened);
 unsigned int  linux_compatibility_file_poll(void *file);

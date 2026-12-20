@@ -44,6 +44,7 @@ bool linux_compatibility_workqueues_initialize(void);
 bool linux_compatibility_workqueue_self_test(void);
 bool linux_compatibility_interrupt_self_test(void);
 bool linux_compatibility_i2c_bit_self_test(void);
+bool linux_compatibility_backlight_self_test(void);
 bool linux_compatibility_graphics_self_test(void);
 bool linux_compatibility_graphics_memory_self_test(void);
 bool linux_compatibility_graphics_address_self_test(void);
@@ -51,6 +52,8 @@ bool linux_compatibility_page_self_test(void);
 bool linux_compatibility_page_pool_self_test(void);
 int  linux_compatibility_pci_discover(void);
 bool linux_compatibility_driver_attach(struct device *device, struct device_driver *driver);
+/* The visible attributes of the device's unnamed groups (class, type, own) in a kcalloc'd array; NULL and *count 0 for none. */
+linux_compatibility_attribute_t *linux_compatibility_device_attributes_collect(struct device *dev, unsigned int *count);
 /* A fresh inode with its page cache (address_space), one reference. */
 struct inode *linux_compatibility_inode_create(struct super_block *super);
 /* A bridge read's kernel buffer: copy_to_user writes it directly while it is set (NULL clears it). */

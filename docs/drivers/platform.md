@@ -98,8 +98,11 @@ A display output (a device with `_BCL` and `_BCM`, bus name `LNXVIDEO`) gets `/s
 `brightness` is an index into the sorted `_BCL` levels (after the two AC and battery defaults, like Linux's
 `acpi_video`), `max_brightness` the last index, `actual_brightness` the index of the `_BQC` level, `type` is `firmware`.
 Writing calls `_BCM`. Notify 0x86 and 0x87 send `KEY_BRIGHTNESSUP` and `KEY_BRIGHTNESSDOWN` from a "Video Bus" evdev device;
-user space sets the brightness. The driver writes the last level again on resume. Not done: native GPU backlights
-(PWM, DPCD) belong to the GPU drivers (H7-2), the output switch keys (0x80-0x85) and `_DOS`.
+user space sets the brightness. The driver writes the last level again on resume. When a GPU driver in the Linux
+shim registers its native backlight (PWM, DPCD), the `acpi_video` class devices leave sysfs and later outputs get none,
+as Linux prefers the native one; the keys stay
+([linux-driver-compatibility.md](linux-driver-compatibility.md#backlight)). Not done: the output switch keys
+(0x80-0x85) and `_DOS`.
 
 ### Embedded controller (`kernel/hal/platform/acpi/devices/acpi_embedded_controller.c`)
 The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
