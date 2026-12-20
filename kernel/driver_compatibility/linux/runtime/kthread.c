@@ -115,6 +115,18 @@ void kthread_unpark(struct task_struct *task)
         wake_up_process(task);
 }
 
+/* A thread that ends itself (hidp's session) frees its state unless kthread_stop already waits for it. */
+void kthread_exit(long result)
+{
+    struct shim_kthread *kthread = kthread_of(current);
+    kthread->result = (int)result;
+    if (test_bit(KTHREAD_SHOULD_STOP, &kthread->flags))
+        complete(&kthread->exited);
+    else
+        kfree(kthread);
+    linux_compatibility_task_exit();
+}
+
 /* The caller must keep the thread alive until here, as in Linux without get_task_struct. */
 int kthread_stop(struct task_struct *task)
 {

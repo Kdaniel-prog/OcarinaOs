@@ -30,8 +30,8 @@ Concurrent writers to `state` get `EBUSY`; `pm_test` cannot change while a trans
    parks on its way out. The root cgroup counts parked threads; the freezer waits (5 s, then `EBUSY` and thaw) until
    every live Linux task except the caller is parked. NT and Mach processes are not frozen (they run only boot-time
    test programs).
-3. **Devices:** `vfs_sync_all()`, the freezable kernel threads park (see Locking), the block I/O lock (no transfer
-   reaches a suspended disk), then `device_power_transition(platform)`: every device suspends children first,
+3. **Devices:** `vfs_sync_all()`, the freezable kernel threads park (see Locking), every disk's request queue stops and
+   drains (no request reaches a suspended disk), then `device_power_transition(platform)`: every device suspends children first,
    `platform` runs, every device resumes.
 4. **Platform**: s2idle or S3 below. Resume runs back through the same stages; the thaw always runs, also after an error.
 
@@ -106,7 +106,7 @@ Linux's order:
    thread keeps running (button and lid wake events come through it; uACPI serializes AML itself), and the kernel
    services thread keeps running too (its sound work waits on the card locks the sound drivers hold while suspended,
    its thermal work evaluates AML).
-3. **Devices**: the block I/O lock, then the driver-model cycle under the hot-plug lock; each driver blocks its own
+3. **Devices**: the disk request queues stop and drain, then the driver-model cycle under the hot-plug lock; each driver blocks its own
    entry points (card locks, the xHCI halt, the NIC reset).
 4. **CPUs** (S3): every application processor goes offline
    ([scheduler.md](../kernel/scheduler.md#cpu-offline-and-online)), then the bootstrap CPU turns interrupts off.

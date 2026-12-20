@@ -4,11 +4,9 @@
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "mm/heap/heap.h"
 #include "mm/physical/pmm.h"
-#include "mm/virtual/user_memory.h"
 #include "lib/memory.h"
 #include "compatibility/linux/file/fd.h"
 #include "compatibility/linux/process/task.h"
-#include "compatibility/linux/process/credentials/credentials.h"
 #include "compatibility/linux/linux_uapi.h"
 #include "device/device.h"
 #include "hal/bus/pci.h"
@@ -17,6 +15,7 @@
 #define DRM_MAJOR         226
 #define DRM_RENDER_MINOR  128
 #define DEVICE_PATH_MAX   64
+#define DEVICE_ROOT_MODE  0600   /* devtmpfs's mode for nodes udev has no rule for */
 #define CLASS_NAME_LENGTH 16
 #define MAPPING_PAGE_BYTES 4096ULL
 
@@ -25,9 +24,10 @@
 #pragma weak linux_compatibility_file_poll
 #pragma weak linux_compatibility_file_ioctl
 #pragma weak linux_compatibility_file_read
+#pragma weak linux_compatibility_file_write
 #pragma weak linux_compatibility_file_get
 #pragma weak linux_compatibility_file_put
-#pragma weak linux_compatibility_file_wrapper
+#pragma weak linux_compatibility_file_poll_queue
 #pragma weak linux_compatibility_file_mmap
 #pragma weak linux_compatibility_mapping_page
 #pragma weak linux_compatibility_mapping_close
@@ -44,26 +44,6 @@ typedef struct {
     vnode_t  vnode;
     void    *mapping;
 } linux_mapping_t;
-
-int linux_compatibility_copy_from_user(void *destination, unsigned long user_source, unsigned long length) {
-    return copy_from_user(destination, user_source, length);
-}
-
-int linux_compatibility_copy_to_user(unsigned long user_destination, const void *source, unsigned long length) {
-    return copy_to_user(user_destination, source, length);
-}
-
-long linux_compatibility_copy_string_from_user(char *destination, unsigned long user_source, unsigned long capacity) {
-    return copy_string_from_user(destination, user_source, capacity);
-}
-
-/* Kernel threads have no credentials and every capability. */
-int linux_compatibility_capable(int capability) { return linux_current_thread() ? capable(capability) : 1; }
-
-int linux_compatibility_process_id(void) {
-    linux_process_t *process = linux_current_process();
-    return process ? linux_pid(process) : 0;
-}
 
 /* ── Mappings ─────────────────────────────────────────────────────────── */
 
@@ -109,6 +89,11 @@ static int64_t linux_file_read(open_file_t *open_file, void *buffer, uint64_t co
     return linux_compatibility_file_read(file->file, buffer, count, file_nonblocking(open_file));
 }
 
+static int64_t linux_file_write(open_file_t *open_file, const void *buffer, uint64_t count) {
+    linux_file_t *file = open_file->private_data;
+    return linux_compatibility_file_write(file->file, buffer, count, file_nonblocking(open_file));
+}
+
 static int linux_file_poll(open_file_t *open_file, poll_table_t *table) {
     linux_file_t *file = open_file->private_data;
     poll_wait(table, &file->poll_queue);
@@ -128,28 +113,30 @@ static void character_file_release(open_file_t *open_file) {
 }
 
 static const file_operations_t character_file_operations = {
-    .read = linux_file_read, .poll = linux_file_poll, .ioctl = linux_file_ioctl, .release = character_file_release,
-    .lock_free = 1, .ioctl_lock_free = 1,
+    .read = linux_file_read, .write = linux_file_write, .poll = linux_file_poll, .ioctl = linux_file_ioctl,
+    .release = character_file_release, .lock_free = 1, .ioctl_lock_free = 1, .whole_vectors = 1,
+};
+/* The same calls for a node whose driver reaches code that still relies on the kernel lock. */
+static const file_operations_t kernel_locked_character_file_operations = {
+    .read = linux_file_read, .write = linux_file_write, .poll = linux_file_poll, .ioctl = linux_file_ioctl,
+    .release = character_file_release, .whole_vectors = 1,
 };
 static const file_operations_t anonymous_file_operations = {
-    .read = linux_file_read, .poll = linux_file_poll, .ioctl = linux_file_ioctl, .release = vnode_file_release,
-    .lock_free = 1, .ioctl_lock_free = 1,
+    .read = linux_file_read, .write = linux_file_write, .poll = linux_file_poll, .ioctl = linux_file_ioctl,
+    .release = vnode_file_release, .lock_free = 1, .ioctl_lock_free = 1, .whole_vectors = 1,
 };
-
-void linux_compatibility_poll_wake(void *wrapper, unsigned int events) {
-    linux_wait_queue_wake(&((linux_file_t *)wrapper)->poll_queue, (int)events);
-}
 
 /* Last reference to the node: under the Linux lock, so a descriptor install that finds the wrapper revives it instead. */
 static void file_node_release(vnode_t *vnode) {
     linux_file_t *file = vnode->private;
-    linux_compatibility_lock();
+    int held = linux_compatibility_lock_held();   // Linux code may drop the last descriptor itself
+    if (!held) linux_compatibility_lock_acquire();
     int last = vnode_release_finish(vnode);
     if (last) {
-        *linux_compatibility_file_wrapper(file->file) = NULL;
+        *linux_compatibility_file_poll_queue(file->file) = NULL;
         linux_compatibility_file_put(file->file);
     }
-    linux_compatibility_unlock();
+    if (!held) linux_compatibility_lock_release();
     if (!last) return;
     linux_wait_queue_destroy(&file->poll_queue);
     kfree(file);
@@ -165,6 +152,10 @@ static vnode_ops_t anonymous_node_operations = {
     .open = anonymous_file_open, .release = file_node_release, .mmap_redirect = linux_file_mmap_redirect,
 };
 
+static linux_file_t *file_of_poll_queue(void *queue) {
+    return queue ? (linux_file_t *)((char *)queue - __builtin_offsetof(linux_file_t, poll_queue)) : NULL;
+}
+
 /* The kernel object of a Linux file, made on its first descriptor; it takes over one Linux reference. */
 static linux_file_t *file_wrap(void *linux_file) {
     linux_file_t *file = heap_allocate(sizeof(*file), MEMORY_TAG_LINUX_COMPATIBILITY);
@@ -174,7 +165,7 @@ static linux_file_t *file_wrap(void *linux_file) {
     file->vnode.type = VFS_TYPE_CHR;
     file->vnode.ops = &anonymous_node_operations;
     file->vnode.private = file;
-    *linux_compatibility_file_wrapper(linux_file) = file;
+    *linux_compatibility_file_poll_queue(linux_file) = &file->poll_queue;
     return file;
 }
 
@@ -210,7 +201,7 @@ void linux_compatibility_descriptor_unreserve(int descriptor) {
 /* fd_install consumes the caller's Linux reference; a file that already has its node keeps the one that node holds. */
 void linux_compatibility_descriptor_install(int descriptor, void *linux_file, unsigned int status_flags) {
     fd_table_t *table = descriptor_table();
-    linux_file_t *file = *linux_compatibility_file_wrapper(linux_file);
+    linux_file_t *file = file_of_poll_queue(*linux_compatibility_file_poll_queue(linux_file));
     if (file) linux_compatibility_file_put(linux_file);
     else file = file_wrap(linux_file);
     open_file_t *open_file = NULL;
@@ -228,7 +219,8 @@ void *linux_compatibility_descriptor_file(int descriptor) {
     open_file_t *open_file = fd_table_current() ? fd_get_current_reference(descriptor) : NULL;
     if (!open_file) return NULL;
     void *linux_file = NULL;
-    if (open_file->operations == &anonymous_file_operations || open_file->operations == &character_file_operations) {
+    if (open_file->operations == &anonymous_file_operations || open_file->operations == &character_file_operations ||
+        open_file->operations == &kernel_locked_character_file_operations) {
         linux_file = ((linux_file_t *)open_file->private_data)->file;
         linux_compatibility_file_get(linux_file);
     }
@@ -238,7 +230,7 @@ void *linux_compatibility_descriptor_file(int descriptor) {
 
 /* ── Device nodes (devtmpfs) ──────────────────────────────────────────── */
 
-static int character_node_open(vnode_t *vnode, open_file_t *open_file) {
+static int character_file_attach(vnode_t *vnode, open_file_t *open_file, const file_operations_t *operations) {
     uint32_t device = vnode->represented_device;
     void *linux_file = NULL;
     int error = linux_compatibility_character_open(vfs_device_major(device), vfs_device_minor(device),
@@ -247,12 +239,23 @@ static int character_node_open(vnode_t *vnode, open_file_t *open_file) {
     linux_file_t *file = file_wrap(linux_file);
     if (!file) { linux_compatibility_file_put(linux_file); return -ENOMEM; }
     vnode_retain(&file->vnode);
-    open_file->operations = &character_file_operations;
+    open_file->operations = operations;
     open_file->private_data = file;
     return 0;
 }
 
+static int character_node_open(vnode_t *vnode, open_file_t *open_file) {
+    return character_file_attach(vnode, open_file, &character_file_operations);
+}
+
+static int kernel_locked_character_node_open(vnode_t *vnode, open_file_t *open_file) {
+    return character_file_attach(vnode, open_file, &kernel_locked_character_file_operations);
+}
+
 static vnode_ops_t character_node_operations = { .open = character_node_open, .mmap_redirect = linux_file_mmap_redirect };
+static vnode_ops_t kernel_locked_character_node_operations = {
+    .open = kernel_locked_character_node_open, .mmap_redirect = linux_file_mmap_redirect,
+};
 
 /* Directory of name under /dev ("dri/card0" -> /dev/dri), made when create is set; *leaf points at the last component. */
 static vnode_t *node_directory(vnode_t *directory, const char *name, const char **leaf, int create) {
@@ -278,6 +281,7 @@ static vnode_t *node_directory(vnode_t *directory, const char *name, const char 
 static void node_access_set(vnode_t *node, uint32_t major, uint32_t minor) {
     if (major == DRM_MAJOR && minor >= DRM_RENDER_MINOR) ramfs_set_access(node, DEVICE_WORLD_MODE, DEVICE_GROUP_RENDER);
     else if (major == DRM_MAJOR) ramfs_set_access(node, DEVICE_GROUP_MODE, DEVICE_GROUP_VIDEO);
+    else ramfs_set_access(node, DEVICE_ROOT_MODE, 0);
 }
 
 /* A Linux class as the driver model sees it; few exist (drm, sound...), so a list is enough. */
@@ -341,7 +345,8 @@ void *linux_compatibility_device_node_create(const linux_compatibility_device_no
     text_copy(node->path, description->path, string_length(description->path), sizeof(node->path));
     const char *leaf = node->path;
     vnode_t *directory = node_directory(device_directory, node->path, &leaf, 1);
-    vnode_t *file = directory ? ramfs_create_node(directory, leaf, VFS_TYPE_CHR, &character_node_operations, NULL) : NULL;
+    vnode_ops_t *operations = description->kernel_locked ? &kernel_locked_character_node_operations : &character_node_operations;
+    vnode_t *file = directory ? ramfs_create_node(directory, leaf, VFS_TYPE_CHR, operations, NULL) : NULL;
     vnode_release(device_directory);
     if (!file) { kfree(node); return NULL; }
     file->represented_device = vfs_device_encode(description->major, description->minor);

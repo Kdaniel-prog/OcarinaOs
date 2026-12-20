@@ -21,6 +21,7 @@ typedef struct file_operations {
     int        lock_free;   /* read, write and poll take their own locks, not the kernel lock (docs/kernel/scheduler.md, KLOCK-1) */
     int        release_lock_free;   /* release takes its own locks: the last reference goes without the kernel lock */
     int        ioctl_lock_free;     /* ioctl takes its own locks (Linux DRM files: the Linux lock), not the kernel lock */
+    int        whole_vectors;   /* readv and writev make one read or write of all the iovecs, as Linux read_iter/write_iter */
 } file_operations_t;
 
 typedef struct open_file {

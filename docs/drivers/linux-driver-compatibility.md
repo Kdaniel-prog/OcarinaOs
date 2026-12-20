@@ -62,15 +62,19 @@ mapped from the host-visible region. What is still open for GPU-1 is the default
 and the deletion of `kernel/drm` ([backlog](../backlog.md)).
 
 ### Files and device nodes
-Linux DRM is reached through files, so the shim implements the part of the Linux VFS it needs
-(`filesystem/file.c`, `filesystem/shmem.c`, `memory/mapping.c`, `memory/user_memory.c`) and the bridge maps them onto
-OcarinaOs objects (`kernel_bridge_files.c`):
+Linux DRM, misc devices and Linux sockets are reached through files, so the shim implements the part of the Linux VFS
+it needs (`filesystem/file.c`, `filesystem/shmem.c`, `memory/mapping.c`, `system_call/user_access.c`) and the bridge
+maps them onto OcarinaOs objects (`kernel_bridge_files.c`):
 - **Character devices.** `register_chrdev` regions live in an xarray by major (dynamic majors as in
   `fs/char_dev.c`). `device_add` of a device with a `devt` creates its node through the bridge, named by the class's
   or type's `devnode` (`dri/card0`), as devtmpfs does. A device with a class also becomes a class device of the
   OcarinaOs driver model below the PCI function it sits on (`/sys/class/drm/card0`, `/sys/dev/char/226:0`), so
   libdrm's `drmGetDevices2` finds Linux's cards the way it finds `kernel/drm`'s. Opening the node opens a Linux `struct file` with the region's
-  operations (`chrdev_open`), and the bridge wraps it in a vnode.
+  operations (`chrdev_open`), and the bridge wraps it in a vnode. Nodes without a udev rule get devtmpfs's mode 0600.
+- **Misc devices.** `misc_register` (`device/misc_device.c`) registers the misc major once with an `open` that hands
+  the file the miscdevice's own operations, as `drivers/char/misc.c` does, and makes `/dev/<name>` and
+  `/sys/class/misc/<name>`. `/dev/uhid`'s node is marked `kernel_locked`: its reports reach native evdev, which still
+  relies on the kernel lock.
 - **Pseudo files.** `kern_mount`, `alloc_file_pseudo`, `anon_inode_getfile` (one shared inode) and `dentry_open`
   build `struct file`s with Linux's own reference counting (`file_ref`); the last `fput` runs the driver's `release`,
   then the dentry's `d_release` (dma-buf frees its buffer there) and the inode's `evict_inode`.
@@ -80,11 +84,13 @@ OcarinaOs objects (`kernel_bridge_files.c`):
   and `close` like any other file. The bridge references the descriptor table for each of these, since a lock-free
   ioctl may race `close_range`'s unshare. The last release of a Linux file's vnode clears its wrapper under the Linux
   lock, so an `fd_install` that finds the wrapper meanwhile revives the vnode instead of using a freed one.
-- **read, poll, ioctl** go to the file's `file_operations`, without the kernel lock (`lock_free`, `ioctl_lock_free`):
+- **read, write, poll, ioctl** go to the file's `file_operations`, without the kernel lock (`lock_free`, `ioctl_lock_free`):
   each enters Linux code through `linux_compatibility_call_enter`, which takes the Linux lock. A Linux wait queue that `poll` registered on gets a hook
   entry whose wake function wakes the vnode's OcarinaOs poll queue, so `poll`/`epoll` on a DRM fd sleeps until a
-  vblank or flip event arrives. `read` gives the driver the kernel buffer the VFS passes; `copy_to_user` writes there
-  directly for the length of the call.
+  vblank or flip event arrives. `read` and `write` give the driver the kernel buffer the VFS passes, marked with
+  `linux_compatibility_kernel_buffer_enter` so `copy_*_user` uses it directly for the length of the call; drivers with
+  only `read_iter`/`write_iter` get a kernel-vector `iov_iter`. `readv` and `writev` make one call of all the vectors.
+- **Sockets.** A Linux socket's `struct file` comes from `anon_inode_getfile` too; its last `fput` releases the socket.
 - **mmap.** The vnode's `mmap_redirect` calls the driver's `mmap` with a `vm_area_struct` whose addresses are offsets
   (the user address differs per process). `vmf_insert_pfn`, `vm_insert_page` and `remap_pfn_range` record frames in an
   xarray by page index (a whole-area remap is one number); a user page fault asks the area's `fault` handler the first
@@ -92,8 +98,9 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 - **shmem.** `shmem_file_setup` makes a file whose pages are allocated zeroed on first use and kept in its xarray
   page cache, so an untouched GEM object costs no memory.
 - **User memory.** `copy_from_user`, `copy_to_user`, `get_user`/`put_user` (the x86 register conventions of
-  `getuser.S`/`putuser.S`), `strncpy_from_user` and the `memdup_user` family go through `kernel/mm/virtual/user_memory.h`, so
-  SMAP and fault handling are the kernel's.
+  `getuser.S`/`putuser.S`), `strncpy_from_user` and the `memdup_user` family (`system_call/user_access.c`) go through
+  `kernel/mm/virtual/user_memory.h`, so SMAP and fault handling are the kernel's; the Linux lock is dropped around
+  them ([bluetooth.md](bluetooth.md#user-memory)).
 - **Identity.** A user thread passing through runs as a temporary task with its process id and a `struct pid`, which
   DRM keeps per client; `capable()` asks the caller's OcarinaOs credentials.
 
@@ -129,24 +136,29 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 - Linux code assumes `CONFIG_SMP=n`: per-CPU data (`current`, `__preempt_count`, the radix-tree preload pool) is one
   plain variable, spinlocks compile to `preempt_disable` and RCU readers only disable preemption.
 - That holds on the SMP kernel because Linux code runs on **one CPU at a time, under the shim's own Linux lock**
-  (`linux_compatibility_lock` in `kernel_bridge.c`), never because of the kernel lock. The Linux lock is a sleeping
-  FIFO lock (`kernel/lib/locks/sleep_lock.h`), recursive per thread:
-  - shim threads take it before their first Linux instruction and keep it while they run;
-  - every other thread takes it in `linux_compatibility_call_enter` (a user thread in a DRM ioctl, the network thread
-    transmitting on a Wi-Fi netdev) and drops it in `linux_compatibility_call_leave`;
-  - it is dropped, at every depth, whenever a Linux thread sleeps or yields (`linux_compatibility_thread_block`,
-    `_yield`, firmware reads from disk) and taken back before Linux code continues, like the kernel lock across
-    `schedule()`.
+  (`linux_compatibility_lock_acquire` in `kernel_bridge.c`), never because of the kernel lock. The Linux lock is a
+  sleeping FIFO lock (`kernel/lib/locks/sleep_lock.h`), not recursive:
+  - shim threads take it in `linux_compatibility_task_main` before their first Linux instruction and keep it while
+    they run;
+  - every other thread takes it in `linux_compatibility_call_enter` (a user thread in a DRM ioctl or a Bluetooth socket
+    call, the network thread transmitting on a Wi-Fi netdev) unless it already holds it, and the outermost
+    `linux_compatibility_call_leave` drops it again; memory reclaim uses `linux_compatibility_call_try_enter`, which
+    gives up instead of waiting;
+  - it is dropped whenever a Linux thread sleeps or yields (`task_block`, `task_yield` in `scheduling.c`), and the
+    bridge drops it around calls that may sleep long or take the network lock (firmware reads, interface
+    registration) and around user copies that may fault ([bluetooth.md](bluetooth.md#locking-klock-1)); it is taken
+    back before Linux code continues, like the kernel lock across `schedule()`.
 - So the shim does not depend on the kernel lock: an entry from a system call that runs without the kernel lock (a
-  `lock_free` file, KLOCK-1) is as safe as one under it. Shim threads still hold the kernel lock as every kernel thread
-  does, because bridge services they call (VFS, `kernel/net`) still need it. Lock order: the kernel lock, then the
-  Linux lock; a thread that holds the Linux lock and waits for the kernel lock cannot deadlock, because a kernel lock
-  owner that waits for the Linux lock sleeps, and sleeping hands the kernel lock on.
+  `lock_free` file such as a DRM node, an `AF_BLUETOOTH` socket or `/dev/vhci`, KLOCK-1) is as safe as one under it.
+- Lock order: the address-space locks, the network lock and the kernel lock come before the Linux lock
+  ([scheduler.md](../kernel/scheduler.md#lock-order)). Waiting for the Linux lock sleeps, which gives up the kernel
+  lock.
 - Interrupt handlers never run Linux code: the bridge's routine only marks the line and wakes its `irq` thread.
 - Every thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, a kernel thread that
-  calls in gets one on its first call, and a user thread gets a temporary one for the length of the call. The bridge
-  keeps it in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current` from it after
-  every reacquisition of the Linux lock.
+  calls in gets one on its first call, and a user thread gets a temporary one for the length of the call, which
+  carries its process id and a `struct pid` (DRM keeps one per client). Kernel threads share one `signal_struct`. The
+  bridge keeps the task in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current`
+  from it after every reacquisition of the Linux lock.
 - Shim threads have no fixed limit; each is a kernel process of its own, which the kernel services thread frees when
   the thread ends. Blocking with a non-zero preempt count (inside a spinlock, RCU read section or with bottom
   halves off) prints `BUG: scheduling while atomic` once.
@@ -165,7 +177,13 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 - `upstream/isolate.sh` then checks that Linux code calls nothing in the OcarinaOs kernel except `linux_compatibility_*`
   bridge functions, and renames the few names both worlds define (`kmalloc`, `kfree`) to `linux_*` on the Linux side.
 - `jiffies` and `jiffies_64` are linker aliases of the kernel's `tick_count`, as `jiffies = jiffies_64` in Linux's own
-  `vmlinux.lds`.
+  `vmlinux.lds`. The kernel is tickless, so `tick_count` moves only on timer interrupts, scheduling and idle exit.
+  Every Linux read of the monotonic clock (`ktime_get`) moves it on too, so a thread busy in Linux code on an
+  otherwise idle machine never sees a stale `jiffies`.
+- Linux compares `jiffies` by signed difference, and L2CAP arms its connect timer at `jiffies + MAX_SCHEDULE_TIMEOUT`.
+  The timer tree's key is therefore the expiry clamped to at most `LONG_MAX / 2` ticks ahead, so such a timer sorts
+  last and never fires. Keyed by the raw value, it sorted first, hid every other timer, and `linux-events` spun on a
+  deadline that seemed to have passed.
 - The default kernel links no Linux code at all; `linux_compatibility_initialize` is a weak symbol there, and `kmain`
   prints `[linux] driver compatibility layer: no Linux drivers built in`.
 
@@ -175,21 +193,24 @@ OcarinaOs objects (`kernel_bridge_files.c`):
         │  #include <linux/...>
  upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/driver_compatibility/linux/include/asm/
         │  calls
- shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,graphics}/
+ shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,system_call,graphics}/
         │  calls only linux_compatibility_* (stdint types)
- kernel bridge                                  kernel/driver_compatibility/linux/kernel_bridge.{h,c}
+ bridges                                        kernel/driver_compatibility/linux/{kernel_bridge,device_bridge}.{h,c}, kernel_bridge_files.c
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
 - Shim folders: `runtime/` (modules, threads, kthread workers, workqueues, timers, RCU and SRCU, printk, strings, firmware, crypto, CPU features), `memory/`
-  (allocators, pages, page pools, DMA, MMIO, `mmap` areas, user memory), `device/` (device core, PCI, interrupts, I2C
-  transfers), `filesystem/` (files, inodes, character devices, shmem), `network/` (`sk_buff`, net devices, NAPI,
-  netlink), `graphics/` (DRM support and self-tests). They include `driver_compatibility/linux/internal.h` by its
+  (allocators, pages, page pools, DMA, MMIO, `mmap` areas), `device/` (device core, PCI, interrupts, I2C
+  transfers, misc devices, input), `filesystem/` (files, inodes, character devices, shmem), `network/` (`sk_buff`, net devices, NAPI,
+  netlink; `socket/` Linux socket families, `algorithm/` AF_ALG), `system_call/` (user memory,
+  `LINUX_COMPATIBILITY_CALL`, poll forwarding for code reached from system calls), `graphics/` (DRM support and self-tests). They include `driver_compatibility/linux/internal.h` by its
   path from `kernel/` (`-iquote kernel`).
-- **The bridge is the only shim file that includes OcarinaOs headers.** The kernel has its own `kmalloc(size)`,
+- **The bridges are the only shim files that include OcarinaOs headers** (`kernel_bridge.c` for memory, threads and
+  PCI; `kernel_bridge_files.c` for files, descriptors, device nodes and mappings; `device_bridge.c` for sockets,
+  input and user memory, see [bluetooth.md](bluetooth.md)). The kernel has its own `kmalloc(size)`,
   `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability` with different signatures. Keeping the two header
   worlds apart, and renaming clashes in `linux.o`, means neither side has to rename anything.
-- The bridge header uses only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
+- The bridge headers use only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
   on `uint64_t`.
 - Build (`upstream/upstream.mk`):
   - Shim files are built with the Linux headers as system headers and `-Wall -Wextra -Werror`: a shim warning stops
@@ -222,6 +243,9 @@ OcarinaOs objects (`kernel_bridge_files.c`):
   the Wi-Fi PCI drivers.
 - `driver_register` and `device_add` match drivers to devices through the bus `match` and `probe` callbacks, as the
   Linux driver core does. On a match the shim logs `<bus> <device>: bound to driver <name>`.
+- `device_add` marks the device registered (`kobj.state_in_sysfs`, read by `device_is_registered`) and `device_del`
+  clears the mark. Callers such as Bluetooth's `hci_conn_del_sysfs` pick `device_unregister` or a bare `put_device`
+  from it. Without the mark, the last `put_device` freed a device that its parent's child list still linked.
 
 ### Delegation table
 - Only PCI devices listed in `delegated_devices[]` (`pci.c`) become visible to Linux drivers, plus virtio-gpu
@@ -262,9 +286,14 @@ OcarinaOs objects (`kernel_bridge_files.c`):
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_lookup("/lib/firmware/<name>")` | See "Firmware". |
-| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
+| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM`, `%pMR` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
 | device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
+| `sock_register`, `struct socket`, `proto_ops`, `sk_*` callbacks, `sockfd_lookup` | `network/socket/` behind `kernel/compatibility/linux/network/driver_socket/` | Linux socket families become Linux-ABI socket families; buffers arrive as kernel copies ([bluetooth.md](bluetooth.md#sockets)). |
+| `AF_ALG` `ecb(aes)`, `cmac(aes)`; `crypto_kpp` `ecdh` | `network/algorithm/`, `runtime/crypto_kpp.c` on upstream `crypto/ecdh.c` | For BlueZ's emulator and SMP ([bluetooth.md](bluetooth.md#af_alg)). |
+| `misc_register`, `file_operations` | `device/misc_device.c` on the shim's character devices (`filesystem/file.c`, `kernel_bridge_files.c`) | `/dev/<name>` with the misc major, as `drivers/char/misc.c`; each open gets its own `struct file` ([bluetooth.md](bluetooth.md#character-devices)). |
+| `input_dev`, input handlers | `device/input.c` | Every Linux input device is a native `/dev/input/eventN` ([bluetooth.md](bluetooth.md#input-h36)). |
+| `copy_*_user`, `get_user`, `put_user`, `capable` | `system_call/user_access.c` on the kernel's user-memory helpers | ([bluetooth.md](bluetooth.md#user-memory)). |
 
 ### Interrupts
 - `pci_alloc_irq_vectors` (`device/pci_vectors.c`) tries MSI-X, then one MSI vector, then INTx, as

@@ -1,16 +1,13 @@
-/* kernel/block/block.c — block device registry, bounce-buffered sector I/O and the boot disk self-test. */
+/* kernel/block/block.c — block device registry, partition-to-disk mapping, power transitions and the boot disk self-test. */
 #include "block.h"
 #include "partition.h"
+#include "block/queue/request_queue.h"
 #include "lib/memory.h"
 #include "lib/locks/sleep_lock.h"
-#include "mm/physical/dma.h"
 #include "mm/heap/heap.h"
 #include "hal/platform/serial.h"
-#include "hal/platform/time/system_timer.h"
 #include <stddef.h>
 
-#define BLOCK_BOUNCE_PAGES          16
-#define BLOCK_BOUNCE_BYTES          (BLOCK_BOUNCE_PAGES * 4096u)
 #define BLOCK_SIGNATURE_MAXIMUM     40
 #define BLOCK_TEST_SIGNATURE        "OCARINA-TEST-DISK-"
 #define BLOCK_TEST_SECTOR           1
@@ -18,13 +15,12 @@
 #define BLOCK_DISCARD_TEST_BYTES    65536u    /* written, discarded and read back zero, from byte 64 KiB on */
 #define BLOCK_SECTOR_SIZE_MINIMUM   512
 #define BLOCK_SECTOR_SIZE_MAXIMUM   4096
-#define BLOCK_INTERRUPT_RECHECK_TICKS (SYSTEM_TIMER_TICKS_PER_SECOND / 10)
 
 /* Live devices only: a removed device leaves its slot at once, and its memory goes with the last reference. */
 static block_device_t *block_devices[BLOCK_DEVICE_MAXIMUM];
 static int block_devices_registered = 0;   /* slots used so far, free ones included */
-static dma_buffer_t block_bounce_buffer;
-static sleep_lock_t block_bounce_lock = SLEEP_LOCK_INITIALIZER;   /* drivers sleep mid-transfer */
+static sleep_lock_t block_registry_lock = SLEEP_LOCK_INITIALIZER;   /* the slots and their count; nothing sleeps or locks under it */
+static block_accounting_hooks_t accounting_hooks;
 
 static int block_names_equal(const char *first, const char *second) {
     while (*first && *first == *second) { first++; second++; }
@@ -36,25 +32,39 @@ static int block_starts_with(const char *text, const char *prefix) {
     return 1;
 }
 
-int block_device_count(void) { return block_devices_registered; }
+int block_device_count(void) { return __atomic_load_n(&block_devices_registered, __ATOMIC_ACQUIRE); }
 
 block_device_t *block_device_at(int index) {
-    return index >= 0 && index < block_devices_registered ? block_devices[index] : NULL;
+    sleep_lock_acquire(&block_registry_lock);
+    block_device_t *device = index >= 0 && index < block_devices_registered ? block_devices[index] : NULL;
+    sleep_lock_release(&block_registry_lock);
+    return device;
 }
 
-block_device_t *block_device_find(const char *name) {
+/* The registry lock is held; at most BLOCK_DEVICE_MAXIMUM slots. */
+static block_device_t *block_device_find_locked(const char *name) {
     for (int device_index = 0; device_index < block_devices_registered; device_index++)
         if (block_devices[device_index] && block_names_equal(block_devices[device_index]->name, name))
             return block_devices[device_index];
     return NULL;
 }
 
+block_device_t *block_device_find(const char *name) {
+    sleep_lock_acquire(&block_registry_lock);
+    block_device_t *device = block_device_find_locked(name);
+    sleep_lock_release(&block_registry_lock);
+    return device;
+}
+
 block_device_t *block_device_find_by_partition_guid(const uint8_t guid[BLOCK_GUID_SIZE]) {
-    for (int device_index = 0; device_index < block_devices_registered; device_index++) {
+    block_device_t *found = NULL;
+    sleep_lock_acquire(&block_registry_lock);
+    for (int device_index = 0; device_index < block_devices_registered && !found; device_index++) {
         block_device_t *device = block_devices[device_index];
-        if (device && device->parent && memory_equal(device->partition_guid, guid, BLOCK_GUID_SIZE)) return device;
+        if (device && device->parent && memory_equal(device->partition_guid, guid, BLOCK_GUID_SIZE)) found = device;
     }
-    return NULL;
+    sleep_lock_release(&block_registry_lock);
+    return found;
 }
 
 void block_device_retain(block_device_t *device) { device_retain(&device->device); }
@@ -65,6 +75,7 @@ void block_device_release(block_device_t *device) { device_release(&device->devi
 static void block_device_free(device_t *model) {
     block_device_t *device = (block_device_t *)((char *)model - offsetof(block_device_t, device));
     block_device_t *disk = device->parent;
+    if (!disk) block_queue_release(device->queue);
     kfree(device);
     if (disk) block_device_release(disk);
 }
@@ -79,62 +90,25 @@ void block_device_name_with_letter(char name[BLOCK_DEVICE_NAME_LENGTH], const ch
     }
 }
 
-int block_command_wait(wait_queue_t *queue, int (*condition)(void *context), void *context, int polled) {
-    /* Match wait_queue_wait_timeout's monotonic clock even when the last timer interrupt was delayed. */
-    uint64_t now = system_timer_nanoseconds() / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
-    uint64_t deadline = now + BLOCK_COMMAND_TIMEOUT_TICKS;
-    uint64_t interval = polled ? 1 : BLOCK_INTERRUPT_RECHECK_TICKS;
-    while (!condition(context)) {
-        now = system_timer_nanoseconds() / SYSTEM_TIMER_NANOSECONDS_PER_TICK;
-        if (now >= deadline) return condition(context);
-        uint64_t wake = now + interval;
-        wait_queue_wait_timeout(queue, condition, context, wake < deadline ? wake : deadline);
-    }
-    return 1;
-}
-
-static int block_transfer_locked(block_device_t *device, block_transfer_function_t transfer, uint64_t first_sector,
-                                 uint32_t sector_count, uint8_t *position, int is_write) {
-    /* One buffer serves every disk driver, and some controllers (AHCI without S64A) reach only 32 bits. */
-    if (!block_bounce_buffer.virtual_address && !dma_allocate(BLOCK_BOUNCE_PAGES, DMA_LIMIT_32_BIT, &block_bounce_buffer)) return -1;
-    uint32_t chunk_limit = BLOCK_BOUNCE_BYTES / device->sector_size;
-    if (device->maximum_sectors_per_transfer && device->maximum_sectors_per_transfer < chunk_limit)
-        chunk_limit = device->maximum_sectors_per_transfer;
-    while (sector_count) {
-        uint32_t chunk = sector_count < chunk_limit ? sector_count : chunk_limit;
-        uint64_t chunk_bytes = (uint64_t)chunk * device->sector_size;
-        if (is_write) memory_copy(block_bounce_buffer.virtual_address, position, chunk_bytes);
-        int result = transfer(device, first_sector, chunk, block_bounce_buffer.physical_address);
-        // A stuck device may still write the bounce buffer, so it is abandoned (never reused) and the next transfer gets a new one.
-        if (result == BLOCK_TRANSFER_DEVICE_STUCK) block_bounce_buffer = (dma_buffer_t){ 0 };
-        if (result != 0) return -1;
-        if (!is_write) memory_copy(position, block_bounce_buffer.virtual_address, chunk_bytes);
-        position += chunk_bytes;
-        first_sector += chunk;
-        sector_count -= chunk;
-    }
-    return 0;
-}
-
-static block_accounting_hooks_t accounting_hooks;
-
 void block_set_accounting_hooks(const block_accounting_hooks_t *hooks) { accounting_hooks = *hooks; }
 
-static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_t sector_count,
-                          void *buffer, int is_write) {
+static block_device_t *block_disk_of(block_device_t *device) { return device->parent ? device->parent : device; }
+
+/* The command's range is the device's (a partition's own sectors); it reaches the disk's queue with the partition offset added. */
+static int block_transfer(block_device_t *device, block_command_t command) {
     if (!device || device->removed) return -1;
     block_device_retain(device);   /* the throttle and the driver sleep */
-    const block_device_t *disk = device->parent ? device->parent : device;
+    block_device_t *disk = block_disk_of(device);
     uint32_t disk_number = disk->device.device_number;
-    uint64_t bytes = (uint64_t)sector_count * device->sector_size;
+    int is_write = command.operation == BLOCK_OPERATION_WRITE;
+    uint64_t bytes = command.sector_count * device->sector_size;
     int holds_disk = accounting_hooks.throttle && accounting_hooks.throttle(disk_number, is_write, bytes);
-    sleep_lock_acquire(&block_bounce_lock);
-    /* Checked under the lock: removal clears the callbacks, so I/O through an old pointer fails here. */
-    block_transfer_function_t transfer = is_write ? device->write : device->read;
     int result = -1;
-    if (transfer && first_sector <= device->sector_count && sector_count <= device->sector_count - first_sector)
-        result = block_transfer_locked(device, transfer, first_sector, sector_count, (uint8_t *)buffer, is_write);
-    sleep_lock_release(&block_bounce_lock);
+    if (command.first_sector <= device->sector_count && command.sector_count <= device->sector_count - command.first_sector &&
+        !(is_write && disk->read_only)) {
+        command.first_sector += device->parent_first_sector;
+        result = block_queue_transfer(disk, &command);
+    }
     if (result == 0 && accounting_hooks.charge) accounting_hooks.charge(disk_number, is_write, bytes);
     if (holds_disk) accounting_hooks.finish(disk_number);
     block_device_release(device);
@@ -142,66 +116,96 @@ static int block_transfer(block_device_t *device, uint64_t first_sector, uint32_
 }
 
 int block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, void *buffer) {
-    return block_transfer(device, first_sector, sector_count, buffer, 0);
+    return block_transfer(device, (block_command_t){ .operation = BLOCK_OPERATION_READ, .first_sector = first_sector,
+                                                     .sector_count = sector_count, .data = buffer });
 }
 
 int block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, const void *buffer) {
-    return block_transfer(device, first_sector, sector_count, (void *)buffer, 1);
+    return block_transfer(device, (block_command_t){ .operation = BLOCK_OPERATION_WRITE, .first_sector = first_sector,
+                                                     .sector_count = sector_count, .data = (uint8_t *)buffer });
 }
 
+/* Covers every write that completed before it, as Linux REQ_PREFLUSH does: block_write returns only after completion. */
 int block_flush(block_device_t *device) {
     if (!device || device->removed) return -1;
     block_device_retain(device);
-    sleep_lock_acquire(&block_bounce_lock);
-    block_device_t *disk = device->parent ? device->parent : device;
-    int result = device->removed ? -1 : disk->flush ? disk->flush(disk) : 0;
-    sleep_lock_release(&block_bounce_lock);
+    block_device_t *disk = block_disk_of(device);
+    int result = disk->volatile_write_cache ? block_queue_execute(disk, &(block_command_t){ .operation = BLOCK_OPERATION_FLUSH }) : 0;
     block_device_release(device);
     return result;
 }
 
 int block_discard(block_device_t *device, uint64_t first_sector, uint64_t sector_count) {
     if (!device || device->removed) return -1;
+    block_device_t *disk = block_disk_of(device);
+    if (!disk->discard_supported || disk->read_only) return BLOCK_DISCARD_UNSUPPORTED;
+    if (first_sector > device->sector_count || sector_count > device->sector_count - first_sector) return -1;
     block_device_retain(device);
-    sleep_lock_acquire(&block_bounce_lock);
-    block_device_t *disk = device->parent ? device->parent : device;
-    int result = device->removed ? -1 : disk->discard ? -1 : BLOCK_DISCARD_UNSUPPORTED;
-    if (disk->discard && first_sector <= device->sector_count && sector_count <= device->sector_count - first_sector) {
-        uint64_t limit = disk->maximum_discard_sectors ? disk->maximum_discard_sectors : sector_count;
-        uint64_t start = first_sector + (device->parent ? device->parent_first_sector : 0);
-        result = 0;
-        while (sector_count && result == 0) {
-            uint64_t chunk = sector_count < limit ? sector_count : limit;
-            result = disk->discard(disk, start, chunk);
-            start += chunk;
-            sector_count -= chunk;
-        }
+    uint64_t limit = disk->maximum_discard_sectors ? disk->maximum_discard_sectors : sector_count;
+    block_command_t command = { .operation = BLOCK_OPERATION_DISCARD, .first_sector = first_sector + device->parent_first_sector };
+    int result = 0;
+    while (sector_count && result == 0) {
+        command.sector_count = sector_count < limit ? sector_count : limit;
+        result = block_queue_execute(disk, &command);
+        command.first_sector += command.sector_count;
+        sector_count -= command.sector_count;
     }
-    sleep_lock_release(&block_bounce_lock);
     block_device_release(device);
     return result;
 }
 
-/* Holds the I/O lock until block_io_resume, so no transfer reaches a disk while its device is suspended; the disks' caches are flushed first. */
-void block_io_suspend(void) {
-    sleep_lock_acquire(&block_bounce_lock);
-    for (int index = 0; index < block_devices_registered; index++) {
-        block_device_t *device = block_devices[index];
-        if (device && !device->parent && device->flush) device->flush(device);
-    }
-}
-
-void block_io_resume(void) { sleep_lock_release(&block_bounce_lock); }
-
-/* Takes the I/O lock for good, so no transfer can reach a disk after its shutdown (Linux device_shutdown). */
-void block_shutdown_all(void) {
-    sleep_lock_acquire(&block_bounce_lock);
+/* The registered whole disks, each with a reference, so the caller may sleep on them; returns their count. */
+static int block_disks_collect(block_device_t *disks[BLOCK_DEVICE_MAXIMUM]) {
+    int count = 0;
+    sleep_lock_acquire(&block_registry_lock);
     for (int index = 0; index < block_devices_registered; index++) {
         block_device_t *device = block_devices[index];
         if (!device || device->parent) continue;
-        if (device->flush) device->flush(device);
-        if (device->shutdown) device->shutdown(device);
+        block_device_retain(device);
+        disks[count++] = device;
     }
+    sleep_lock_release(&block_registry_lock);
+    return count;
+}
+
+static void block_disks_drop(block_device_t *disks[BLOCK_DEVICE_MAXIMUM], int count) {
+    for (int index = 0; index < count; index++) block_device_release(disks[index]);
+}
+
+/* Stops every disk's queue, waits until each drains, then flushes through the stopped queue (Linux blk_mq_freeze_queue). */
+static void block_disks_quiesce(block_device_t *disks[BLOCK_DEVICE_MAXIMUM], int count) {
+    for (int index = 0; index < count; index++) block_queue_stop(disks[index]->queue);
+    for (int index = 0; index < count; index++) {
+        block_device_t *disk = disks[index];
+        block_queue_drain(disk->queue);
+        if (disk->volatile_write_cache && !disk->removed)
+            block_queue_execute(disk, &(block_command_t){ .operation = BLOCK_OPERATION_FLUSH, .ignore_stop = 1 });
+    }
+}
+
+/* Linux keeps each queue frozen until resume, so the disks stopped here are the ones block_io_resume starts again. */
+static block_device_t *suspended_disks[BLOCK_DEVICE_MAXIMUM];
+static int suspended_disk_count;
+
+void block_io_suspend(void) {
+    suspended_disk_count = block_disks_collect(suspended_disks);
+    block_disks_quiesce(suspended_disks, suspended_disk_count);
+}
+
+void block_io_resume(void) {
+    for (int index = 0; index < suspended_disk_count; index++) block_queue_start(suspended_disks[index]->queue);
+    block_disks_drop(suspended_disks, suspended_disk_count);
+    suspended_disk_count = 0;
+}
+
+/* The queues stay stopped, so no request can reach a disk after its shutdown (Linux device_shutdown). */
+void block_shutdown_all(void) {
+    block_device_t *disks[BLOCK_DEVICE_MAXIMUM];
+    int count = block_disks_collect(disks);
+    block_disks_quiesce(disks, count);
+    for (int index = 0; index < count; index++)
+        if (disks[index]->shutdown) disks[index]->shutdown(disks[index]);
+    block_disks_drop(disks, count);
 }
 
 static void block_log_prefix(const block_device_t *device) {
@@ -229,7 +233,7 @@ static void block_verify_discard(block_device_t *device) {
     uint64_t first_sector = BLOCK_DISCARD_TEST_BYTES / device->sector_size;
     uint8_t *range = kmalloc(BLOCK_DISCARD_TEST_BYTES);
     block_log_prefix(device);
-    if (!device->discard || !range) { serial_puts(range ? "discard not supported\n" : "discard check out of memory\n"); kfree(range); return; }
+    if (!device->discard_supported || !range) { serial_puts(range ? "discard not supported\n" : "discard check out of memory\n"); kfree(range); return; }
     memory_set(range, BLOCK_TEST_PATTERN_SEED, BLOCK_DISCARD_TEST_BYTES);
     int verified = block_write(device, first_sector, sector_count, range) == 0 && block_discard(device, first_sector, sector_count) == 0 &&
                    block_read(device, first_sector, sector_count, range) == 0;
@@ -263,46 +267,48 @@ static void block_self_test(block_device_t *device) {
     kfree(sector);
 }
 
-/* Free slots are reused before the table grows; -1 when it is full. */
+/* Free slots are reused before the table grows; -1 when it is full. The registry lock is held. */
 static int block_device_slot_allocate(void) {
     for (int device_index = 0; device_index < block_devices_registered; device_index++)
         if (!block_devices[device_index]) return device_index;
     return block_devices_registered < BLOCK_DEVICE_MAXIMUM ? block_devices_registered++ : -1;
 }
 
-/* A new device with the registry's reference, so an old pointer never names a later device. */
+/* A new device with the registry's reference, so an old pointer never names a later device; a disk gets its request queue. */
 static block_device_t *block_device_insert(const block_device_t *description) {
-    if (!description->sector_size || !description->name[0] || block_device_find(description->name)) return NULL;
-    int slot = block_device_slot_allocate();
-    block_device_t *device = slot < 0 ? NULL : kmalloc(sizeof(*device));
+    if (!description->sector_size || !description->name[0]) return NULL;
+    block_device_t *device = kmalloc(sizeof(*device));
     if (!device) return NULL;
     *device = *description;
-    device->device = (device_t){ .release = block_device_free };
-    device_retain(&device->device);
-    block_devices[slot] = device;
-    return device;
+    device->device = (device_t){ .release = block_device_free, .parent = description->device.parent };
+    device->queue = description->parent ? NULL : block_queue_create(description);
+    sleep_lock_acquire(&block_registry_lock);
+    int slot = (description->parent || device->queue) && !block_device_find_locked(description->name) ? block_device_slot_allocate() : -1;
+    if (slot >= 0) {
+        device_retain(&device->device);
+        block_devices[slot] = device;
+    }
+    sleep_lock_release(&block_registry_lock);
+    if (slot >= 0) return device;
+    block_queue_release(device->queue);
+    kfree(device);
+    return NULL;
 }
 
-/* Ends the device's I/O and frees its slot; the caller holds the I/O lock, so no transfer is in flight. */
-static void block_device_detach_locked(block_device_t *device) {
+/* Ends the device's I/O and frees its slot; its disk's queue has drained, so no request is in flight. */
+static void block_device_detach(block_device_t *device) {
+    sleep_lock_acquire(&block_registry_lock);
     for (int device_index = 0; device_index < block_devices_registered; device_index++)
         if (block_devices[device_index] == device) block_devices[device_index] = NULL;
+    sleep_lock_release(&block_registry_lock);
     device->removed = 1;
-    device->read = NULL;
-    device->write = NULL;
-    device->flush = NULL;
-    device->discard = NULL;
+    device->submit = NULL;
+    device->poll = NULL;
+    device->timeout = NULL;
     device->shutdown = NULL;
+    device->ata_command = NULL;
+    device->nvme_admin_command = NULL;
     device->driver_data = NULL;
-}
-
-/* Partitions reach the parent's driver with the partition offset added (the caller holds the bounce lock). */
-static int block_partition_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    return device->parent->read(device->parent, device->parent_first_sector + first_sector, sector_count, buffer_physical_address);
-}
-
-static int block_partition_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    return device->parent->write(device->parent, device->parent_first_sector + first_sector, sector_count, buffer_physical_address);
 }
 
 /* Linux naming: "sda" + "1", but "nvme0n1" + "p1" because the disk name ends in a digit. */
@@ -324,9 +330,7 @@ block_device_t *block_partition_register(block_device_t *disk, uint32_t number, 
         .driver_name = disk->driver_name,
         .sector_size = disk->sector_size,
         .sector_count = sector_count,
-        .maximum_sectors_per_transfer = disk->maximum_sectors_per_transfer,
-        .read = block_partition_read,
-        .write = disk->write ? block_partition_write : NULL,
+        .read_only = disk->read_only,
         .parent = disk,
         .parent_first_sector = first_sector,
         .partition_number = number,
@@ -348,16 +352,16 @@ block_device_t *block_partition_register(block_device_t *disk, uint32_t number, 
     return partition;
 }
 
-/* Removes the partitions from the driver model before the bounce lock: probes take the hot-plug lock first, then this one. */
+/* Removes the partitions from the driver model first: probes take the hot-plug lock, then sleep on block requests. */
 static void block_partition_devices_remove(block_device_t *disk) {
     for (block_device_t *partition = disk->first_partition; partition; partition = partition->next_partition)
         block_device_model_remove(partition);
 }
 
-/* Detaches the disk's partitions under the I/O lock and returns them; the caller drops their registry references after the lock. */
-static block_device_t *block_partitions_detach_locked(block_device_t *disk) {
+/* Detaches the disk's partitions and returns them; the caller drops their registry references. */
+static block_device_t *block_partitions_detach(block_device_t *disk) {
     block_device_t *partitions = disk->first_partition;
-    for (block_device_t *partition = partitions; partition; partition = partition->next_partition) block_device_detach_locked(partition);
+    for (block_device_t *partition = partitions; partition; partition = partition->next_partition) block_device_detach(partition);
     disk->first_partition = NULL;
     return partitions;
 }
@@ -371,18 +375,20 @@ static void block_partitions_release(block_device_t *partition) {
     }
 }
 
+/* The disk's queue is stopped and drained, so no request through an old partition is in flight while they go. */
 int block_partitions_rescan(block_device_t *disk) {
     for (block_device_t *partition = disk->first_partition; partition; partition = partition->next_partition)
         if (partition->mounted) return -1;
     block_partition_devices_remove(disk);
-    sleep_lock_acquire(&block_bounce_lock);
-    block_device_t *partitions = block_partitions_detach_locked(disk);
-    sleep_lock_release(&block_bounce_lock);
+    block_queue_stop(disk->queue);
+    block_queue_drain(disk->queue);
+    block_device_t *partitions = block_partitions_detach(disk);
+    block_queue_start(disk->queue);
     block_partitions_release(partitions);
     return block_partitions_scan(disk);
 }
 
-/* Like Linux blk_validate_block_size: anything else would divide by zero or make the bounce-buffer loop never progress. */
+/* Like Linux blk_validate_block_size: anything else would divide by zero or make the bounce-buffer split never progress. */
 static int block_sector_size_valid(uint32_t sector_size) {
     return sector_size >= BLOCK_SECTOR_SIZE_MINIMUM && sector_size <= BLOCK_SECTOR_SIZE_MAXIMUM && !(sector_size & (sector_size - 1));
 }
@@ -424,16 +430,16 @@ block_device_t *block_device_register(const block_device_t *description) {
     return device;
 }
 
+/* New requests fail at once; the ones in flight finish (the driver fails them when the device is gone) before the callbacks go. */
 void block_device_unregister(block_device_t *device) {
     block_partition_devices_remove(device);
     block_device_model_remove(device);
-    sleep_lock_acquire(&block_bounce_lock);
+    block_queue_kill(device->queue);
     block_log_prefix(device);
     serial_puts(device->name);
     serial_puts(" removed\n");
-    block_device_t *partitions = block_partitions_detach_locked(device);
-    block_device_detach_locked(device);
-    sleep_lock_release(&block_bounce_lock);
+    block_device_t *partitions = block_partitions_detach(device);
+    block_device_detach(device);
     block_partitions_release(partitions);
     block_device_release(device);
 }

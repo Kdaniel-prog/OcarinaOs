@@ -222,14 +222,7 @@ int is_vmalloc_or_module_addr(const void *address)
     return is_vmalloc_addr(address);
 }
 
-/* Linux code in the shim never touches user memory, so scatterlist's user-iterator paths cannot run. */
-void iov_iter_advance(struct iov_iter *iterator, size_t bytes)
-{
-    (void)iterator;
-    (void)bytes;
-    WARN_ON_ONCE(1);
-}
-
+/* Shim iterators are kernel vectors (user_access.c), so scatterlist's user-page paths cannot run. */
 ssize_t iov_iter_extract_pages(struct iov_iter *iterator, struct page ***pages, size_t maximum_size,
                                unsigned int maximum_pages, iov_iter_extraction_t flags, size_t *offset)
 {

@@ -25,6 +25,8 @@ struct bus_private {
 /* The driver core's private halves (drivers/base/base.h); upstream headers leave them opaque. */
 struct device_private {
     struct list_head bus_entry;
+    struct list_head children;      /* child_entry of every added child, for device_find_child */
+    struct list_head child_entry;
     struct device   *device;
     void            *node;        /* its /dev node and sysfs entry (linux_compatibility_device_node_create) */
 };
@@ -38,6 +40,8 @@ struct devres_node {
     struct list_head entry;
     void           (*action)(void *data);
     void            *action_data;
+    dr_release_t     release;   /* set for devres_alloc'd resources */
+    void            *group;     /* set for a devres_open_group marker: the group's id */
     unsigned long long data[];
 };
 
@@ -181,15 +185,35 @@ static void device_node_remove(struct device *dev)
     dev->p->node = NULL;
 }
 
-int device_add(struct device *dev)
+static struct device_private *device_private_get(struct device *dev)
 {
     if (!dev->p) {
         dev->p = kzalloc(sizeof(*dev->p), GFP_KERNEL);
         if (!dev->p)
-            return -ENOMEM;
+            return NULL;
         dev->p->device = dev;
         INIT_LIST_HEAD(&dev->p->bus_entry);
+        INIT_LIST_HEAD(&dev->p->children);
+        INIT_LIST_HEAD(&dev->p->child_entry);
     }
+    return dev->p;
+}
+
+static int device_child_link(struct device *dev, struct device *parent)
+{
+    list_del_init(&dev->p->child_entry);
+    if (!parent)
+        return 0;
+    if (!device_private_get(parent))
+        return -ENOMEM;
+    list_add_tail(&dev->p->child_entry, &parent->p->children);
+    return 0;
+}
+
+int device_add(struct device *dev)
+{
+    if (!device_private_get(dev))
+        return -ENOMEM;
     if (dev->init_name) {
         int error = dev_set_name(dev, "%s", dev->init_name);
         if (error)
@@ -200,6 +224,10 @@ int device_add(struct device *dev)
         dev_set_name(dev, "%s%u", dev->bus->dev_name, dev->id);
     if (!dev->kobj.name)
         return -EINVAL;
+    int error = device_child_link(dev, dev->parent);
+    if (error)
+        return error;
+    dev->kobj.state_in_sysfs = 1;   // device_is_registered: Bluetooth's hci_conn_del_sysfs then unlinks with device_del
     get_device(dev->parent);
     device_node_create(dev);
     struct bus_private *private = dev->bus ? bus_private_find(dev->bus) : NULL;
@@ -221,6 +249,8 @@ void device_del(struct device *dev)
     device_node_remove(dev);
     driver_detach(dev);
     list_del_init(&dev->p->bus_entry);
+    list_del_init(&dev->p->child_entry);
+    dev->kobj.state_in_sysfs = 0;
     put_device(dev->parent);
 }
 
@@ -288,6 +318,131 @@ void driver_unregister(struct device_driver *driver)
     list_del(&driver->p->bus_entry);
     kfree(driver->p);
     driver->p = NULL;
+}
+
+/* ── Iteration over a bus, re-parenting and the parts of sysfs the shim leaves out ─────────────────── */
+
+int bus_for_each_dev(const struct bus_type *bus, struct device *start, void *data, device_iter_t function)
+{
+    struct bus_private *private = bus_private_find(bus);
+    struct device_private *device, *next;
+    if (!private)
+        return -EINVAL;
+    bool started = !start;
+    list_for_each_entry_safe(device, next, &private->devices, bus_entry) {
+        if (started) {
+            int result = function(device->device, data);
+            if (result)
+                return result;
+        }
+        started = started || device->device == start;
+    }
+    return 0;
+}
+
+int bus_for_each_drv(const struct bus_type *bus, struct device_driver *start, void *data,
+                     int (*function)(struct device_driver *driver, void *data))
+{
+    struct bus_private *private = bus_private_find(bus);
+    struct driver_private *driver, *next;
+    if (!private)
+        return -EINVAL;
+    bool started = !start;
+    list_for_each_entry_safe(driver, next, &private->drivers, bus_entry) {
+        if (started) {
+            int result = function(driver->driver, data);
+            if (result)
+                return result;
+        }
+        started = started || driver->driver == start;
+    }
+    return 0;
+}
+
+int bus_rescan_devices(const struct bus_type *bus)
+{
+    struct bus_private *private = bus_private_find(bus);
+    struct device_private *device;
+    if (!private)
+        return -EINVAL;
+    list_for_each_entry(device, &private->devices, bus_entry)
+        if (!device->device->driver)
+            device_attach_first_driver(private, device->device);
+    return 0;
+}
+
+int driver_attach(const struct device_driver *driver)
+{
+    struct bus_private *private = bus_private_find(driver->bus);
+    struct device_private *device;
+    if (!private)
+        return -EINVAL;
+    list_for_each_entry(device, &private->devices, bus_entry)
+        linux_compatibility_driver_attach(device->device, (struct device_driver *)driver);
+    return 0;
+}
+
+int device_match_any(struct device *dev, const void *unused)
+{
+    (void)dev;
+    (void)unused;
+    return 1;
+}
+
+struct device *device_find_child(struct device *parent, const void *data, device_match_t match)
+{
+    struct device_private *child;
+    if (!parent->p)
+        return NULL;
+    list_for_each_entry(child, &parent->p->children, child_entry)
+        if (match(child->device, data))
+            return get_device(child->device);
+    return NULL;
+}
+
+int device_move(struct device *dev, struct device *new_parent, enum dpm_order order)
+{
+    (void)order;
+    if (dev->p && !list_empty(&dev->p->child_entry)) {
+        int error = device_child_link(dev, new_parent);
+        if (error)
+            return error;
+    }
+    get_device(new_parent);
+    put_device(dev->parent);
+    dev->parent = new_parent;
+    return 0;
+}
+
+int device_create_file(struct device *dev, const struct device_attribute *attribute)
+{
+    (void)dev;
+    (void)attribute;
+    return 0;   // the shim has no sysfs; /sys is built from OcarinaOs's own driver model
+}
+
+void device_remove_file(struct device *dev, const struct device_attribute *attribute)
+{
+    (void)dev;
+    (void)attribute;
+}
+
+char *kobject_get_path(const struct kobject *kobject, gfp_t flags)
+{
+    size_t length = 1;
+    for (const struct kobject *step = kobject; step; step = step->parent)
+        length += strlen(kobject_name(step)) + 1;
+    char *path = kmalloc(length, flags);
+    if (!path)
+        return NULL;
+    path[--length] = '\0';
+    for (const struct kobject *step = kobject; step; step = step->parent) {
+        size_t name_length = strlen(kobject_name(step));
+        length -= name_length;
+        memcpy(path + length, kobject_name(step), name_length);
+        path[--length] = '/';
+    }
+    return path;
 }
 
 int device_rename(struct device *dev, const char *new_name)
@@ -420,11 +575,6 @@ void platform_device_unregister(struct platform_device *platform)
         device_unregister(&platform->dev);
 }
 
-struct fwnode_handle *__dev_fwnode(struct device *dev)
-{
-    return dev->fwnode;
-}
-
 /* Component masters (an aggregate driver waiting for its parts) do not exist here, so a component only waits. */
 int component_add(struct device *dev, const struct component_ops *operations)
 {
@@ -469,16 +619,51 @@ void faux_device_destroy(struct faux_device *faux)
         device_unregister(&faux->dev);
 }
 
-static struct devres_node *devres_node_create(struct device *dev, size_t size, gfp_t flags)
+static struct devres_node *devres_node_allocate(size_t size, gfp_t flags)
 {
     struct devres_node *node = kmalloc(sizeof(*node) + size, flags);
-    unsigned long irq_flags;
     if (!node)
         return NULL;
-    node->action = NULL;
-    node->action_data = NULL;
+    memset(node, 0, sizeof(*node));
+    INIT_LIST_HEAD(&node->entry);
+    return node;
+}
+
+static void devres_node_add(struct device *dev, struct devres_node *node)
+{
+    unsigned long irq_flags;
     spin_lock_irqsave(&dev->devres_lock, irq_flags);
     list_add(&node->entry, &dev->devres_head);
+    spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+}
+
+static struct devres_node *devres_node_create(struct device *dev, size_t size, gfp_t flags)
+{
+    struct devres_node *node = devres_node_allocate(size, flags);
+    if (node)
+        devres_node_add(dev, node);
+    return node;
+}
+
+static void devres_node_release(struct device *dev, struct devres_node *node)
+{
+    if (node->action)
+        node->action(node->action_data);
+    if (node->release)
+        node->release(dev, node->data);
+    kfree(node);
+}
+
+/* Removes the newest node, or NULL when the list is empty or 'stop' is the newest. */
+static struct devres_node *devres_node_pop(struct device *dev, const struct devres_node *stop)
+{
+    unsigned long irq_flags;
+    spin_lock_irqsave(&dev->devres_lock, irq_flags);
+    struct devres_node *node = list_first_entry_or_null(&dev->devres_head, struct devres_node, entry);
+    if (node == stop)
+        node = NULL;
+    if (node)
+        list_del(&node->entry);
     spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
     return node;
 }
@@ -548,19 +733,96 @@ void devm_release_action(struct device *dev, void (*action)(void *data), void *d
 
 static void devres_release_all(struct device *dev)
 {
+    struct devres_node *node;
+    while ((node = devres_node_pop(dev, NULL)))
+        devres_node_release(dev, node);
+}
+
+/* ── Generic devres resources and groups (input core, hid-core) ───────────────────────────────────── */
+
+static struct devres_node *devres_node_of(void *resource)
+{
+    return (struct devres_node *)((char *)resource - offsetof(struct devres_node, data));
+}
+
+void *__devres_alloc_node(dr_release_t release, size_t size, gfp_t flags, int node_id, const char *name)
+{
+    (void)node_id;
+    (void)name;
+    struct devres_node *node = devres_node_allocate(size, flags);
+    if (!node)
+        return NULL;
+    node->release = release;
+    return node->data;
+}
+
+void devres_free(void *resource)
+{
+    if (resource)
+        kfree(devres_node_of(resource));
+}
+
+void devres_add(struct device *dev, void *resource)
+{
+    devres_node_add(dev, devres_node_of(resource));
+}
+
+int devres_destroy(struct device *dev, dr_release_t release, dr_match_t match, void *match_data)
+{
+    struct devres_node *node;
     unsigned long irq_flags;
-    for (;;) {
-        spin_lock_irqsave(&dev->devres_lock, irq_flags);
-        struct devres_node *node = list_first_entry_or_null(&dev->devres_head, struct devres_node, entry);
-        if (node)
+    spin_lock_irqsave(&dev->devres_lock, irq_flags);
+    list_for_each_entry(node, &dev->devres_head, entry) {
+        if (node->release == release && (!match || match(dev, node->data, match_data))) {
             list_del(&node->entry);
-        spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
-        if (!node)
-            return;
-        if (node->action)
-            node->action(node->action_data);
-        kfree(node);
+            spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+            kfree(node);
+            return 0;
+        }
     }
+    spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+    return -ENOENT;
+}
+
+void *devres_open_group(struct device *dev, void *id, gfp_t flags)
+{
+    struct devres_node *marker = devres_node_allocate(0, flags);
+    if (!marker)
+        return NULL;
+    marker->group = id ? id : marker;
+    devres_node_add(dev, marker);
+    return marker->group;
+}
+
+/* A NULL id names the newest open group, as in Linux. */
+static struct devres_node *devres_group_find(struct device *dev, void *id)
+{
+    struct devres_node *node;
+    unsigned long irq_flags;
+    spin_lock_irqsave(&dev->devres_lock, irq_flags);
+    list_for_each_entry(node, &dev->devres_head, entry) {
+        if (node->group && (!id || node->group == id)) {
+            spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+            return node;
+        }
+    }
+    spin_unlock_irqrestore(&dev->devres_lock, irq_flags);
+    return NULL;
+}
+
+int devres_release_group(struct device *dev, void *id)
+{
+    struct devres_node *marker = devres_group_find(dev, id);
+    if (WARN_ON(!marker))
+        return -ENOENT;
+    int released = 0;
+    struct devres_node *node;
+    while ((node = devres_node_pop(dev, marker))) {
+        devres_node_release(dev, node);
+        released++;
+    }
+    kfree(devres_node_pop(dev, NULL));
+    return released;
 }
 
 char *devm_kasprintf(struct device *dev, gfp_t flags, const char *format, ...)

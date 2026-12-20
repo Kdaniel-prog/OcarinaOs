@@ -125,7 +125,7 @@ static int parse_assignment(const char *name, const char *value) {
     else if (text_equal(name, "init")) boot_parameters.init_path = init_path_copy(value);
     else if (text_equal(name, "root")) report_root_device(value);
     else if (text_equal(name, "ocarina.drm")) boot_parameters.linux_graphics = text_equal(value, "linux");
-    else if (!text_equal(name, "ocarina.self_test") && !text_starts_with(name, RAMOOPS_PREFIX)) return 0;
+    else if (!text_equal(name, "ocarina.self_test") && !text_equal(name, "libata.force") && !text_starts_with(name, RAMOOPS_PREFIX)) return 0;
     return 1;
 }
 

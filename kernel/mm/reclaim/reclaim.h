@@ -33,8 +33,8 @@ void     reclaim_set_scanner(void (*scanner)(reclaim_scan_t *scan));
 uint64_t reclaim_group(void *group, uint64_t target);
 /* Every user and page-cache page comes from here: wakes the reclaim thread below low, reclaims itself below min. */
 void    *page_allocate_reclaiming(memory_tag_t tag);
-/* For page faults without the kernel lock: no reclaim and no sleep; NULL when memory is low or the cgroup is full,
-   then the caller takes the kernel lock and uses page_allocate_reclaiming. */
+/* For page faults that must not sleep (interrupts off): no reclaim; NULL when memory is low or the cgroup is full,
+   then a fault that may sleep uses page_allocate_reclaiming. */
 void    *page_allocate_without_waiting(memory_tag_t tag);
 /* Free memory is below the low watermark: optional allocations (readahead) wait. */
 int      reclaim_memory_low(void);

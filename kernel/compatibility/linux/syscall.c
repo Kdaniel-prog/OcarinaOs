@@ -41,6 +41,7 @@ static const uint16_t lock_free_syscalls[] = {
     23,  /* select */
     24,  /* sched_yield */
     25,  /* mremap */
+    26,  /* msync */
     28,  /* madvise */
     32,  /* dup */
     33,  /* dup2 */
@@ -119,6 +120,10 @@ static const uint16_t lock_free_syscalls[] = {
     138, /* fstatfs */
     140, /* getpriority */
     141, /* setpriority */
+    149, /* mlock */
+    150, /* munlock */
+    151, /* mlockall */
+    152, /* munlockall */
     157, /* prctl */
     158, /* arch_prctl */
     159, /* adjtimex */
@@ -194,6 +199,7 @@ static const uint16_t lock_free_syscalls[] = {
     316, /* renameat2 */
     318, /* getrandom */
     319, /* memfd_create */
+    325, /* mlock2 */
     326, /* copy_file_range */
     332, /* statx */
     400, /* shm_create */

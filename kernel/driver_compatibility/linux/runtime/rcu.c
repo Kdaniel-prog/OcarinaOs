@@ -65,6 +65,18 @@ void linux_compatibility_rcu_callbacks_run(void)
 /* Sleepable RCU (CONFIG_TINY_SRCU layout): readers may sleep, so a grace period waits for the reader count of the old index. */
 static DEFINE_MUTEX(srcu_grace_period_lock);
 
+int init_srcu_struct(struct srcu_struct *srcu)
+{
+    *srcu = (struct srcu_struct){};
+    init_swait_queue_head(&srcu->srcu_wq);
+    return 0;
+}
+
+void cleanup_srcu_struct(struct srcu_struct *srcu)
+{
+    WARN_ON(srcu->srcu_lock_nesting[0] || srcu->srcu_lock_nesting[1]);
+}
+
 void __srcu_read_unlock(struct srcu_struct *srcu, int index)
 {
     short nesting = READ_ONCE(srcu->srcu_lock_nesting[index]) - 1;

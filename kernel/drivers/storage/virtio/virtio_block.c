@@ -73,7 +73,7 @@ typedef struct {
 } virtio_block_discard_segment_t;
 
 /* Makes the chain starting at descriptor 0 available and sleeps until the used-ring interrupt; 0 when the device reports success. */
-static int virtio_block_submit(virtio_block_device_t *device, volatile uint8_t *status) {
+static int virtio_block_execute(virtio_block_device_t *device, volatile uint8_t *status) {
     virtqueue_t *queue = &device->queue;
     virtio_transport_queue_make_available(queue, 0);
     virtio_transport_queue_notify(queue);
@@ -85,9 +85,8 @@ static int virtio_block_submit(virtio_block_device_t *device, volatile uint8_t *
 }
 
 /* Queues a three-descriptor request (header, data, status) and sleeps until the used-ring interrupt. */
-static int virtio_block_request(block_device_t *block_device, uint64_t first_sector, uint32_t sector_count,
+static int virtio_block_request(virtio_block_device_t *device, uint64_t first_sector, uint32_t sector_count,
                                 uint64_t buffer_physical_address, uint32_t request_type) {
-    virtio_block_device_t *device = (virtio_block_device_t *)block_device->driver_data;
     virtqueue_t *queue = &device->queue;
     uint8_t *request_bytes = (uint8_t *)device->request_page.virtual_address;
     virtio_block_request_header_t *header = (virtio_block_request_header_t *)request_bytes;
@@ -105,24 +104,11 @@ static int virtio_block_request(block_device_t *block_device, uint64_t first_sec
     if (sector_count)
         virtio_block_set_descriptor(&queue->descriptors[1], buffer_physical_address, sector_count * VIRTIO_BLOCK_SECTOR_SIZE, data_flags, 2);
     virtio_block_set_descriptor(&queue->descriptors[status_index], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
-    return virtio_block_submit(device, status);
-}
-
-static int virtio_block_read(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    return virtio_block_request(device, first_sector, sector_count, buffer_physical_address, VIRTIO_BLOCK_REQUEST_IN);
-}
-
-static int virtio_block_write(block_device_t *device, uint64_t first_sector, uint32_t sector_count, uint64_t buffer_physical_address) {
-    return virtio_block_request(device, first_sector, sector_count, buffer_physical_address, VIRTIO_BLOCK_REQUEST_OUT);
-}
-
-static int virtio_block_flush(block_device_t *device) {
-    return virtio_block_request(device, 0, 0, 0, VIRTIO_BLOCK_REQUEST_FLUSH);
+    return virtio_block_execute(device, status);
 }
 
 /* One discard segment: header, the segment (device-readable), status. */
-static int virtio_block_discard(block_device_t *block_device, uint64_t first_sector, uint64_t sector_count) {
-    virtio_block_device_t *device = (virtio_block_device_t *)block_device->driver_data;
+static int virtio_block_discard(virtio_block_device_t *device, uint64_t first_sector, uint64_t sector_count) {
     virtqueue_t *queue = &device->queue;
     uint8_t *request_bytes = (uint8_t *)device->request_page.virtual_address;
     virtio_block_request_header_t *header = (virtio_block_request_header_t *)request_bytes;
@@ -136,7 +122,29 @@ static int virtio_block_discard(block_device_t *block_device, uint64_t first_sec
     virtio_block_set_descriptor(&queue->descriptors[0], request_physical, sizeof(*header), VIRTQUEUE_DESCRIPTOR_NEXT, 1);
     virtio_block_set_descriptor(&queue->descriptors[1], request_physical + VIRTIO_DISCARD_SEGMENT_OFFSET, sizeof(*segment), VIRTQUEUE_DESCRIPTOR_NEXT, 2);
     virtio_block_set_descriptor(&queue->descriptors[2], request_physical + VIRTIO_REQUEST_STATUS_OFFSET, 1, VIRTQUEUE_DESCRIPTOR_WRITE, 0);
-    return virtio_block_submit(device, status);
+    return virtio_block_execute(device, status);
+}
+
+/* Synchronous: one request at a time on the 16-entry queue, complete when this returns. */
+static void virtio_block_submit(block_device_t *block_device, block_request_t *request) {
+    virtio_block_device_t *device = block_device->driver_data;
+    uint32_t sector_count = (uint32_t)request->sector_count;
+    int result = -1;
+    switch (request->operation) {
+    case BLOCK_OPERATION_READ:
+        result = virtio_block_request(device, request->first_sector, sector_count, request->buffer_physical_address, VIRTIO_BLOCK_REQUEST_IN);
+        break;
+    case BLOCK_OPERATION_WRITE:
+        result = virtio_block_request(device, request->first_sector, sector_count, request->buffer_physical_address, VIRTIO_BLOCK_REQUEST_OUT);
+        break;
+    case BLOCK_OPERATION_FLUSH:
+        result = virtio_block_request(device, 0, 0, 0, VIRTIO_BLOCK_REQUEST_FLUSH);
+        break;
+    case BLOCK_OPERATION_DISCARD:
+        result = virtio_block_discard(device, request->first_sector, request->sector_count);
+        break;
+    }
+    block_request_complete(request, result);
 }
 
 static int virtio_block_setup(const pci_device_t *pci_device, virtio_block_device_t *device, int64_t *features) {
@@ -171,10 +179,10 @@ static int virtio_block_initialize_device(device_t *virtio_device, const pci_dev
         .driver_name = "virtio-blk",
         .sector_size = VIRTIO_BLOCK_SECTOR_SIZE,
         .sector_count = capacity[0] | ((uint64_t)capacity[1] << 32),
-        .read = virtio_block_read,
-        .write = (features & VIRTIO_BLOCK_FEATURE_READ_ONLY) ? NULL : virtio_block_write,
-        .flush = (features & VIRTIO_BLOCK_FEATURE_FLUSH) ? virtio_block_flush : NULL,
-        .discard = (features & VIRTIO_BLOCK_FEATURE_DISCARD) && !(features & VIRTIO_BLOCK_FEATURE_READ_ONLY) ? virtio_block_discard : NULL,
+        .submit = virtio_block_submit,
+        .read_only = (features & VIRTIO_BLOCK_FEATURE_READ_ONLY) != 0,
+        .volatile_write_cache = (features & VIRTIO_BLOCK_FEATURE_FLUSH) != 0,
+        .discard_supported = (features & VIRTIO_BLOCK_FEATURE_DISCARD) != 0,
         .maximum_discard_sectors = *(volatile uint32_t *)(device->transport.device_configuration + VIRTIO_CONFIG_MAXIMUM_DISCARD_SECTORS),
         .driver_data = device,
     };

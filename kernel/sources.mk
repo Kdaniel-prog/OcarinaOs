@@ -67,7 +67,6 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/hal/platform/time/pit.c \
             kernel/hal/cpu/gdt.c \
             kernel/drivers/wifi/wifi.c \
-            kernel/drivers/bluetooth/bluetooth.c \
             kernel/drivers/network/network_driver.c \
             kernel/drivers/audio/alsa/sound_card.c \
             kernel/drivers/audio/alsa/sound_format.c \
@@ -82,10 +81,12 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/drivers/camera/uvc/uvc_format.c kernel/drivers/camera/uvc/uvc_stream.c \
             kernel/drivers/camera/video4linux/video_device.c kernel/drivers/camera/video4linux/video_queue.c \
             kernel/drivers/storage/ata/ata.c \
-            kernel/drivers/storage/ahci/ahci.c \
+            kernel/drivers/storage/ahci/ahci.c kernel/drivers/storage/ahci/ahci_command.c kernel/drivers/storage/ahci/ahci_error.c \
+            kernel/drivers/storage/ahci/ahci_hotplug.c kernel/drivers/storage/ahci/ahci_sysfs.c \
             kernel/drivers/storage/nvme/nvme.c \
             kernel/drivers/storage/virtio/virtio_block.c \
             kernel/block/block.c \
+            kernel/block/queue/request_queue.c \
             kernel/block/partition.c \
             kernel/block/block_sysfs.c \
             kernel/lib/checksum/crc32.c \
@@ -160,6 +161,7 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/compatibility/linux/network/socket_family.c \
             kernel/compatibility/linux/network/inet/inet_socket.c \
             kernel/compatibility/linux/network/netlink/netlink_socket.c kernel/compatibility/linux/network/netlink/rtnetlink_ipv6.c kernel/compatibility/linux/network/netlink/generic_netlink.c kernel/compatibility/linux/network/netlink/firewall_netlink.c kernel/compatibility/linux/network/packet/packet_socket.c \
+            kernel/compatibility/linux/network/driver_socket/driver_socket.c \
             kernel/compatibility/linux/network/inet/tcp_socket.c \
             kernel/compatibility/linux/network/network_ioctl.c \
             kernel/compatibility/linux/system/system_syscalls.c \
@@ -185,7 +187,8 @@ C_SRCS  := kernel/core/main.c kernel/core/kernel_services.c kernel/core/panic/st
             kernel/vfs/pseudo_filesystems/sysfs/sysfs.c \
             kernel/vfs/mount/disk_mount.c \
             kernel/vfs/mount/root_mount.c \
-            kernel/vfs/block_device_files.c \
+            kernel/vfs/block_device/block_device_files.c \
+            kernel/vfs/block_device/block_passthrough.c \
             kernel/vfs/disk_filesystems/ext4/ext2.c \
             kernel/vfs/disk_filesystems/fat/fat.c \
             kernel/vfs/disk_filesystems/exfat/exfat.c \
@@ -258,7 +261,7 @@ ASM_SRCS := kernel/sched/context_switch.asm \
 LINUX_COMPATIBILITY_DIRECTORY := kernel/driver_compatibility/linux
 LINUX_COMPATIBILITY_LIBRARY   := $(LINUX_COMPATIBILITY_DIRECTORY)/linux_compatibility.a
 # The default kernel links only the bridge's archive; nothing pulls it in until the opt-in build adds the shim.
-LINUX_COMPATIBILITY_OBJECTS := $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge.o $(LINUX_COMPATIBILITY_DIRECTORY)/kernel_bridge_files.o
+LINUX_COMPATIBILITY_OBJECTS := $(addprefix $(LINUX_COMPATIBILITY_DIRECTORY)/, kernel_bridge.o kernel_bridge_files.o device_bridge.o)
 
 # Linux code needs GNU C and Linux's own code-generation flags (the rest is in upstream/upstream.mk).
 LINUX_COMPATIBILITY_BASE_CFLAGS := -std=gnu11 -O2 -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \

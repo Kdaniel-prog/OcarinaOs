@@ -80,14 +80,14 @@ vnode_t *procfs_create_file(const char *directory, const char *name, vnode_ops_t
     return NULL;
 }
 
-uint64_t system_timer_nanoseconds(void) { return 0; }
-
+/* No driver model on the host: block devices get no /sys entries and no references beyond their own. */
+void device_retain(device_t *device) { (void)device; }
+void device_release(device_t *device) { (void)device; }
 void block_device_model_add(block_device_t *device) { (void)device; }
-
 void block_device_model_remove(block_device_t *device) { (void)device; }
 
-void device_retain(device_t *device) { (void)device; }
-
-void device_release(device_t *device) { (void)device; }
+/* One CPU and a clock that stands still: the memory disk completes every request before its submit returns. */
+uint32_t sched_current_cpu(void) { return 0; }
+uint64_t system_timer_nanoseconds(void) { return 0; }
 
 void procfs_remove(const char *directory, const char *name) { (void)directory; (void)name; }

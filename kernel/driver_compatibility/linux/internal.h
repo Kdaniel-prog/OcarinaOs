@@ -10,6 +10,7 @@ struct pci_dev;
 void linux_compatibility_memory_initialize(void);
 void linux_compatibility_processor_initialize(void);
 struct task_struct *linux_compatibility_task_start(void (*entry)(void *argument), void *argument, const char *name);
+void                linux_compatibility_task_exit(void) __attribute__((noreturn));
 void linux_compatibility_task_main(void *argument);
 /* Sets "current" to the calling thread's task; call on every entry into Linux code and after bridge calls that sleep. */
 struct task_struct *linux_compatibility_current_refresh(void);
@@ -53,5 +54,3 @@ bool linux_compatibility_driver_attach(struct device *device, struct device_driv
 /* A fresh inode with its page cache (address_space), one reference. */
 struct inode *linux_compatibility_inode_create(struct super_block *super);
 /* A bridge read's kernel buffer: copy_to_user writes it directly while it is set (NULL clears it). */
-void linux_compatibility_kernel_buffer_set(void *buffer, unsigned long length);
-bool linux_compatibility_kernel_buffer_contains(const void *address, unsigned long length);

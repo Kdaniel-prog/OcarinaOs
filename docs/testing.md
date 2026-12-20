@@ -19,7 +19,7 @@ editing a header rebuilds every kernel, shim and userspace object that includes 
 ## Where the tests live
 `tools/test/smoke_test.sh` runs everything. The programs and scripts it uses are grouped by topic: `common/` (shared
 headers), `services/`, `acpi/`, `linux_abi/`, `graphics/`, `hardware/`, `storage/`, `memory/`, `system/` (scheduler,
-crash, install) and `wine/`. Test C files include shared headers by their path from `tools/test/` (`-Itools/test`).
+crash, install), `bluetooth/` and `wine/`. Test C files include shared headers by their path from `tools/test/` (`-Itools/test`).
 
 ## What it checks
 | Step | Check | Proves |
@@ -68,6 +68,11 @@ crash, install) and `wine/`. Test C files include shared headers by their path f
 | 30. System sleep (QEMU `q35`, protected CPU, 4 CPUs, 1 GiB, `-global ICH9-LPC.disable_s3=0`, QMP socket: virtio-blk, AHCI, NVMe and USB disks, virtio-net and e1000e, USB keyboard, HDA and virtio-snd, standard VGA) | `OCARINA-SLEEP-{BASELINE,S3-RTC,S3-RTC-AGAIN,TIMER,S3-QMP,USB-HOTPLUG,S2IDLE-RTC,S2IDLE-KEY,S2IDLE-BUTTON}-OK`, `OCARINA-SYSTEM-SLEEP-OK`, three `[sleep] resumed from S3` and three from s2idle, no resume failure, no exception; on the host every disk image holds the last marker and the QMP screenshot is not one flat colour | `tools/test/hardware/system_sleep.sh` builds `sleep.iso` with the guest script `system_sleep_guest.sh` as a service and drives the wake-ups over QMP (`system_wakeup` with a USB disk added while suspended, `input-send-event`, `system_powerdown`) ([drivers/sleep.md](drivers/sleep.md#tests)) |
 | 31. USB audio (QEMU `q35`, 512 MiB, `ocarina-test.iso`, QMP socket; boot 1: `qemu-xhci` with `usb-audio,multi=on` and a WAV audio backend; boot 2: two `usb-redir` ports fed by `tools/test/hardware/usb/usb_redirect_device.py`, a UAC2 headset and a UAC1 microphone, on the distribution's QEMU) | every `OCARINA-USB-AUDIO-*-OK` line of `usb_audio_test.c` (including `UAC1-RACE`: capture while three threads call `STATUS`, poll and the volume controls), `[ALSA] card 0 disconnected` and `freed`, the guest's 1 kHz tone in the host's WAV file, every `USB-REDIRECT-*` line of the device side (feedback-following packet sizes, an unbroken sample ramp, rates and volumes that reached the device), no exception; boot 2 is SKIP without a QEMU that has usb-redir | `tools/test/hardware/usb/usb_audio.sh`; each boot unplugs the devices with QMP `device_del` while they stream ([drivers/audio.md](drivers/audio.md#usb-audio-usb-ticket-h05)) |
 | 32. USB webcams (QEMU `q35`, 512 MiB, `ocarina-test.iso`, QMP socket, `qemu-xhci` with three `usb-redir` ports fed by `tools/test/hardware/usb/usb_redirect_device.py`: an isochronous, a bulk and a malformed UVC camera, on the distribution's QEMU) | every `OCARINA-V4L2-*-OK` line of `v4l2_test.c` (capabilities, formats, probe negotiation, controls, YUYV and MJPEG frames checked byte by byte through `mmap`, `poll` and `epoll`, `EXPBUF`, queue owner, `RACE`: streaming while three threads set controls, `QUERYBUF`, `mmap` and poll the same file, unplug while streaming), the `[V4L2]` node and disconnect lines, the device side's commits, control writes and frame counts, no exception; SKIP without a QEMU that has usb-redir | `tools/test/hardware/usb/webcam.sh` ([drivers/camera.md](drivers/camera.md#proof-make-test-step-32)) |
+| 33. Block queues (QEMU `q35`, protected CPU, 4 CPUs, 1 GiB, `ocarina-block-test.iso` with `libata.force=4:noncq`: ext4 boot disk on AHCI port 0, a 64 MiB SATA disk on port 1 behind a QEMU throttle and `blkdebug`, a non-NCQ SATA disk on port 3, an NVMe disk) | see [Block queues (steps 30-33)](#block-queues-steps-30-33) | `tools/test/storage/block_queue_test.sh`; disks from `tools/test/storage/make_block_disks.sh`, guest and host checker `tools/test/storage/block_queue_test.c` |
+| 34. Block power cut (same machine: NCQ SATA and NVMe disks) | every record a commit sector names has its data on the image after QEMU is killed with SIGKILL | `tools/test/storage/block_power_cut_test.sh` |
+| 35. SATA hot-plug (2 CPUs, 512 MiB: an ext4 partition on AHCI port 1) | `OCARINA-HOTPLUG-*-OK`; the PhyRdy/COMINIT interrupt path is listed as a hardware check | `tools/test/storage/sata_hotplug_test.sh`, guest `sata_hotplug_test.c` |
+| 36. Disk health (2 CPUs, 512 MiB, QMP socket: an AHCI disk and an NVMe disk) | `OCARINA-HEALTH-*-OK` | `tools/test/storage/disk_health_test.sh`, guest `disk_health_test.c` |
+| 37. Bluetooth (QEMU `q35`, protected CPU, 2 CPUs, 1 GiB, Linux-compat ISO, ext4 disk with BlueZ 5.72's `btvirt` from Ubuntu and `bluetooth_guest_test`; skipped without `make linux-compatibility-fetch`) | `OCARINA-BT-{VHCI,CONTROLLERS,POWER,DISCOVERY,PAIR-REJECTED,PAIR,L2CAP,RFCOMM,RACE,RECONNECT,UNPAIR,HID-DEVICE,HID-KEY,HID-RELEASE,HID-MOUSE}-OK`, SCO connect and audio (SKIP while BlueZ's emulator reports no SCO buffers), a SKIP for BlueZ's own testers (need AF_UNIX `SOCK_SEQPACKET`), no exception; one PHYSICAL HARDWARE REQUIRED line for a real USB adapter | `btvirt` makes two controllers on `/dev/vhci`; the guest program is the mgmt agent that confirms or rejects pairing, then sends L2CAP, RFCOMM and HIDP data between them ([drivers/bluetooth.md](drivers/bluetooth.md#tests)). `tools/test/bluetooth/bluetooth_test.sh` builds the disk (packages cached like step 6) and prints one line per check |
 
 ## Storage (step 28)
 - **H24, mounted disk removal:** the test opens `/dev/sdb` (the USB disk, 8:16) and a 4 MiB file on its ext4 volume
@@ -78,6 +83,33 @@ crash, install) and `wine/`. Test C files include shared headers by their path f
   disk must still read back as the host's pattern, and after the boot the host compares the image with its pristine
   copy. With the old fixed slots (before H24) the old mount read the new disk (`inode table outside the volume`) and the
   host found the image changed.
+
+## Block queues (steps 33-36)
+Steps 30 to 33 run one after another in one background job, each with its own disks (deleted afterwards).
+- **Step 30, H25/H26/H28:** 16 threads read 8 MiB of the host pattern from each disk alone, then 16 threads per disk
+  (48 on 4 CPUs, each pinned) read 32 MiB from the NCQ disk, the non-NCQ disk and the NVMe disk at once, then write
+  16 MiB, `fsync` and read it back; the guest prints each phase's throughput. QEMU throttles the NCQ disk to 4 MiB/s,
+  so its queue fills even on a loaded host. The serial log must show NCQ with 32 slots and the `libata.force` fallback, 16 NCQ commands in
+  flight, overlapping NVMe requests, out-of-order NCQ completion, four NVMe queue pairs each used and interrupted on
+  its own CPU, and every queue wrapping. `blkdebug` fails one read in the NCQ disk's error region once: error handling
+  must read log page 10h (QEMU has none, so a COMRESET follows) and every command of the queue must read the right
+  data afterwards. `queue_depth` must read 32 and 1, take 1 and 32 and refuse 33. Then on each disk
+  `queue/io_timeout` is set to 2 s and `io-timeout-fail` drops one command: the timeout must fire (well under the 30 s
+  default), the driver recover (NVMe: controller reset, queues rebuilt) and the data arrive. On the host,
+  `block_queue_test verify` checks every image: the guest's pattern in the written region, the host's elsewhere.
+- **Step 31, flush ordering:** two threads write 16 KiB records to the NCQ disk and the NVMe disk, each followed by
+  `fsync` and a commit sector naming it. Once both reached 1000 commits, QEMU is killed with SIGKILL; on the host every
+  record up to the last commit must hold its data.
+- **Step 32, H27:** the mounted ext4 partition of the SATA disk is opened raw and as a file, then
+  `/sys/block/sdb/device/delete` removes the disk; old handles must get EIO, `/sys/class/scsi_host/host1/scan` must
+  bring the disk back with new nodes (other inode numbers, the same device number) while the old descriptor still gets
+  EIO. QEMU cannot hot-plug `ide-hd` on AHCI, so the PhyRdy/COMINIT interrupt path is reported as a check that needs
+  physical hardware.
+- **Step 33, H29:** SG_IO INQUIRY and ATA PASS-THROUGH (16) IDENTIFY, SMART RETURN STATUS (status return descriptor),
+  READ DATA (checksum, QEMU's temperature attribute 190) and READ THRESHOLDS, `HDIO_DRIVE_CMD` SMART, refused SMART
+  ENABLE and SET FEATURES; on NVMe `NVME_IOCTL_ID`, Identify Controller, the health log (323 K, no warning), a refused
+  Set Features, then QMP sets `smart_critical_warning` and the log must show the temperature warning; SG_IO on NVMe
+  and `NVME_IOCTL_ID` on SATA must be `ENOTTY`.
 
 ## ACPI test tables
 QEMU has no P-states or thermal zones, so `tools/test/acpi/make_acpi_tables.sh` compiles `tools/test/acpi/acpi_test_tables.asl`

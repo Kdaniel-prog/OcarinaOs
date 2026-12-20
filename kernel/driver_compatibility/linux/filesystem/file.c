@@ -12,8 +12,11 @@
 #include <linux/dcache.h>
 #include <linux/pagemap.h>
 #include <linux/blk_types.h>
+#include <linux/uio.h>
 #include "driver_compatibility/linux/kernel_bridge.h"
 #include "driver_compatibility/linux/internal.h"
+#include "driver_compatibility/linux/device_bridge.h"
+#include "driver_compatibility/linux/system_call/user_access.h"
 
 #define CHARACTER_MAJOR_DYNAMIC_FIRST  254   /* fs/char_dev.c: dynamic majors 254..234, then 511..384 */
 #define CHARACTER_MAJOR_DYNAMIC_LAST   234
@@ -29,7 +32,7 @@ struct shim_mount {
 struct shim_file {
     struct file      file;
     struct list_head poll_hooks;
-    void            *descriptor_wrapper;   /* the kernel's object behind the file's descriptors, NULL before fd_install */
+    void            *poll_queue;   /* the poll queue of the file's descriptors (a linux_wait_queue_t), NULL before fd_install */
 };
 
 /* A Linux wait queue a poll registered on; its wakes reach the poll queue of the file's descriptors. */
@@ -216,6 +219,15 @@ static void pseudo_dentry_free(struct dentry *dentry)
     kfree(dentry);
 }
 
+/* After open too: misc_open replaces the operations. */
+static void file_access_modes_set(struct file *file)
+{
+    if (file->f_op->read || file->f_op->read_iter)
+        file->f_mode |= FMODE_CAN_READ;
+    if (file->f_op->write || file->f_op->write_iter)
+        file->f_mode |= FMODE_CAN_WRITE;
+}
+
 static struct file *file_create(const struct file_operations *operations, unsigned int flags)
 {
     struct shim_file *shim = kzalloc(sizeof(*shim), GFP_KERNEL);
@@ -228,11 +240,8 @@ static struct file *file_create(const struct file_operations *operations, unsign
     file_ref_init(&file->f_ref, 1);
     file->f_flags = flags;
     file->f_mode = OPEN_FMODE(flags) | FMODE_OPENED;
-    if (operations->read)
-        file->f_mode |= FMODE_CAN_READ;
-    if (operations->write)
-        file->f_mode |= FMODE_CAN_WRITE;
     file->f_op = operations;
+    file_access_modes_set(file);
     return file;
 }
 
@@ -378,6 +387,21 @@ int __register_chrdev(unsigned int major, unsigned int first_minor, unsigned int
     return major ? 0 : chosen;
 }
 
+/* The input core reserves its major here; its devices reach userspace through native evdev (input.c) instead. */
+int register_chrdev_region(dev_t first, unsigned int count, const char *name)
+{
+    (void)first;
+    (void)count;
+    (void)name;
+    return 0;
+}
+
+void unregister_chrdev_region(dev_t first, unsigned int count)
+{
+    (void)first;
+    (void)count;
+}
+
 void __unregister_chrdev(unsigned int major, unsigned int first_minor, unsigned int count, const char *name)
 {
     (void)first_minor;
@@ -407,6 +431,7 @@ static struct file *inode_file_open(struct inode *inode, const char *name, unsig
         fput(file);
         return ERR_PTR(error);
     }
+    file_access_modes_set(file);
     return file;
 }
 
@@ -474,8 +499,8 @@ static int poll_hook_wake(struct wait_queue_entry *wait, unsigned int mode, int 
     (void)mode;
     (void)sync;
     struct poll_hook *hook = container_of(wait, struct poll_hook, wait);
-    if (hook->file->descriptor_wrapper)
-        linux_compatibility_poll_wake(hook->file->descriptor_wrapper, key_to_poll(key));
+    if (hook->file->poll_queue)   // a wake without a key (wake_up_interruptible) may mean any event
+        linux_compatibility_poll_wake(hook->file->poll_queue, key ? key_to_poll(key) : ~0U);
     return 0;
 }
 
@@ -522,22 +547,50 @@ long linux_compatibility_file_ioctl(void *opaque, unsigned int request, unsigned
     return result;
 }
 
-/* The bridge reads into kernel memory, so copy_to_user may write this one buffer for the length of the call. */
-long linux_compatibility_file_read(void *opaque, void *buffer, unsigned long length, int nonblocking)
+/* The bridge passes kernel memory, so copy_*_user may touch this one buffer for the length of the call. */
+static long file_transfer(struct file *file, void *buffer, unsigned long length, bool write)
 {
-    struct file *file = opaque;
+    struct linux_compatibility_kernel_buffer range;
+    long result;
+    if (write ? file->f_op->write != NULL : file->f_op->read != NULL) {
+        linux_compatibility_kernel_buffer_enter(&range, buffer, length);
+        result = write ? file->f_op->write(file, (const char __user __force *)buffer, length, &file->f_pos)
+                       : file->f_op->read(file, (char __user __force *)buffer, length, &file->f_pos);
+        linux_compatibility_kernel_buffer_leave(&range);
+        return result;
+    }
+    ssize_t (*transfer_iter)(struct kiocb *control, struct iov_iter *iterator) = write ? file->f_op->write_iter
+                                                                                      : file->f_op->read_iter;
+    if (!transfer_iter)
+        return -EINVAL;
+    struct kvec vector = { buffer, length };
+    struct kiocb control = { .ki_filp = file, .ki_flags = iocb_flags(file), .ki_pos = file->f_pos };
+    struct iov_iter iterator;
+    iov_iter_kvec(&iterator, write ? ITER_SOURCE : ITER_DEST, &vector, 1, length);
+    result = transfer_iter(&control, &iterator);
+    file->f_pos = control.ki_pos;
+    return result;
+}
+
+static long file_call_transfer(struct file *file, void *buffer, unsigned long length, int nonblocking, bool write)
+{
     struct task_struct *task = linux_compatibility_call_enter();
     if (!task)
         return -ENOMEM;
-    long result = -EINVAL;
-    if (file->f_op->read) {
-        file->f_flags = nonblocking ? file->f_flags | O_NONBLOCK : file->f_flags & ~O_NONBLOCK;
-        linux_compatibility_kernel_buffer_set(buffer, length);
-        result = file->f_op->read(file, (char __user *)buffer, length, &file->f_pos);
-        linux_compatibility_kernel_buffer_set(NULL, 0);
-    }
+    file->f_flags = nonblocking ? file->f_flags | O_NONBLOCK : file->f_flags & ~O_NONBLOCK;
+    long result = file_transfer(file, buffer, length, write);
     linux_compatibility_call_leave(task);
     return result;
+}
+
+long linux_compatibility_file_read(void *file, void *buffer, unsigned long length, int nonblocking)
+{
+    return file_call_transfer(file, buffer, length, nonblocking, false);
+}
+
+long linux_compatibility_file_write(void *file, const void *buffer, unsigned long length, int nonblocking)
+{
+    return file_call_transfer(file, (void *)buffer, length, nonblocking, true);
 }
 
 void linux_compatibility_file_get(void *file)
@@ -554,7 +607,7 @@ void linux_compatibility_file_put(void *file)
     linux_compatibility_call_leave(task);
 }
 
-void **linux_compatibility_file_wrapper(void *file)
+void **linux_compatibility_file_poll_queue(void *file)
 {
-    return &shim_file_of(file)->descriptor_wrapper;
+    return &shim_file_of(file)->poll_queue;
 }

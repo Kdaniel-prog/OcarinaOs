@@ -3,6 +3,7 @@
 #include "vfs/cache/dentry.h"
 #include "mm/heap/heap.h"
 #include "socket.h"
+#include "compatibility/linux/network/driver_socket/driver_socket.h"
 #include "net/core/network_lock.h"
 #include "hal/platform/time/system_timer.h"
 #include "sched/kernel_lock.h"
@@ -431,7 +432,10 @@ static int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
     case AF_INET6: result = inet_socket_create(&(socket_request_t){ (int)domain, kind, (int)protocol, status }, &file); break;
     case AF_NETLINK: result = netlink_socket_create(kind, (int)protocol, status, &file); break;
     case AF_PACKET:  result = packet_socket_create(kind, (int)protocol, status, &file); break;
-    default:      return -EAFNOSUPPORT;
+    default:
+        if (!driver_socket_family_present((int)domain)) return -EAFNOSUPPORT;
+        result = driver_socket_create(&(socket_request_t){ (int)domain, kind, (int)protocol, status }, &file);
+        break;
     }
     if (result < 0) return result;
     return install_socket(file, type);
@@ -912,10 +916,11 @@ static int stream_destination_check(open_file_t *file, uint64_t name_length) {
     return ((unix_sock_t *)file->private_data)->state == SOCK_ST_CONNECTED ? -EISCONN : -EOPNOTSUPP;
 }
 
-/* Socket families copy the payload straight from the user iovecs; they take no control data yet. */
-static int64_t family_send(message_call_t *call, const socket_address_t *destination) {
+/* Socket families copy the payload straight from the user iovecs; control is the kernel copy of the ancillary data. */
+static int64_t family_send(message_call_t *call, const socket_address_t *destination, const uint8_t *control) {
     if (destination->length && network_denied(call->file)) return -EACCES;
-    socket_message_t message = { .vectors = call->cursor.vectors, .vector_count = call->cursor.count, .address = *destination };
+    socket_message_t message = { .vectors = call->cursor.vectors, .vector_count = call->cursor.count, .address = *destination,
+                                 .send_control = control, .send_control_length = control ? call->header.msg_controllen : 0 };
     return socket_family_send(call->file, &message, (int)call->flags);
 }
 
@@ -927,8 +932,9 @@ static int64_t send_message(message_call_t *call) {
     if (result == 0) result = control_import(&call->header, &control);
     if (result < 0) return result;
     if (is_family_socket(call->file)) {
+        result = family_send(call, &destination, control);
         kfree(control);
-        return family_send(call, &destination);
+        return result;
     }
     socket_rights_t rights = { .count = 0 };
     result = rights_collect(control, call->header.msg_controllen, &rights);

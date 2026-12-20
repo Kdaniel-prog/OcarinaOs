@@ -203,8 +203,11 @@ void linux_compatibility_delay_microseconds(unsigned long microseconds) {
     system_timer_delay_microseconds((uint32_t)microseconds);
 }
 
+/* Also moves jiffies on: a CPU busy in Linux code takes no tick interrupt, and the event thread compares both clocks. */
 unsigned long linux_compatibility_monotonic_nanoseconds(void) {
-    return system_timer_nanoseconds();
+    uint64_t now = system_timer_nanoseconds();
+    system_timer_update_ticks(now);
+    return now;
 }
 
 void linux_compatibility_random_bytes(void *buffer, unsigned long length) {
@@ -226,57 +229,44 @@ void linux_compatibility_task_main(void *task);
 
 /* Linux code runs on one CPU at a time under this lock, not the kernel lock (docs/drivers/linux-driver-compatibility.md, "Threads and the Linux lock"). */
 static sleep_lock_t linux_lock = SLEEP_LOCK_INITIALIZER;
-static thread_t    *linux_lock_owner;   /* read without the lock only to compare with the caller */
-static uint32_t     linux_lock_depth;
+static thread_t    *linux_lock_owner;   /* written only by the owner, so a thread reading itself here is exact */
 
-void linux_compatibility_lock(void) {
-    thread_t *self = sched_current();
-    if (__atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == self) {
-        linux_lock_depth++;
-        return;
-    }
+void linux_compatibility_lock_acquire(void) {
     sleep_lock_acquire(&linux_lock);
-    __atomic_store_n(&linux_lock_owner, self, __ATOMIC_RELAXED);
-    linux_lock_depth = 1;
+    __atomic_store_n(&linux_lock_owner, sched_current(), __ATOMIC_RELAXED);
 }
 
-int linux_compatibility_try_lock(void) {
-    thread_t *self = sched_current();
-    if (__atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == self) {
-        linux_lock_depth++;
-        return 1;
-    }
+int linux_compatibility_lock_try_acquire(void) {
     if (!sleep_lock_try_acquire(&linux_lock)) return 0;
-    __atomic_store_n(&linux_lock_owner, self, __ATOMIC_RELAXED);
-    linux_lock_depth = 1;
+    __atomic_store_n(&linux_lock_owner, sched_current(), __ATOMIC_RELAXED);
     return 1;
 }
 
-void linux_compatibility_unlock(void) {
-    if (--linux_lock_depth) return;
+void linux_compatibility_lock_release(void) {
     __atomic_store_n(&linux_lock_owner, (thread_t *)0, __ATOMIC_RELAXED);
     sleep_lock_release(&linux_lock);
 }
 
-/* Drops every level the caller holds, for a sleep; returns them for linux_lock_restore. */
-static uint32_t linux_lock_drop(void) {
-    if (__atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) != sched_current()) return 0;
-    uint32_t depth = linux_lock_depth;
-    linux_lock_depth = 1;
-    linux_compatibility_unlock();
-    return depth;
+int linux_compatibility_lock_held(void) { return __atomic_load_n(&linux_lock_owner, __ATOMIC_RELAXED) == sched_current(); }
+
+#pragma weak linux_compatibility_current_refresh
+void *linux_compatibility_current_refresh(void);
+
+/* Bridge calls that may sleep long or take the network lock drop the Linux lock, so other Linux code runs meanwhile. */
+static int linux_lock_drop(void) {
+    int held = linux_compatibility_lock_held();
+    if (held) linux_compatibility_lock_release();
+    return held;
 }
 
-static void linux_lock_restore(uint32_t depth) {
-    if (!depth) return;
-    linux_compatibility_lock();
-    linux_lock_depth = depth;
+static void linux_lock_retake(int held) {
+    if (!held) return;
+    linux_compatibility_lock_acquire();
+    linux_compatibility_current_refresh();   // another Linux thread may have run meanwhile
 }
 
 static void driver_thread_trampoline(void) {
-    linux_compatibility_lock();
     linux_compatibility_task_main(sched_current()->linux_compatibility_task);
-    linux_compatibility_unlock();
     thread_exit();   // the kernel services thread frees the thread and its process
 }
 
@@ -301,9 +291,7 @@ void linux_compatibility_thread_set_task(void *task) { sched_current()->linux_co
 
 /* Callers re-check their condition: the scheduler may return early, and a wake before the block is kept (docs/kernel/scheduler.md). */
 void linux_compatibility_thread_block(unsigned long long wake_time) {
-    uint32_t depth = linux_lock_drop();
     sched_block_current(wake_time);
-    linux_lock_restore(depth);
 }
 
 void linux_compatibility_thread_wake(void *thread) {
@@ -311,9 +299,7 @@ void linux_compatibility_thread_wake(void *thread) {
 }
 
 void linux_compatibility_thread_yield(void) {
-    uint32_t depth = linux_lock_drop();
     sched_yield();
-    linux_lock_restore(depth);
 }
 
 void linux_compatibility_thread_set_nice(void *thread, int nice) {
@@ -510,9 +496,9 @@ long linux_compatibility_firmware_size(const char *path) {
 int linux_compatibility_firmware_read(const char *path, void *buffer, unsigned long size) {
     vnode_t *file;
     if (vfs_lookup(path, &file) != 0) return 0;
-    uint32_t depth = linux_lock_drop();   // a disk read may sleep long; other Linux code runs meanwhile
+    int held = linux_lock_drop();   // a disk read may sleep long
     int64_t bytes_read = vfs_read(file, buffer, 0, size);
-    linux_lock_restore(depth);
+    linux_lock_retake(held);
     vnode_release(file);
     return bytes_read == (int64_t)size;
 }
@@ -525,7 +511,6 @@ int linux_compatibility_firmware_read(const char *path, void *buffer, unsigned l
 #pragma weak linux_compatibility_generic_dump_next
 #pragma weak linux_compatibility_generic_dump_finish
 #pragma weak linux_compatibility_netlink_released
-
 static int linux_network_send(network_interface_t *interface, const uint8_t *frame, uint16_t length) {
     return interface->driver_context ? linux_compatibility_network_transmit(interface->driver_context, frame, length) : -1;
 }
@@ -560,19 +545,29 @@ void *linux_compatibility_network_register(const unsigned char *mac_address, voi
         .driver_name = "linux", .name = name, .mac_address = mac_address,
         .operations = &linux_network_operations, .driver_context = netdev,
     };
+    int held = linux_lock_drop();
     network_interface_t *interface = network_interface_add(&description);
-    if (!interface) return (void *)0;
-    interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
-    network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
+    if (interface) {
+        interface->interrupt_driven = 1;   // frames and link changes are pushed, never polled
+        network_interface_set_administrative_up(interface, 0);   // down until dev_open, as a fresh Linux netdev
+    }
+    linux_lock_retake(held);
     return interface;
 }
 
 int linux_compatibility_network_index(const void *interface) { return ((const network_interface_t *)interface)->index; }
 
-int linux_compatibility_network_index_allocate(void) { return network_interface_allocate_index(); }
+int linux_compatibility_network_index_allocate(void) {
+    int held = linux_lock_drop();
+    int index = network_interface_allocate_index();
+    linux_lock_retake(held);
+    return index;
+}
 
 void linux_compatibility_network_set_administrative(void *interface, int up) {
+    int held = linux_lock_drop();
     network_interface_set_administrative_up(interface, up);
+    linux_lock_retake(held);
 }
 
 void linux_compatibility_network_link_changed(void) { network_request_service(); }
@@ -580,7 +575,9 @@ void linux_compatibility_network_link_changed(void) { network_request_service();
 void linux_compatibility_network_unregister(void *interface) {
     network_interface_t *network_interface = interface;
     network_interface->driver_context = (void *)0;   // the removal below must not call back into the dying netdev
+    int held = linux_lock_drop();
     network_interface_unregister(network_interface);
+    linux_lock_retake(held);
 }
 
 void linux_compatibility_network_receive(void *interface, const void *frame, unsigned int length) {

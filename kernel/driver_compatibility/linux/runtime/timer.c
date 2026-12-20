@@ -48,6 +48,13 @@ void timer_init_key(struct timer_list *timer, void (*callback)(struct timer_list
     timer->expires = 0;
 }
 
+/* The tree key: Linux compares jiffies by signed difference, so jiffies + MAX_SCHEDULE_TIMEOUT (L2CAP) must sort last, not first. */
+static ktime_t timer_key(unsigned long expires)
+{
+    long remaining = (long)(expires - jiffies);
+    return (ktime_t)(jiffies + clamp(remaining, 0L, LONG_MAX / 2));
+}
+
 int mod_timer(struct timer_list *timer, unsigned long expires)
 {
     int was_pending = timer_pending(timer);
@@ -62,7 +69,7 @@ int mod_timer(struct timer_list *timer, unsigned long expires)
         timerqueue_init(&node->node);
     timer->expires = expires;
     node->timer = timer;
-    node->node.expires = (ktime_t)expires;
+    node->node.expires = timer_key(expires);
     timerqueue_add(&pending_timers, &node->node);
     timer->entry.next = (struct hlist_node *)node;
     timer->entry.pprev = &timer->entry.next;
@@ -111,11 +118,11 @@ static struct timer_list *timer_take_expired(void)
     return timer;
 }
 
-/* Monotonic nanoseconds at which the event thread must run next: the earliest timer or hrtimer, 0 when none is queued. */
+/* Monotonic nanoseconds at which the event thread must run next: the earliest timer or hrtimer, 0 when none can fire. */
 static u64 next_event_deadline(void)
 {
     struct timerqueue_node *earliest = timerqueue_getnext(&pending_timers);
-    u64 next = earliest ? (u64)(unsigned long)earliest->expires * TICK_NSEC : 0;
+    u64 next = earliest && earliest->expires < KTIME_MAX / TICK_NSEC ? (u64)earliest->expires * TICK_NSEC : 0;
     u64 hrtimer_deadline = linux_compatibility_hrtimers_next_deadline();
     if (hrtimer_deadline && (!next || hrtimer_deadline < next))
         next = hrtimer_deadline;

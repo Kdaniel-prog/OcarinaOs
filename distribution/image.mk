@@ -133,6 +133,16 @@ iso-gpu-self-test:
 	$(call iso_create,$@,ocarina-gpu-self-test.iso)
 	rm -rf $@
 
+# After make iso: the test ISO with libata.force=4:noncq, so SATA port 3 (ide.3, after the CD on ide.2) runs without NCQ (make test steps 30-33).
+BLOCK_TEST_ISO := ocarina-block-test.iso
+
+iso-block-test:
+	rm -rf iso-block-test && cp -r iso iso-block-test
+	$(call iso_add_test_service,iso-block-test)
+	$(call iso_set_command_line,iso-block-test,libata.force=4:noncq)
+	$(call iso_create,iso-block-test,$(BLOCK_TEST_ISO))
+	rm -rf iso-block-test
+
 # After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/kernel/crash-capture.md).
 CRASH_TEST_ISO := ocarina-crash-test.iso
 

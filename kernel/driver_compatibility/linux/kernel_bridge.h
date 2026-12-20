@@ -65,15 +65,16 @@ void         *linux_compatibility_thread_current(void);
 /* The Linux task the calling thread runs as, NULL for a kernel thread that never entered Linux code. */
 void         *linux_compatibility_thread_task(void);
 void          linux_compatibility_thread_set_task(void *task);
-/* The Linux lock: held while Linux code runs, recursive per thread; shim threads hold it from their start. */
-void          linux_compatibility_lock(void);
-void          linux_compatibility_unlock(void);
-/* Takes the Linux lock only if no other thread holds it; 1 when taken. */
-int           linux_compatibility_try_lock(void);
-/* Sleeps until woken or until monotonic nanosecond wake_time (0 = none); the Linux lock is dropped meanwhile, so other Linux code runs. */
+/* Sleeps until woken or until monotonic nanosecond wake_time (0 = none); callers drop the Linux lock first, so other Linux code runs. */
 void          linux_compatibility_thread_block(unsigned long long wake_time);
 void          linux_compatibility_thread_wake(void *thread);
 void          linux_compatibility_thread_yield(void);
+/* The Linux lock: held by every thread while it runs Linux code, dropped while it sleeps (docs/drivers/linux-driver-compatibility.md). */
+void          linux_compatibility_lock_acquire(void);
+void          linux_compatibility_lock_release(void);
+/* Takes the Linux lock only if no thread holds it; 1 when taken. */
+int           linux_compatibility_lock_try_acquire(void);
+int           linux_compatibility_lock_held(void);
 /* Nice value -20..19 of a thread (EEVDF weight; there are no real-time classes). */
 void          linux_compatibility_thread_set_nice(void *thread, int nice);
 
@@ -108,28 +109,18 @@ int           linux_compatibility_pci_msix_table_size(int index);
 long          linux_compatibility_firmware_size(const char *path);
 int           linux_compatibility_firmware_read(const char *path, void *buffer, unsigned long size);
 
-/* User memory of the calling process: 0, or -EFAULT when any byte is not accessible. */
-int           linux_compatibility_copy_from_user(void *destination, unsigned long user_source, unsigned long length);
-int           linux_compatibility_copy_to_user(unsigned long user_destination, const void *source, unsigned long length);
-/* A NUL-terminated user string: its length, capacity when no NUL fits, or -EFAULT. */
-long          linux_compatibility_copy_string_from_user(char *destination, unsigned long user_source, unsigned long capacity);
-/* The calling process: capable(CAP_*) and its process id, 0 for a kernel thread. */
-int           linux_compatibility_capable(int capability);
-int           linux_compatibility_process_id(void);
-
 /* Descriptors of Linux files (get_unused_fd_flags, fd_install, fget); install consumes one Linux file reference. */
 int           linux_compatibility_descriptor_reserve(int close_on_exec);
 void          linux_compatibility_descriptor_unreserve(int descriptor);
 void          linux_compatibility_descriptor_install(int descriptor, void *linux_file, unsigned int status_flags);
 void         *linux_compatibility_descriptor_file(int descriptor);
-/* A Linux wait queue a file polls on woke: events (EPOLL*) reach the pollers of its descriptors. */
-void          linux_compatibility_poll_wake(void *wrapper, unsigned int events);
 /* devtmpfs and sysfs for one Linux character device (docs: "Files and device nodes"). */
 typedef struct {
     const char  *path;         /* below /dev: "dri/card0" */
     const char  *class_name;   /* its Linux class ("drm") for /sys/class and /sys/dev/char, NULL = none */
     unsigned int major, minor;
     int          pci_index;    /* the PCI function it sits on, its sysfs parent; -1 = none */
+    int          kernel_locked;   /* its file calls take the kernel lock (uhid's reports reach native evdev) */
 } linux_compatibility_device_node_t;
 /* The node's handle for linux_compatibility_device_node_remove, NULL when /dev/<path> could not be made. */
 void         *linux_compatibility_device_node_create(const linux_compatibility_device_node_t *node);
@@ -139,10 +130,11 @@ int           linux_compatibility_character_open(unsigned int major, unsigned in
 unsigned int  linux_compatibility_file_poll(void *file);
 long          linux_compatibility_file_ioctl(void *file, unsigned int request, unsigned long argument);
 long          linux_compatibility_file_read(void *file, void *buffer, unsigned long length, int nonblocking);
+long          linux_compatibility_file_write(void *file, const void *buffer, unsigned long length, int nonblocking);
 void          linux_compatibility_file_get(void *file);
 void          linux_compatibility_file_put(void *file);
-/* The slot the bridge keeps its object of the file in. */
-void        **linux_compatibility_file_wrapper(void *file);
+/* The slot the bridge keeps the poll queue of the file's descriptors in; the queue lives in the bridge's object of the file. */
+void        **linux_compatibility_file_poll_queue(void *file);
 /* The driver's mmap of length bytes at offset; the mapping gives the physical address of each page, 0 when none. */
 int           linux_compatibility_file_mmap(void *file, unsigned long offset, unsigned long length, void **mapping);
 unsigned long linux_compatibility_mapping_page(void *mapping, unsigned long page_index);

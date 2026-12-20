@@ -285,6 +285,7 @@ scheduler_checks=(
     "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
     "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
     "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
+    "OCARINA-SCHED-RECLAIM-RACES-OK|reclaim and file, swap and low-memory faults without the kernel lock: 4 threads fault anonymous, ext4 file and mlock'ed pages in a cgroup at memory.max 4 MiB while reclaim swaps them out, msync meanwhile; data intact, no OOM kill"
     "OCARINA-SCHED-AFFINITY-OK|sched_setaffinity / sched_getaffinity"
     "OCARINA-SCHED-NICE-OK|EEVDF nice weights share one CPU"
     "OCARINA-SCHED-SLEEP-OK|nanosleep(1 ms): no early wake, median under 2 ms"
@@ -637,6 +638,8 @@ install_test_available=0
 if make iso-install-test iso-install-command-line >"$work_directory/install_build.log" 2>&1; then install_test_available=1; fi
 wayland_test_available=0
 if make iso-wayland-test >"$work_directory/wayland_build.log" 2>&1; then wayland_test_available=1; fi
+block_test_available=0
+if make iso-block-test >"$work_directory/block_build.log" 2>&1; then block_test_available=1; fi
 uefi_variables_available=0
 if [ -f "$UEFI_CODE" ] && [ -f "$UEFI_VARIABLES_TEMPLATE" ]; then uefi_variables_available=1; fi
 virgl_available=0
@@ -960,6 +963,17 @@ bash tools/test/storage/storage_test.sh "$work_directory" "$PROTECTED_CPU" >"$wo
 bash tools/test/hardware/system_sleep.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sleep.report" 2>&1 &
 bash tools/test/hardware/usb/usb_audio.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/usb_audio.report" 2>&1 &
 bash tools/test/hardware/usb/webcam.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/webcam.report" 2>&1 &
+if [ "$block_test_available" -eq 1 ]; then   # steps 33-36 one after another: each boots a 4-CPU guest with several disks
+    {
+        bash tools/test/storage/block_queue_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/block_queue.report" 2>&1
+        bash tools/test/storage/block_power_cut_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/block_power_cut.report" 2>&1
+        bash tools/test/storage/sata_hotplug_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/sata_hotplug.report" 2>&1
+        bash tools/test/storage/disk_health_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/disk_health.report" 2>&1
+    } &
+fi
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    bash tools/test/bluetooth/bluetooth_test.sh "$work_directory" "$PROTECTED_CPU" >"$work_directory/bluetooth.report" 2>&1 &
+fi
 wait
 
 echo "== 2. BIOS boot (e1000 network)"
@@ -1232,6 +1246,32 @@ failures=$((failures + $(grep -c '^  FAIL' "$work_directory/usb_audio.report")))
 echo "== 32. USB webcams (usb-redir UVC cameras: isochronous, bulk, malformed; V4L2 streaming, unplug while streaming)"
 cat "$work_directory/webcam.report"
 failures=$((failures + $(grep -c '^  FAIL' "$work_directory/webcam.report")))
+
+block_steps=(
+    "33|block_queue|Block queues (QEMU -smp 4: NCQ SATA, non-NCQ SATA, per-CPU NVMe queues; concurrent I/O, NCQ error, timeouts)"
+    "34|block_power_cut|Block power cut (SIGKILL while NCQ SATA and NVMe write; flushed data before every commit record)"
+    "35|sata_hotplug|SATA hot-plug (a mounted disk deleted and rescanned through sysfs; old handles get EIO)"
+    "36|disk_health|Disk health (SMART through SG_IO and HDIO_DRIVE_CMD, the NVMe health log through NVME_IOCTL_ADMIN_CMD)"
+)
+for step in "${block_steps[@]}"; do
+    IFS='|' read -r number report title <<<"$step"
+    echo "== $number. $title"
+    if [ "$block_test_available" -ne 1 ]; then
+        report FAIL "block test ISO build (make iso-block-test)"
+        continue
+    fi
+    cat "$work_directory/$report.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/$report.report")))
+done
+[ "$block_test_available" -eq 1 ] || tail -5 "$work_directory/block_build.log"
+
+echo "== 37. Bluetooth (Linux net/bluetooth, two BlueZ btvirt controllers on hci_vhci; docs/drivers/bluetooth.md)"
+if [ "$linux_compatibility_available" -eq 1 ]; then
+    cat "$work_directory/bluetooth.report"
+    failures=$((failures + $(grep -c '^  FAIL' "$work_directory/bluetooth.report")))
+else
+    echo "  SKIP Bluetooth (run make linux-compatibility-fetch first)"
+fi
 
 echo
 report_stuck_processes "$work_directory"

@@ -30,6 +30,11 @@ ktime_t ktime_get_with_offset(enum tk_offsets offset)
     return ktime_get() + linux_compatibility_realtime_offset_nanoseconds();
 }
 
+ktime_t ktime_mono_to_any(ktime_t monotonic, enum tk_offsets offset)
+{
+    return offset == TK_OFFS_BOOT ? monotonic : monotonic + linux_compatibility_realtime_offset_nanoseconds();
+}
+
 /* Coarse clocks tick with jiffies. */
 ktime_t ktime_get_coarse_with_offset(enum tk_offsets offset)
 {
@@ -178,4 +183,10 @@ unsigned long round_jiffies_relative(unsigned long ticks)
 u64 nsecs_to_jiffies64(u64 nanoseconds)
 {
     return div_u64(nanoseconds, NSEC_PER_SEC / HZ);
+}
+
+struct __kernel_old_timeval ns_to_kernel_old_timeval(s64 nanoseconds)
+{
+    struct timespec64 time = ns_to_timespec64(nanoseconds);
+    return (struct __kernel_old_timeval){ .tv_sec = time.tv_sec, .tv_usec = time.tv_nsec / NSEC_PER_USEC };
 }

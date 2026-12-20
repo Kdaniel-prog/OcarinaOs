@@ -34,8 +34,12 @@ evdev_unregister(device);                            /* hot-unplug */
 - Ioctls: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS` and `EVIOCGUNIQ` (`-ENOENT`), `EVIOCGPROP`,
   `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (switch state, `EV_SW`), `EVIOCGBIT` for every type, `EVIOCGABS` with real absinfo
   (value, minimum, maximum, fuzz, flat), and `EVIOCGRAB` and `EVIOCSCLOCKID` (accepted, no effect).
-- Unplug unlinks the node and marks the device gone. Open descriptors then get `-ENODEV` from read and
-  `POLLERR | POLLHUP` from poll. The memory is freed when the last descriptor closes.
+- Unplug unlinks the node and marks the device gone. Open descriptors first read the events still queued, which
+  include the key releases a Linux input device sends on its way out (Bluetooth keyboards,
+  [bluetooth.md](bluetooth.md#input-h36)), then get `-ENODEV`; poll reports `POLLERR | POLLHUP` (with `POLLIN`
+  while events remain). Linux evdev returns `-ENODEV` at once and leaves the releases to libinput; OcarinaOs has one
+  ring per device and programs (games) that read evdev directly, so it hands them over instead.
+  The memory is freed when the last descriptor closes.
 - Registration logs the axes and the key count, for example
   `[evdev] /dev/input/event3: USB HID 0627:0001 abs 0=0..32767, 1=0..32767, 3 keys`.
 - The node is `13:64+N`. sysfs follows Linux: `<USB interface>/input/inputN` (class `input`: `name`, `phys`, `uniq`,

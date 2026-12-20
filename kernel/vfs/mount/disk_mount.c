@@ -1,6 +1,6 @@
 /* kernel/vfs/mount/disk_mount.c — creates the block device nodes and mounts every recognised volume at /mnt/<device>. */
 #include "disk_mount.h"
-#include "vfs/block_device_files.h"
+#include "vfs/block_device/block_device_files.h"
 #include "vfs/vfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "vfs/disk_filesystems/ext4/ext2.h"

@@ -18,27 +18,29 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential g++ nasm xorriso mtools \
             libwayland-dev wayland-protocols libpixman-1-dev libxkbcommon-dev libfreetype-dev \
-            qemu-system-x86 curl unzip xz-utils python3
+            qemu-system-x86 curl unzip xz-utils python3 python3-pil
       - name: Build with zero warnings
         run: |
           make -j"$(nproc)" 2>&1 | tee build.log
           if grep -E 'warning:' build.log; then echo "::error::the build has warnings"; exit 1; fi
       - name: Build the ISO
         run: make iso
-      - name: BIOS boot reaches userspace
+      - name: BIOS boot reaches userspace and the compositor
         run: |
           timeout 120 qemu-system-x86_64 -cdrom ocarina.iso -m 512M -serial file:serial.log \
             -display none -no-reboot || true
-          grep -a 'Hello from Linux/Windows/macOS userspace!' serial.log
+          grep -a 'Hello from Linux userspace!' serial.log
+          grep -a '\[wayland\] listening on wayland-0' serial.log
+          if grep -a -E '\[EXCEPTION\]|PANIC|Kernel panic' serial.log; then echo "::error::the kernel crashed"; exit 1; fi
       - name: Upload the serial log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: serial-log
           path: serial.log
@@ -48,7 +50,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.pull_request.user.login != github.repository_owner
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Every commit has a Signed-off-by line

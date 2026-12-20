@@ -2,7 +2,6 @@
 #include "process_lock.h"
 #include "hal/cpu/msr.h"
 #include "sched/sched.h"
-#include "sched/kernel_lock.h"
 #include "mm/physical/pmm.h"
 #include "mm/heap/heap.h"
 #include "compatibility/linux/loader/elf_loader.h"
@@ -50,7 +49,7 @@ static int setup_child_process(linux_process_t *parent, linux_process_t *child, 
     if (flags & CLONE_VM) {
         pmm_free(child->process->pagemap);
         child->address_space = parent->address_space;
-        child->address_space->reference_count++;
+        address_space_retain(child->address_space);
     } else {
         child->address_space = address_space_clone(parent->address_space, child->process->pagemap);
         if (!child->address_space) return -ENOMEM;
@@ -95,27 +94,9 @@ static linux_process_t *child_process_create(linux_process_t *parent, const clon
     return NULL;
 }
 
-/* The copy still runs under the kernel lock: the address-space copy allocates with reclaim, chdir changes the cwd under it. */
-static linux_process_t *child_process_create_locked(linux_process_t *parent, const clone_request_t *request, int64_t *error) {
-    kernel_lock_acquire();
-    linux_process_t *child = child_process_create(parent, request, error);
-    kernel_lock_release();
-    return child;
-}
-
-/* A child that never ran: its copied address space goes down under the kernel lock, like the copy. */
-static void child_process_discard(linux_process_t *child) {
-    kernel_lock_acquire();
-    linux_process_release(child);
-    kernel_lock_release();
-}
-
-/* CLONE_CHILD_SETTID writes into the child's space, which may fault pages in with reclaim (the kernel lock). */
+/* CLONE_CHILD_SETTID writes into the child's space; the write may fault a page in, with reclaim. */
 static void child_tid_store(address_space_t *space, uint64_t address, int32_t tid) {
-    if (!user_range_valid(address, sizeof(int32_t))) return;
-    kernel_lock_acquire();
-    address_space_write(space, address, &tid, sizeof(tid));
-    kernel_lock_release();
+    if (user_range_valid(address, sizeof(int32_t))) address_space_write(space, address, &tid, sizeof(tid));
 }
 
 static int vfork_released(void *process) { return ((const linux_process_t *)process)->vfork_done; }
@@ -140,11 +121,11 @@ static int64_t do_clone(const clone_request_t *request) {
     int64_t error = 0;
     if ((flags & (CLONE_THREAD | CLONE_INTO_CGROUP)) == (CLONE_THREAD | CLONE_INTO_CGROUP))
         error = cgroup_process_clone_into(parent, request->cgroup, 1);
-    else if (!(flags & CLONE_THREAD) && !(target = child_process_create_locked(parent, request, &error)))
+    else if (!(flags & CLONE_THREAD) && !(target = child_process_create(parent, request, &error)))
         return error;
     if (error < 0) return error;
     if ((error = cgroup_task_charge(target)) < 0) {
-        if (target != parent) child_process_discard(target);
+        if (target != parent) linux_process_release(target);
         return error;
     }
 
@@ -154,7 +135,7 @@ static int64_t do_clone(const clone_request_t *request) {
     linux_thread_t *child = linux_thread_create(target, &frame, self->credentials, self);
     if (!child) {
         cgroup_task_uncharge(target);
-        if (target != parent) child_process_discard(target);
+        if (target != parent) linux_process_release(target);
         return self->killed || parent->group_exiting ? -EINTR : -ENOMEM;
     }
     thread_t *thread = child->thread;
