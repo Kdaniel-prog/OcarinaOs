@@ -265,6 +265,7 @@ scheduler_checks=(
     "OCARINA-SCHED-PI-RACES-OK|priority-inheritance futexes under the PI lock: 300 threads exit holding a robust PI mutex while 3 threads lock it; every owner death is seen once and the counter stays intact"
     "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
     "OCARINA-SCHED-EXEC-RACES-OK|execve without the kernel lock: children exec three times each with a second thread running while two threads read, write and list their /proc files"
+    "OCARINA-SCHED-MOUNT-RACES-OK|mount, umount2, swapon and swapoff without the kernel lock: two threads mount and unmount an ext4 volume while two swap a partition on and off, each also trying the other's device; one claim per block device"
     "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
     "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
     "OCARINA-SCHED-RECLAIM-RACES-OK|reclaim and file, swap and low-memory faults without the kernel lock: 4 threads fault anonymous, ext4 file and mlock'ed pages in a cgroup at memory.max 4 MiB while reclaim swaps them out, msync meanwhile; data intact, no OOM kill"
@@ -700,7 +701,9 @@ write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU,+rdtscp" -smp 4 -cdrom ocarina-tsc-test.iso -m 512M "${thermal_table[@]}" \
-        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 \
+        -drive file="$work_directory/mount_races.img",if=none,id=mount0,format=raw -device ide-hd,drive=mount0,bus=ide.1 \
+        -drive file="$work_directory/swap_races.img",if=none,id=swap0,format=raw -device ide-hd,drive=swap0,bus=ide.3 &
     wait "$!"
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"

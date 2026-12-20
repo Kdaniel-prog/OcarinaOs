@@ -298,6 +298,9 @@ MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap/swap.c`, `zr
   so the cluster and its per-slot nonce stay while it sleeps; a page under a write stays in the cache, because
   `swap_free` then only marks it. The lock comes after the address-space lock: unmap, `MADV_DONTNEED`, `mremap` and
   fork call into swap with the space held.
+- **Claims:** a swap area claims its block device (`block_device_claim`), as a mount does, so `swapon` of a mounted
+  device and `mount` of a swap partition both get `EBUSY`; the claim goes back when the area is destroyed. Two disks
+  take their nonces from one atomic write counter.
 - **swapoff** stops allocation from the area, swaps its pages back in process by process (holding each address
   space across the sleeps) and frees the area once no entry and no write in flight refers to it (up to 4 passes,
   else `EBUSY` and the area is active again).

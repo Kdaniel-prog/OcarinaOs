@@ -23,11 +23,13 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/swap.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
@@ -2533,6 +2535,89 @@ static void test_exec_races(void) {
     report("EXEC-RACES", !failed_children && !atomic_load(&exec_race_failures), detail);
 }
 
+/* ── mount, umount2, swapon and swapoff without the kernel lock: one claim per block device ── */
+
+#define MOUNT_RACE_ROUNDS      30
+#define MOUNT_RACE_MOUNTERS    2
+#define MOUNT_RACE_SWAPPERS    2
+#define MOUNT_RACE_POINT       "/tmp/mount-races"
+#define EXT4_MAGIC_OFFSET      0x438
+#define SWAP_SIGNATURE_OFFSET  4086
+
+static char mount_race_volume[16], mount_race_swap[16];
+static atomic_int mount_race_failures, mount_race_mounts, mount_race_swapons;
+
+static int disk_signature(const char *path, off_t offset, const char *signature, size_t length) {
+    char found[16];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int matches = fd >= 0 && pread(fd, found, length, offset) == (ssize_t)length && memcmp(found, signature, length) == 0;
+    if (fd >= 0) close(fd);
+    return matches;
+}
+
+/* The step-10 disks after the test disk sda: a small ext4 volume (mounted at boot) and a mkswap partition. */
+static int mount_race_disks_find(void) {
+    for (char letter = 'b'; letter <= 'h'; letter++) {
+        char path[16];
+        snprintf(path, sizeof(path), "/dev/sd%c", letter);
+        if (disk_signature(path, EXT4_MAGIC_OFFSET, "\x53\xef", 2)) memcpy(mount_race_volume, path, sizeof(path));
+        else if (disk_signature(path, SWAP_SIGNATURE_OFFSET, "SWAPSPACE2", 10)) memcpy(mount_race_swap, path, sizeof(path));
+    }
+    return mount_race_volume[0] && mount_race_swap[0];
+}
+
+static void mount_race_check(int result, int allowed, int other_allowed) {
+    if (result < 0 && errno != allowed && errno != other_allowed) atomic_fetch_add(&mount_race_failures, 1);
+}
+
+/* The volume mounts at one mount point at a time; the swap partition never mounts while it is swap. */
+static void *mount_racer(void *argument) {
+    char point[32];
+    snprintf(point, sizeof(point), MOUNT_RACE_POINT "-%d", (int)(intptr_t)argument);
+    mkdir(point, 0755);
+    for (int round = 0; round < MOUNT_RACE_ROUNDS; round++) {
+        int result = mount(mount_race_volume, point, "ext4", 0, NULL);
+        mount_race_check(result, EBUSY, EBUSY);
+        struct stat root;
+        if (result == 0 && (atomic_fetch_add(&mount_race_mounts, 1), stat(point, &root) < 0 || umount2(point, 0) < 0))
+            atomic_fetch_add(&mount_race_failures, 1);
+        result = mount(mount_race_swap, point, "ext4", 0, NULL);
+        mount_race_check(result, EBUSY, EINVAL);
+        if (result == 0) { atomic_fetch_add(&mount_race_failures, 1); umount2(point, 0); }
+    }
+    rmdir(point);
+    return NULL;
+}
+
+static void *swap_racer(void *argument) {
+    for (int round = 0; round < MOUNT_RACE_ROUNDS; round++) {
+        int result = swapon(mount_race_swap, 0);
+        mount_race_check(result, EBUSY, EBUSY);
+        if (result == 0 && (atomic_fetch_add(&mount_race_swapons, 1), swapoff(mount_race_swap) < 0)) atomic_fetch_add(&mount_race_failures, 1);
+        result = swapon(mount_race_volume, 0);
+        mount_race_check(result, EBUSY, EINVAL);
+        if (result == 0) { atomic_fetch_add(&mount_race_failures, 1); swapoff(mount_race_volume); }
+    }
+    return argument;
+}
+
+static void test_mount_races(void) {
+    if (!mount_race_disks_find()) { report("MOUNT-RACES", 0, "no ext4 volume and swap partition after /dev/sda"); return; }
+    char boot_mount[32];
+    snprintf(boot_mount, sizeof(boot_mount), "/mnt/%s", mount_race_volume + strlen("/dev/"));
+    if (umount2(boot_mount, 0) < 0) { report("MOUNT-RACES", 0, "umount2 of the volume mounted at boot"); return; }
+    pthread_t mounters[MOUNT_RACE_MOUNTERS], swappers[MOUNT_RACE_SWAPPERS];
+    for (int index = 0; index < MOUNT_RACE_MOUNTERS; index++) pthread_create(&mounters[index], NULL, mount_racer, (void *)(intptr_t)index);
+    for (int index = 0; index < MOUNT_RACE_SWAPPERS; index++) pthread_create(&swappers[index], NULL, swap_racer, NULL);
+    for (int index = 0; index < MOUNT_RACE_MOUNTERS; index++) pthread_join(mounters[index], NULL);
+    for (int index = 0; index < MOUNT_RACE_SWAPPERS; index++) pthread_join(swappers[index], NULL);
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads mount and unmount %s while %d swap %s on and off, each also trying the other's "
+             "device: %d mounts, %d swapons, %d failures", MOUNT_RACE_MOUNTERS, mount_race_volume, MOUNT_RACE_SWAPPERS,
+             mount_race_swap, atomic_load(&mount_race_mounts), atomic_load(&mount_race_swapons), atomic_load(&mount_race_failures));
+    report("MOUNT-RACES", atomic_load(&mount_race_mounts) && atomic_load(&mount_race_swapons) && !atomic_load(&mount_race_failures), detail);
+}
+
 /* ── pseudoterminals: one lock per terminal; job control signals go through the process lock ── */
 
 #define TERMINAL_RACE_WRITERS    2
@@ -2866,6 +2951,7 @@ int main(int argc, char **argv) {
     test_pi_races();
     test_process_races();
     test_exec_races();
+    test_mount_races();
     test_terminal_races();
     test_io_uring_exit_races();
     test_reclaim_races();

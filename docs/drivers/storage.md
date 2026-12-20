@@ -133,7 +133,7 @@ disk's queue, so tags, flush and hot-unplug work unchanged. Names follow Linux: 
   used (`[part] nvme0n1: primary GPT damaged, using the backup header`). Entries must lie inside the usable range;
   unused entries (zero type GUID) are skipped, and partition numbers keep their table index.
 - `block_partitions_rescan` (the `BLKRRPART` ioctl on `/dev/<disk>`) drops the disk's partitions and scans again; it
-  fails with `EBUSY` while one of them is mounted (`block_device_t.mounted`).
+  fails with `EBUSY` while one of them is mounted or swap (`block_device_t.mounted`, set by `block_device_claim`).
 - `/dev/<name>` nodes for disks and partitions are created by `kernel/vfs/block_device/block_device_files.c`
   ([../filesystems.md](../kernel/filesystems.md#block-devices-and-partitions)). File data is cached above this layer by the page cache
 ([../memory.md](../kernel/memory.md#user-memory-copy-on-write-and-the-page-cache)).

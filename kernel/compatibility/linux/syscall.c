@@ -144,6 +144,10 @@ static const uint16_t lock_free_syscalls[] = {
     160, /* setrlimit */
     162, /* sync */
     164, /* settimeofday */
+    165, /* mount */
+    166, /* umount2 */
+    167, /* swapon */
+    168, /* swapoff */
     169, /* reboot */
     170, /* sethostname */
     171, /* setdomainname */

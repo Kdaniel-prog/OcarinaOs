@@ -102,6 +102,7 @@ read is an emulated device access that takes QEMU's own global lock.
 | `clone`, `clone3`, `fork`, `vfork` | the process lock attaches the new thread and counts live threads; the cgroup lock ("Cgroup lock") charges and places it. A new process (no `CLONE_THREAD`) is copied without the kernel lock: the address-space copy holds the parent's space exclusively and may reclaim (stage 8), the cwd is copied under the VFS lock that `chdir` changes it under, and a failed child's teardown drops atomic references. `CLONE_CHILD_SETTID` writes into the child's space under that space's lock. Inherited groups, limits and the terminal are read under the process lock, and `CLONE_PARENT`'s parent link in the hold that publishes the child |
 | `exit`, `exit_group` | the process lock counts live threads, kills the others, reparents, marks the zombie and notifies the parent; the terminal lock hangs up a session leader's terminal ("Terminal locks"); the cgroup lock moves the zombie. File teardown takes the kernel lock in `fd_table_release`, io_uring cancellation in `io_uring_task_cancel` (only for a process that submitted), and the PI lock hands on the priority-inheritance futexes an exiting thread holds |
 | `execve`, `execveat` | the exec claims `exec_in_progress` under the process lock before it kills the other threads, so a second exec gets `-EAGAIN` (Linux `de_thread`); the new space is built privately (stage 8) and swapped under the process lock, which also covers the executable path, the command name and `executed`; the cwd is joined under the VFS lock, signal actions reset under the process lock and close-on-exec descriptors are found under the table's spinlock |
+| `mount`, `umount2`, `swapon`, `swapoff` | a block device has one claim at a time (`block_device_claim`, Linux `bd_prepare_to_claim`): a mount or swap area takes it before it probes and gives it back when it fails or goes, so the device never holds a filesystem and swap at once. The probe reads the disk through the request queues, which lock themselves; the mount table and the unmount's busy check take the VFS lock, and the unmount operation itself runs under its filesystem's lock (`vfs_operation_begin`). Swap areas change under the swap lock, `swapoff` swaps pages back like reclaim (stage 8) and the encryption key is made once under its own lock |
 | `wait4`, `waitid` | the process lock for the search, the report and its consumption (a collected zombie is claimed with `reap_pending` and is collectable only once `exit_notified` is set); the reap runs after it (process-management.md) |
 | `getppid`, `getpgid`, `getsid`, `setpgid`, `setsid`, `prctl`, `getrusage`, `times` | the process lock for the parent link, groups and sessions (`setsid` drops the controlling terminal in the same hold), the subreaper flag, the command name, the thread list and the reaped-children totals; every `prctl` option changes only the caller's own state |
 | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups`, `capget`, `capset` | the calling thread's own credentials, swapped under the process lock; `capget` of another thread reads them under it; the memory limits are computed under the process lock and stored under the space's exclusive lock |
@@ -251,8 +252,8 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    without the kernel lock; `OCARINA-SCHED-VFS-RACES` checks 4 threads creating, renaming, linking and removing files
    while another flips the cwd, and two readers sharing one file position.
    6b. The disk filesystems (ext4, FAT, exFAT, NTFS) `lock_free` under their volume locks, once the block layer and
-   the storage drivers take their own locks (ticket VFS-LOCK). `mount` and `umount2` keep the kernel lock until then:
-   the filesystem probes and the unmount write-back read and write the disk directly, outside any vnode operation.
+   the storage drivers take their own locks (ticket VFS-LOCK). `mount` and `umount2` run without the kernel lock since
+   stage 10 (table above): the probes read the disk through the request queues, and the unmount operation locks itself.
    6c. ✅ The other file and filesystem calls (table above): referenced descriptor lookups, the getdents64 position lock,
    the file-lock table lock, inotify under the VFS lock, the timerfd settime lock, epoll_ctl's interest-list spinlock
    and nesting lock, close_range's unshare under `files_lock`, and the last release of the files whose
@@ -269,7 +270,7 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
    2 threads through 4 MiB of anonymous memory each in a cgroup at `memory.max` 4 MiB, so reclaim swaps their pages to
    zram while they fault them back, a third compares an ext4 file mapping with the file while dropping its pages, and a
    fourth mlocks, msyncs and munlocks; every page must keep its data and nothing may be OOM-killed. Left: the
-   `memory.*` limit writes keep the kernel lock of their cgroupfs operation, and `swapoff` stays a locked call.
+   `memory.*` limit writes keep the kernel lock of their cgroupfs operation (`swapoff` followed in stage 10).
 9. ✅ Signals: the process lock ("Process lock"). Done: `rt_sigprocmask`, `rt_sigpending` and `sigaltstack`
    (`OCARINA-SCHED-SIGMASK-SCALING`); then every signal call and signalfd, temporary masks in `ppoll` and
    `epoll_pwait`, and `CLOCK_PROCESS_CPUTIME_ID`. `OCARINA-SCHED-SIGNAL-RACES` sends real-time signals from 4 threads
@@ -292,11 +293,12 @@ Each stage moves a group of calls to their own locks, keeps `make test` green an
     `execveat`, with `/proc/<pid>` locking itself: a node holds its process by a reference, the generated files are
     written under the process lock and `cmdline`, `environ` and `maps` hold the address space by a reference
     (`OCARINA-SCHED-EXEC-RACES`: children exec three times each with a second thread running while two threads read,
-    write and list their `/proc` files). Left, still under the kernel lock:
+    write and list their `/proc` files). Then `mount`, `umount2`, `swapon` and `swapoff` with one claim per block device
+    (`OCARINA-SCHED-MOUNT-RACES`: two threads mount and unmount an ext4 volume while two swap a partition on and off,
+    each also trying the other's device). Left, still under the kernel lock:
     - io_uring (`io_uring_setup`, `io_uring_enter`, `io_uring_register`, the ring files and task work): its operations
       call files that are not all `lock_free`, so a ring lock would rank after the kernel lock they take; per-ring
-      locks follow once the device files are converted, and then the `needs_kernel_lock` wait entries go away;
-    - `mount`, `umount2` (stage 6b), `swapon` and `swapoff`.
+      locks follow once the device files are converted, and then the `needs_kernel_lock` wait entries go away.
 11. NT and Mach dispatch, kernel threads (`sched_thread_start` takes the lock), boot and the user exception path
     (done: user-mode exceptions enter without the kernel lock, and user, NT and Mach threads start without it, as do
     the network, ACPI work, orderly power-off and services threads through `kernel_thread_start_lock_free`). Left: the

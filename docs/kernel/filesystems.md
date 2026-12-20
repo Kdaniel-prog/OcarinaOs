@@ -112,7 +112,7 @@ copy it under the lock) and the ramfs. A filesystem chooses the lock of its oper
   called inside a path walk, so they hold the VFS lock as well; their content operations (`read`, `write`, `open`,
   `ioctl`, `poll`, `page`) hold only the kernel lock.
 
-So every file and filesystem system call except `mount` and `umount2` runs without the kernel lock and leaves the choice
+So every file and filesystem system call, `mount` and `umount2` included, runs without the kernel lock and leaves the choice
 to `vfs_operation_begin` (the list is in [scheduler.md](scheduler.md#lock-free-system-calls)). Calls on a descriptor
 hold the open file by a reference. `chmod` and `chown` hold the vnode's operation lock across the permission check and
 the change, so two of them never lose an update. Page-cache write-back writes each dirty page under its own vnode's
