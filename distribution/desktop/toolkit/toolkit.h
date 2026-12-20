@@ -108,10 +108,10 @@ void toolkit_window_follow_accessibility(toolkit_window_t *window);
 
 #define TOOLKIT_SOURCE_LIMIT 6             /* the taskbar uses 4: accessibility, tray, network and the Recycle Bin */
 
-/* A descriptor the loop also waits on (a timerfd, a socket); ready runs when it is readable, then the window redraws. */
+/* A descriptor the loop also waits on (a timerfd, a socket); ready runs when it is readable and returns 1 when the window must redraw. */
 typedef struct {
     int    descriptor;
-    void (*ready)(int descriptor, void *context);
+    int  (*ready)(int descriptor, void *context);
     void  *context;
 } toolkit_source_t;
 

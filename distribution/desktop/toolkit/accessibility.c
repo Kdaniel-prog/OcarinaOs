@@ -53,7 +53,7 @@ static void accessibility_apply(toolkit_window_t *window) {
 }
 
 /* Settings replaced or rewrote a file in /etc/ocarina: apply ours again when it was the one. */
-static void accessibility_changed(int descriptor, void *context) {
+static int accessibility_changed(int descriptor, void *context) {
     char buffer[EVENT_BUFFER_SIZE] __attribute__((aligned(__alignof__(struct inotify_event))));
     int ours = 0;
     ssize_t length;
@@ -64,6 +64,7 @@ static void accessibility_changed(int descriptor, void *context) {
             cursor += sizeof(*event) + event->len;
         }
     if (ours) accessibility_apply(context);
+    return ours;
 }
 
 void toolkit_window_follow_accessibility(toolkit_window_t *window) {

@@ -61,7 +61,7 @@ uefi_checks=(
     "[drm-test] the master authenticates a GET_MAGIC token once, leases are refused|DRM: GET_MAGIC and AUTH_MAGIC as in Linux, leases EOPNOTSUPP"
     "[drm-test] 64 MiB buffer in scatter-gather runs mapped and written|DRM: 64 MiB buffer object backed by scatter-gather runs"
     "[drm-test] 10000 buffer objects in one file, released on close|DRM: 10000 buffer objects in one file"
-    "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once the DRM test has dropped it"
+    "[wayland] KMS: DRM master acquired|compositor takes DRM master on virtio-gpu once, started after the DRM test has exited (ready=exit)"
 )
 hardware_checks=(
     "[OcarinaOs] All subsystems ready.|kernel initialization (q35)"
@@ -255,6 +255,7 @@ scheduler_checks=(
     "OCARINA-SCHED-CREATE-SCALING-OK|eventfd2 and close without the kernel lock: 4 threads make at least 1.5 times the pairs of one (one table lock, as for dup)"
     "OCARINA-SCHED-FILE-RACES-OK|lock-free files: pipe writes of at most PIPE_BUF stay whole, reads race close safely, epoll_wait wakes, AF_UNIX streams, hangups and SCM_RIGHTS work, concurrent dup never shares a descriptor"
     "OCARINA-SCHED-INET-RACES-OK|AF_INET under the network lock: 4 threads keep loopback TCP streams and UDP datagrams intact, a TCP hangup wakes a blocked receiver"
+    "OCARINA-SCHED-SOCKET-RACES-OK|socket setup calls, fcntl and ioctl without the kernel lock: 3 threads connect to an AF_UNIX listener and to one that closes and reopens, each connection accepted once with its value; fcntl and ioctl close-on-exec flags stay per descriptor"
     "OCARINA-SCHED-VFS-RACES-OK|path calls and ramfs files under the VFS lock: 4 threads create, rename, link and remove files while the cwd flips, two readers of one descriptor get each record once"
     "OCARINA-SCHED-FILE-CALL-RACES-OK|file and filesystem calls without the kernel lock: 4 threads mkdir, rename, ftruncate, fchmod and rmdir while getdents64 lists and fchdir flips, two readers of one directory descriptor get each entry once, flock never overlaps, inotify watches race file changes, epoll_ctl races epoll_wait and close, timerfd_settime races itself"
     "OCARINA-SCHED-MEMORY-RACES-OK|memory calls under the address-space lock: 4 threads mmap, mprotect, mremap, madvise and munmap with their data intact while /proc/self/maps is read, F_SEAL_WRITE never next to a writable mapping"
@@ -263,6 +264,8 @@ scheduler_checks=(
     "OCARINA-SCHED-CGROUP-RACES-OK|clone(CLONE_THREAD) and thread exit under the cgroup lock: 2 threads start and join 300 threads each while the process moves between two cgroups; the pids counts settle at 0 and both cgroups are removed"
     "OCARINA-SCHED-PI-RACES-OK|priority-inheritance futexes under the PI lock: 300 threads exit holding a robust PI mutex while 3 threads lock it; every owner death is seen once and the counter stays intact"
     "OCARINA-SCHED-PROCESS-RACES-OK|fork, vfork, execve, wait4 and the process calls without the kernel lock: 3 threads fork, exec and collect their own children while one reads and sets groups, limits, names and credentials; two threads waiting for any child reap each one once"
+    "OCARINA-SCHED-EXEC-RACES-OK|execve without the kernel lock: children exec three times each with a second thread running while two threads read, write and list their /proc files"
+    "OCARINA-SCHED-MOUNT-RACES-OK|mount, umount2, swapon and swapoff without the kernel lock: two threads mount and unmount an ext4 volume while two swap a partition on and off, each also trying the other's device; one claim per block device"
     "OCARINA-SCHED-TERMINAL-RACES-OK|pseudoterminals under their own lock: 2 threads write into one master while a reader takes every byte from the slave, sessions take the terminal, stop a background writer with SIGTTOU and hang up while the window size flips"
     "OCARINA-SCHED-IOURING-EXIT-RACES-OK|io_uring polls pending on a ring per thread are cancelled when all threads of the process exit at once"
     "OCARINA-SCHED-RECLAIM-RACES-OK|reclaim and file, swap and low-memory faults without the kernel lock: 4 threads fault anonymous, ext4 file and mlock'ed pages in a cgroup at memory.max 4 MiB while reclaim swaps them out, msync meanwhile; data intact, no OOM kill"
@@ -357,17 +360,18 @@ panic_checks=(
 )
 wayland_checks=(
     "[wayland-test] window shown, frame callback received, keyboard focus and xkb keymap received|upstream libwayland client: xdg-shell window, frame callback, keyboard focus, xkb keymap"
-    "[wayland-test] idle for 3 s|Wayland test client waits while the desktop is idle"
+    "[wayland-test] frame reports done|Wayland test client asked for the compositor's frame count once a second"
     "[init] wayland-test exited with status 0|Wayland test client exits cleanly"
 )
 wayland_kms_checks=(
-    " on /dev/dri/card0 (KMS)|compositor output on virtio-gpu through KMS (two dumb buffers, page flips)"
+    "[wayland] KMS: /dev/dri/card0 (virtio_gpu) drives the screen: Virtual-1 connected|KMS: the card is chosen by its connected connector and logged"
+    " on /dev/dri/card0 (KMS)|compositor output on virtio-gpu through KMS (a dumb buffer drawn in place, page flips for motion)"
     "[wayland] KMS: atomic commits, hardware cursor plane|KMS: atomic commits and the virtio-gpu cursor plane"
     "[wayland] KMS: DRM master acquired|KMS: the compositor holds DRM master"
     "[wayland] listening on wayland-0|compositor started on KMS"
     "${wayland_checks[@]}"
 )
-IDLE_FRAME_LIMIT=20       # frames the compositor may present in the client's 3 s idle wait (a slow shell start); a flip storm shows a hundred
+IDLE_SECONDS=3            # after start-up has settled (one second without a frame), this long must pass without a single frame
 SCREEN_COLOR_MINIMUM=64   # distinct colours of a drawn desktop; a flat or blank screen has a handful
 machine_check_checks=(
     "[MCE] 10 banks, machine-check exception on|machine-check banks and CR4.MCE enabled at boot"
@@ -487,15 +491,26 @@ expect_pattern() {        # expect_pattern <log> <extended regular expression> <
     if grep -qE -- "$2" "$1" 2>/dev/null; then report PASS "$3"; else report FAIL "$3"; fi
 }
 
-# expect_idle_frames <log> <test name>: the compositor's two "frames presented" reports around the client's idle wait.
+# expect_idle_frames <log> <test name>: in the compositor's reports, one a second, start-up has settled at the first
+# report after the shell's layer surfaces (taskbar, desktop) are mapped with no frame since the report before; the
+# IDLE_SECONDS after it must show no frame. A window holding the taskbar clock's minute tick (it redraws just after
+# second 0) is skipped for the next settled report.
 expect_idle_frames() {
-    local counts
-    mapfile -t counts < <(grep -aoE '\[wayland\] frames presented: [0-9]+' "$1" | tail -2 | grep -oE '[0-9]+$')
-    if [ "${#counts[@]}" -eq 2 ] && [ $((counts[1] - counts[0])) -le "$IDLE_FRAME_LIMIT" ]; then
-        report PASS "$2 ($((counts[1] - counts[0])) frames in 3 s)"
-    else
-        report FAIL "$2 (reports: ${counts[*]:-none})"
-    fi
+    local verdict
+    verdict=$(grep -aoE '\[wayland\] (frames presented: [0-9]+ at second [0-9]+|layer surface (taskbar|desktop) mapped)' "$1" | awk -v idle="$IDLE_SECONDS" '
+        /layer surface/ { mapped[$4] = 1; next }
+        { reports++; count[reports] = $4; second[reports] = $7; shell[reports] = mapped["taskbar"] && mapped["desktop"] }
+        END {
+            for (report = 2; report + idle <= reports; report++) {
+                if (!shell[report - 1] || count[report] != count[report - 1]) continue
+                start = second[report]; end = second[report + idle]
+                if (end < start || start <= 1) continue
+                printf "%d frames in %d s from second %d\n", count[report + idle] - count[report], idle, start
+                exit
+            }
+            print "start-up never settled (" reports " reports)"
+        }')
+    if [[ "$verdict" == "0 frames"* ]]; then report PASS "$2 ($verdict)"; else report FAIL "$2 ($verdict)"; fi
 }
 
 # expect_varied_screen <PPM screendump> <test name>: the screen shows a drawn desktop, not one flat colour.
@@ -698,7 +713,9 @@ write_expected_lines "$work_directory/scheduler.expected" "${scheduler_checks[@]
 if [ "$scheduler_disk_ready" -eq 1 ]; then
     EXCLUSIVE=1 boot_until "$work_directory/scheduler.log" "$BOOT_TIMEOUT_SECONDS" "$work_directory/scheduler.expected" -- \
         -machine q35 -cpu "$PROTECTED_CPU,+rdtscp" -smp 4 -cdrom ocarina-tsc-test.iso -m 512M "${thermal_table[@]}" \
-        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 &
+        -drive file="$work_directory/scheduler.img",if=none,id=scheduler0,format=raw -device ide-hd,drive=scheduler0,bus=ide.0 \
+        -drive file="$work_directory/mount_races.img",if=none,id=mount0,format=raw -device ide-hd,drive=mount0,bus=ide.1 \
+        -drive file="$work_directory/swap_races.img",if=none,id=swap0,format=raw -device ide-hd,drive=swap0,bus=ide.3 &
     wait "$!"
 fi
 write_expected_lines "$work_directory/abi.expected" "${abi_checks[@]}" "${abi_skippable_checks[@]}"

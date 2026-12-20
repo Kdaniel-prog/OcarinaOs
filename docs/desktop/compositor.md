@@ -104,7 +104,8 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   image with a paint callback per shape id, so a page recolours parts of a drawing (the Time zone page's map) without
   parsing it again.
 - **Event sources:** `toolkit_window_add_source` adds a file descriptor to the loop's `poll` with a callback (the setup
-  wizard follows the installer's pipe this way); `toolkit_redraw_after` asks for one frame after a delay (a clock).
+  wizard follows the installer's pipe this way) that returns 1 when the window must redraw, so an event that changes
+  nothing (a PID file in a watched folder, another adapter's address) costs no frame; `toolkit_redraw_after` asks for one frame after a delay (a clock).
 - <a id="high-contrast"></a>**High contrast:** `toolkit_window_set_high_contrast` draws like the Windows "Aquatic"
   theme: a black background, see-through tints and overlays left out, solid surfaces dark grey, text white, the accent
   and links light cyan, strokes at least 2 px.
@@ -141,36 +142,54 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   thumbnail of every window (minimized ones too), the one used last first; Tab and Shift+Tab move the choice, letting
   go of Alt activates it, Esc cancels.
 - <a id="output"></a>Output (`output/`): one renderer, two backends.
-  - `output/output.c` composes every frame into a shadow image, clipped to the damage, and hands the damage to the
-    backend. While a frame is on its way (`presenting`), new damage waits; the backend calls `output_presented`, which
-    sends the frame callbacks and repaints what came in meanwhile. So the screen changes at most once per refresh and
-    only where something changed; an idle desktop presents nothing. SIGUSR1 logs `[wayland] frames presented: N`.
-  - `output/kms/`: KMS on `/dev/dri/card0`, the way wlroots and Weston drive DRM. It takes DRM master, picks the first
-    connected connector, its preferred mode, a CRTC its encoder can drive and (atomic) that CRTC's primary and cursor
-    planes, found by their `type` property, with property ids looked up by name (`kms_probe.c`). Frames go into two
-    XRGB8888 dumb buffers (`kms_buffer.c`): the back buffer gets the damage plus what changed while it was on the
-    screen, then a nonblocking atomic commit with `PAGE_FLIP_EVENT` shows it; the first frame carries the modeset
-    (`ALLOW_MODESET`, a `MODE_ID` blob). Without `DRM_CLIENT_CAP_ATOMIC` it uses `SETCRTC` once and then
-    `MODE_PAGE_FLIP` (`kms_commit.c`). The flip event is read from the DRM fd in the event loop: no polling. A driver
-    that refuses the cursor plane gets the pointer drawn into the frame; one that refuses the atomic modeset gets
-    legacy `SETCRTC` and page flips from then on.
+  - `output/output.c` asks the backend for the image the frame goes into (`frame_begin`, which may grow the damage by
+    what that image missed), composes the frame there, clipped to the damage, and hands the damage to the backend.
+    While a frame is on its way (`presenting`), new damage waits; the backend calls `output_presented`, which sends the
+    frame callbacks and repaints what came in meanwhile. So the screen changes at most once per refresh and only where
+    something changed; an idle desktop presents nothing. When the backend cannot show anything (no display, no DRM
+    master) the damage and the frame callbacks wait, so clients pause instead of drawing unseen frames. SIGUSR1 logs
+    `[wayland] frames presented: N at second S` (S is the second of the minute, for the idle check of step 29).
+  - `output/kms/`: KMS on a `/dev/dri/cardN`, the way wlroots and Weston drive DRM. The card is chosen by its
+    connectors, not its number (`kms_card.c`): every card in `/dev/dri` is probed, and the one with a connected display
+    wins, a built-in panel (eDP, LVDS, DSI, like Mutter's `meta_output_is_laptop_panel`) before an external one, then
+    the lowest number. So on a laptop with an integrated and a discrete GPU the card wired to the panel or the HDMI port
+    drives the screen, whichever number it got. The log names it: `[wayland] KMS: /dev/dri/card1 (amdgpu) drives the
+    screen: eDP-1 connected`. It takes DRM master, picks the connected connector (the built-in panel first), its preferred mode, a CRTC its encoder can drive and (atomic) that CRTC's primary and cursor
+    planes, found by their `type` property, with property ids looked up by name (`kms_probe.c`). Frames are drawn
+    straight into XRGB8888 dumb buffers (`kms_buffer.c`, `kms_frame.c`), with no shadow image, the way wlroots' and
+    Weston's pixman renderers do it. Each buffer keeps the damage it missed (buffer age), so a frame redraws only the
+    new damage plus what changed while that buffer was not drawn. While frames are sparse (an idle desktop, typing,
+    the clock) there is one buffer: the frame is drawn into the buffer on the screen and `MODE_DIRTYFB` pushes the
+    damaged rectangles out (virtio-gpu copies them to the host then; a driver that answers `ENOSYS` scans the buffer
+    out as it is). A frame within 33 ms of the last one (motion: a drag, an animation, a game) creates a second buffer,
+    a copy of the screen, and from then on frames go into the buffer that is not shown and a nonblocking atomic commit
+    with `PAGE_FLIP_EVENT` flips to it; one second without frames gives the second buffer back. So the KMS desktop
+    holds one screen-sized buffer when idle, like the fbdev shadow image. The first frame carries the modeset
+    (`ALLOW_MODESET`, a `MODE_ID` blob). Without `DRM_CLIENT_CAP_ATOMIC` it uses `SETCRTC` for the modeset and
+    `MODE_PAGE_FLIP` for flips (`kms_commit.c`). The flip event is read from the DRM fd in the event loop: no polling.
+    A driver that refuses the cursor plane gets the pointer drawn into the frame; one that refuses the atomic modeset
+    gets legacy `SETCRTC` and page flips from then on.
   - The pointer is a hardware cursor when the driver has one: two ARGB8888 buffers of `DRM_CAP_CURSOR_WIDTH` ×
     `HEIGHT` used by turns (a new framebuffer makes virtio-gpu upload the image), placed through the cursor plane with
     `HOTSPOT_X/Y` (after `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT`), or `MODE_CURSOR2` on legacy drivers. A pointer move is
     then a cursor-only commit and repaints nothing; one commit is in flight at a time, so moves wait for the last flip
     and merge. A client cursor larger than the plane is drawn into the frame instead.
   - Hot-plug (`kms_hotplug.c`): a `NETLINK_KOBJECT_UEVENT` socket; a `SUBSYSTEM=drm` uevent with `HOTPLUG=1`
-    reprobes the connectors. Another mode gets new buffers, the new size goes to every `wl_output`, the layers are
+    reprobes the connectors. Another mode gets a new buffer, the new size goes to every `wl_output`, the layers are
     arranged again and fullscreen windows reconfigured; no connected display stops presenting until one comes back.
-  - DRM master: when another program holds it (the boot's `drm_test` on virtio-gpu), frames are composed but not
-    shown and `SET_MASTER` is retried every 500 ms; a commit refused with `EACCES` means master was lost and starts the
-    same wait. With master back, the next frame sets the mode and redraws the whole screen.
-  - `output/framebuffer/`: `/dev/fb0` through the fbdev ioctls; the damage is copied out at once and the frame counts
-    as shown one refresh (16 ms) later.
-  - The choice at start: KMS when `card0` has a connected connector, except on the firmware's display-only scanout
-    (`simpledrm`) while `/dev/fb0` works, which shows the same pixels without two more frame buffers and full-frame
-    copies; then `/dev/fb0`; then KMS on the firmware scanout. A native driver that takes the display and releases
-    `/dev/fb0` therefore gets KMS. The log says which: `[wayland] output 1280x800 on /dev/dri/card0 (KMS)` or
+  - DRM master: taken once at start. Init starts the compositor only after the boot's `drm_test` has exited
+    (`after=drm_test`, `ready=exit` in [init.md](../kernel/init.md)), so the card is free; if `SET_MASTER` still fails,
+    the log says `[wayland] KMS: cannot become DRM master of /dev/dri/cardN: <error>` and the compositor uses
+    `/dev/fb0`. Our kernel never takes master from an open file; a driver that does (Linux under logind) refuses a
+    commit or `DIRTYFB` with `EACCES`, and then frames wait. `SET_MASTER` is tried again only on an event: the next
+    frame that has something to show, or a DRM uevent; with master back the next frame sets the mode and redraws the
+    whole screen. No timer.
+  - `output/framebuffer/`: `/dev/fb0` through the fbdev ioctls. Frames are drawn into a shadow image (the fbdev memory
+    is often video memory, slow to read) and the damage is copied out at once; the frame counts as shown one refresh
+    (16 ms) later.
+  - The choice at start: KMS when a card has a connected connector, except on the firmware's display-only scanout
+    (`simpledrm`) while `/dev/fb0` works, which shows the same pixels without dumb buffers and full-frame copies; then `/dev/fb0`; then KMS on the firmware scanout. A native driver that takes the display and releases
+    `/dev/fb0` therefore gets KMS. The log says which: `[wayland] output 1280x800 on /dev/dri/card0 (KMS)` (the chosen card) or
     `on /dev/fb0`, and `[wayland] KMS: atomic commits, hardware cursor plane`.
 - Input: every keyboard and pointer in `/dev/input/` (`EVIOCGBIT`: relative or absolute axes, or the key `KEY_A`),
   handled by event type (relative and absolute motion, buttons, wheel, keys), so mice and tablets need no sorting;
@@ -204,8 +223,8 @@ The release ISO carries `/usr/bin/ocarina-compositor` (it tells init it is ready
 [init.md](../kernel/init.md)), `/usr/bin/ocarina-setup` (the `setup` service, `after=compositor`), the toolkit and its libraries as `lib:` boot modules, the font,
 the keymaps, the icon pack, the logo, and the licence texts of the icons, the font and HarfBuzz in
 `/usr/share/licenses/` (files on the ISO, not modules). `make iso-wayland-test` adds the test client as a service
-(`ocarina-wayland-test.iso`) and leaves out the `drm_test` service, which would hold DRM master during the idle
-measurement; `make test` step 29 boots it ([testing.md](../testing.md)). The KMS backend uses the Linux DRM UAPI
+(`ocarina-wayland-test.iso`) and leaves out the `drm_test` service (the compositor would wait for it to exit, and step 3
+runs it already); `make test` step 29 boots it ([testing.md](../testing.md)). The KMS backend uses the Linux DRM UAPI
 headers (`<drm/drm.h>`, `<drm/drm_mode.h>`) of the build host directly, not libdrm.
 
 ## Status
@@ -215,9 +234,11 @@ Compositor: `distribution/desktop/wayland_compositor/` (`main.c`, `surface.c`, `
 `wl_shm`, `wl_output` 4, `wl_seat` 7, `xdg_wm_base` 2 with toplevels, fullscreen, move, resize, maximize, minimize and
 snapping; popups are dismissed at once). `distribution/userspace/wayland_test/` is the boot check: an upstream
 libwayland-client window that must get a configure, a frame callback, keyboard focus and the keymap; then it finds the
-compositor through `SO_PEERCRED`, waits 5 s for the shell to start and sends SIGUSR1 before and after 3 idle seconds.
-`make test` step 29 runs it on `/dev/fb0` (standard VGA) and on KMS (virtio-gpu, with a QMP screendump) and allows at
-most 20 frames in the idle wait ([testing.md](../testing.md)).
+compositor through `SO_PEERCRED` and sends it SIGUSR1 once a second, 30 times. `make test` step 29 runs it on
+`/dev/fb0` (standard VGA) and on KMS (virtio-gpu, with a QMP screendump); in the reports it takes the first second in
+which start-up has settled (the shell's taskbar and desktop layers mapped, no frame since the report before) and
+requires no frame in the 3 seconds after it, skipping a window that holds the taskbar clock's minute tick
+([testing.md](../testing.md)).
 
 Setup wizard ([setup-wizard.md](setup-wizard.md)): all 14 pages, every answer saved and applied, the install through
 `ocarina-install`; `make test` step 2 checks the first page change and step 38 walks every page, installs and boots the

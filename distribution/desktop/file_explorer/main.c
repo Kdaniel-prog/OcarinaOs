@@ -141,11 +141,12 @@ static int explorer_key(const toolkit_key_t *key, void *context) {
     }
 }
 
-static void folder_changed(int descriptor, void *context) {
+static int folder_changed(int descriptor, void *context) {
     char buffer[EVENT_BUFFER_SIZE] __attribute__((aligned(__alignof__(struct inotify_event))));
     while (read(descriptor, buffer, sizeof(buffer)) > 0) {}
     explorer_t *explorer = context;
     if (explorer->renaming < 0) explorer_refresh(explorer);
+    return 1;
 }
 
 /* A file argument (a recent file from Start) opens its folder with the file selected. */

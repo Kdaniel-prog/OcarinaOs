@@ -39,6 +39,7 @@ typedef struct {
     char   server[NETWORK_HOST_CAPACITY];    /* the server that answered */
     char   time_zone[TIME_ZONE_NAME_LIMIT];  /* the zone the location service named */
     int    clock_failed;
+    char   status[STATUS_CAPACITY];          /* the status file as last written */
 } state_t;
 
 static time_t monotonic_seconds(void) {
@@ -93,12 +94,15 @@ static void settings_read(settings_t *settings) {
     server_add(settings, DEFAULT_SERVER);
 }
 
-static void status_write(const settings_t *settings, const state_t *state) {
+/* Only a changed status is written: the taskbar wakes and redraws on every write to /run/ocarina. */
+static void status_write(const settings_t *settings, state_t *state) {
     char text[STATUS_CAPACITY];
     const char *clock = !settings->clock_automatic ? "off" : state->clock_failed ? "unreachable" : state->synchronized_at ? "synchronized" : "waiting";
     int length = snprintf(text, sizeof(text), "clock=%s\nsynchronized_at=%lld\nserver=%s\ntime_zone=%s\n", clock,
                           (long long)state->synchronized_at, state->server, settings->time_zone_automatic ? state->time_zone : "");
+    if (strcmp(text, state->status) == 0) return;
     if (text_file_replace(STATUS_FILE, text, (size_t)length) < 0) fprintf(stderr, "[time-sync] cannot write %s: %s\n", STATUS_FILE, strerror(errno));
+    else snprintf(state->status, sizeof(state->status), "%s", text);
 }
 
 static int backoff(int *retry) {

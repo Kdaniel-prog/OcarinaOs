@@ -12,8 +12,7 @@
 #define WINDOW_WIDTH  480
 #define WINDOW_HEIGHT 320
 #define TIMEOUT_ROUNDS 2000
-#define SETTLE_SECONDS 5     /* the shell starts meanwhile */
-#define IDLE_SECONDS   3
+#define FRAME_REPORT_COUNT 30   /* one a second: make test finds the second start-up settled and 3 idle seconds after it */
 
 typedef struct {
     struct wl_compositor *compositor;
@@ -119,7 +118,7 @@ static int wait_for(struct wl_display *display, const int *condition) {
     return *condition;
 }
 
-/* The compositor logs its presented frames on SIGUSR1: before and after an idle wait, so make test sees no flip storm. */
+/* The compositor logs its presented frames on SIGUSR1, here once a second: make test sees that an idle desktop shows none. */
 static void idle_frames_report(struct wl_display *display) {
     struct ucred compositor;
     socklen_t length = sizeof(compositor);
@@ -127,13 +126,12 @@ static void idle_frames_report(struct wl_display *display) {
         perror("[wayland-test] SO_PEERCRED");
         return;
     }
-    sleep(SETTLE_SECONDS);
-    kill(compositor.pid, SIGUSR1);
-    wl_display_roundtrip(display);
-    sleep(IDLE_SECONDS);
-    kill(compositor.pid, SIGUSR1);
-    wl_display_roundtrip(display);   /* the compositor's report comes before our line */
-    printf("[wayland-test] idle for %d s\n", IDLE_SECONDS);
+    for (int report = 0; report < FRAME_REPORT_COUNT; report++) {
+        kill(compositor.pid, SIGUSR1);
+        wl_display_roundtrip(display);
+        sleep(1);
+    }
+    printf("[wayland-test] frame reports done\n");
 }
 
 int main(void) {

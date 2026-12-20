@@ -453,8 +453,7 @@ static void sources_dispatch(toolkit_window_t *window, const struct pollfd *read
         for (int source = 0; source < window->source_count; source++) {
             if (window->sources[source].descriptor != ready[index].fd) continue;
             toolkit_source_t found = window->sources[source];
-            found.ready(found.descriptor, found.context);
-            window->redraw_requested = 1;
+            if (found.ready(found.descriptor, found.context)) window->redraw_requested = 1;
             break;
         }
     }

@@ -162,11 +162,12 @@ static void item_create(desktop_t *desktop, int is_folder) {
 
 /* ── Watching ~/Desktop and the Trash ──────────────────────────────────── */
 
-static void folders_changed(int descriptor, void *context) {
+static int folders_changed(int descriptor, void *context) {
     char buffer[EVENT_BUFFER_SIZE] __attribute__((aligned(__alignof__(struct inotify_event))));
     while (read(descriptor, buffer, sizeof(buffer)) > 0) {}
     desktop_t *desktop = context;
     if (desktop->renaming < 0) icons_scan(desktop);
+    return 1;
 }
 
 static void folders_watch(desktop_t *desktop) {

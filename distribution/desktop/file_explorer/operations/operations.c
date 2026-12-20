@@ -125,7 +125,7 @@ static void paste_child(FILE *clipboard, const char *folder, int cut, int report
     _exit(0);
 }
 
-static void paste_finished(int descriptor, void *context) {
+static int paste_finished(int descriptor, void *context) {
     explorer_t *explorer = context;
     unsigned char failures = 255;
     ssize_t length = read(descriptor, &failures, 1);
@@ -136,6 +136,7 @@ static void paste_finished(int descriptor, void *context) {
     else if (length == 1) explorer_status(explorer, "%u %s could not be pasted", failures, failures == 1 ? "item" : "items");
     else explorer_status(explorer, "Pasting stopped before the end");
     explorer_refresh(explorer);
+    return 1;
 }
 
 void operations_paste(explorer_t *explorer) {

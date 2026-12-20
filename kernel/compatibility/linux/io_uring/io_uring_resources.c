@@ -114,7 +114,7 @@ static void file_table_free(io_uring_file_table_t *table) {
 static int64_t file_lookup(int32_t fd, open_file_t **file) {
     *file = NULL;
     if (fd == -1) return 0;
-    open_file_t *found = fd_get_reference(fd_table_current(), fd);
+    open_file_t *found = fd_get_current_reference(fd);
     if (found && io_uring_is_ring_file(found)) { open_file_release(found); found = NULL; }
     if (!found) return -EBADF;
     *file = found;
@@ -385,7 +385,7 @@ static int64_t eventfd_register(io_uring_ring_t *ring, uint64_t fd_address, uint
     if (count != 1) return -EINVAL;
     if (ring->eventfd) return -EBUSY;
     if (copy_from_user(&fd, fd_address, sizeof(fd)) < 0) return -EFAULT;
-    open_file_t *file = fd_get_reference(fd_table_current(), fd);
+    open_file_t *file = fd_get_current_reference(fd);
     if (!file) return -EBADF;
     if (!open_file_is_eventfd(file)) { open_file_release(file); return -EINVAL; }
     ring->eventfd       = file;

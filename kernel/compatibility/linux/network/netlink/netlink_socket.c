@@ -884,6 +884,15 @@ static const file_operations_t netlink_operations = {
     .read = socket_file_read, .write = socket_file_write, .poll = netlink_poll, .ioctl = netlink_ioctl, .release = netlink_release,
 };
 
+/* The observers and the generic family are global state that netlink keeps under the kernel lock. */
+static void observers_register(int protocol) {
+    kernel_lock_acquire();
+    network_interface_set_change_observer(interface_changed);
+    ipv6_set_address_observer(ipv6_address_changed);
+    if (protocol == NETLINK_GENERIC) firewall_netlink_register();
+    kernel_lock_release();
+}
+
 int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_file_t **file) {
     if (type != SOCK_RAW && type != SOCK_DGRAM) return -ESOCKTNOSUPPORT;
     if (protocol != NETLINK_ROUTE && protocol != NETLINK_KOBJECT_UEVENT && protocol != NETLINK_GENERIC) return -EPROTONOSUPPORT;
@@ -895,9 +904,7 @@ int netlink_socket_create(int type, int protocol, uint32_t status_flags, open_fi
     socket->common.type = type;
     socket->common.protocol = protocol;
     inet_options_initialize(&socket->socket_options, 0, NETLINK_BUFFER_DEFAULT, NETLINK_BUFFER_DEFAULT);
-    network_interface_set_change_observer(interface_changed);
-    ipv6_set_address_observer(ipv6_address_changed);
-    if (protocol == NETLINK_GENERIC) firewall_netlink_register();
+    observers_register(protocol);
     *file = socket_file_create(&netlink_operations, &socket->common, status_flags);
     if (!*file) { kfree(socket); return -ENOMEM; }
     return 0;

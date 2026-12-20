@@ -108,7 +108,7 @@ from `root=PARTUUID=` on the kernel command line.
 3. mounts it as `/` (`vfs_mount("/", ...)`: the new root replaces the old root dentry; the boot ramfs stays alive);
 4. creates `/sys /dev /proc /run /tmp /mnt` on the new root if missing and mounts the boot ramfs directories of the same name
    on them, so `/sys`, `/dev`, `/proc` (and the cgroup mount below `/sys`) survive and `/run`, `/tmp` stay in RAM;
-5. marks the device mounted, so `disk_mount_all` does not mount it a second time at `/mnt/<device>`.
+5. keeps the device claimed (`block_device_claim` in `disk_mount_at`), so `disk_mount_all` does not mount it a second time at `/mnt/<device>`.
 
 Failures (no partition with that GUID, unknown filesystem, anything but `PARTUUID=`) are logged as
 `[VFS] root=...: ..., staying on the boot ramfs`; without modules init then fails to start and the kernel panics as before.
@@ -118,7 +118,7 @@ module lines, so the installed system holds no copy of the programs in RAM.
 ## `mount(2)`
 `mount(source, target, fstype, 0, NULL)` for a block device node: needs `CAP_SYS_ADMIN`, flags must be 0 (`EINVAL`), `fstype` and
 `data` are ignored and the filesystem is probed (`ext2/3/4`, exFAT, NTFS, FAT), `ENOTBLK` for other sources, `EBUSY` when the
-device is mounted, `EINVAL` when no filesystem is found.
+device is mounted or swap (one claim per device, taken atomically before the probe), `EINVAL` when no filesystem is found.
 
 ## `umount2(2)`
 `umount2(target, 0)` needs `CAP_SYS_ADMIN`; other flags (`MNT_FORCE`, `MNT_DETACH`, `MNT_EXPIRE`, `UMOUNT_NOFOLLOW`) give `EINVAL`.
@@ -135,7 +135,7 @@ device is mounted, `EINVAL` when no filesystem is found.
    commit thread's list under `commit_list_lock`, which the thread holds across a commit pass, and removes
    `/proc/fs/jbd2/<device>-<inode>/`.
 4. On success the filesystem has freed its nodes and volume; the VFS drops the mount's dentries and frees the table slot, which
-   the next mount reuses. `disk_unmount` clears the device's `mounted` flag and drops the mount's device reference, so
+   the next mount reuses. `disk_unmount` gives the device's claim back (`block_device_unclaim`) and drops the mount's device reference, so
    `BLKRRPART` works again. The kernel logs `[VFS] Unmounted <path>`.
 
 `/proc/mounts` and `/proc/self/mountinfo` name a volume's source `/dev/<device>`, which is how the installer finds the mounts of its

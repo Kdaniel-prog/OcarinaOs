@@ -15,8 +15,8 @@ whose command line starts with `/` is installed at that absolute path in the ram
    (below), so it sleeps in the kernel when idle (no polling, no timer when no restart is pending).
 2. Creates `/run/ocarina` and makes `/tmp` mode `1777`.
 3. Reads every file in `/etc/ocarina/services/` (at most 16) and starts them in name order, but never before the
-   services named in their `after=` line are ready: a service is ready when it has started, or, with `ready=notify`, when
-   it has written a line to the readiness pipe. A dependency cycle never starts.
+   services named in their `after=` line are ready: a service is ready when it has started, with `ready=exit` when it has exited, or, with `ready=notify`, when
+   it has written a line to the readiness pipe. A name without a service file counts as ready; a dependency cycle never starts.
 4. Each service runs in its own session (`setsid`) with an empty signal mask and the environment
    `XDG_RUNTIME_DIR=/tmp HOME=/ PATH=/usr/bin:/bin`. Its PID is written to `/run/ocarina/<name>.pid` and removed when
    it exits. Serial log lines: `[init] started <name> (pid N)`, `[init] <name> exited with status N` or
@@ -35,6 +35,7 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 |-----|---------|
 | `command=` | Absolute path and up to 7 arguments, separated by spaces (required) |
 | `after=` | Up to 4 service names that must be ready first |
+| `ready=exit` | Ready only once it has exited, whatever its status (systemd's `Type=oneshot`): for a job that must finish before its dependants start, like `drm_test`, which holds DRM master while it runs; init logs `[init] <name> is ready` |
 | `ready=notify` | Ready only once it says so (like s6's `notification-fd` and systemd's `Type=notify`): it gets a pipe as descriptor 3 and `OCARINA_READY_FD=3`, and writes one line there when it serves; init logs `[init] <name> is ready`. Each run gets a new pipe |
 | `restart=` | `never` (default), `on-failure` (exit status not 0, or killed by a signal), `always` |
 | `oom_protect=yes` | The OOM killer never picks it (`oom_score_adj` -1000) |
@@ -42,8 +43,8 @@ One file per service in `distribution/boot/services/`, installed as `/etc/ocarin
 | `progress=yes` | The boot splash: started first, reads the progress lines (see below); never restarted |
 | `display=yes` | Takes over the screen: starts only after the splash has exited |
 
-Shipped services: `splash` (`progress=yes`), `hello`, `drm_test`, `alsa_test`, `uevent_test` (run once), `compositor`
-(`/usr/bin/ocarina-compositor`, `restart=always`, `display=yes`, `ready=notify` once its Wayland socket listens, [compositor.md](../desktop/compositor.md)),
+Shipped services: `splash` (`progress=yes`), `hello`, `drm_test` (`ready=exit`), `alsa_test`, `uevent_test` (run once), `compositor`
+(`/usr/bin/ocarina-compositor`, `after=drm_test`, so it takes DRM master once, on a free card; `restart=always`, `display=yes`, `ready=notify` once its Wayland socket listens, [compositor.md](../desktop/compositor.md)),
 `setup` (`/usr/bin/ocarina-setup`, `after=compositor mounts`, `restart=on-failure`, `ready=notify` once setup is over),
 `desktop` and `taskbar` (`after=compositor setup`, [setup-wizard.md](../desktop/setup-wizard.md#services));
 `installer` (idle unless the boot entry has `ocarina.install=`, [installer.md](../desktop/installer.md)).

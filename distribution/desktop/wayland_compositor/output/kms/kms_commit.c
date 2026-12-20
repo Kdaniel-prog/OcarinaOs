@@ -96,8 +96,8 @@ static int64_t atomic_commit(kms_device_t *device, int frame, int cursor) {
         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
     }
     if (frame) {
-        const kms_buffer_t *back = &device->buffers[!device->front];
-        plane_geometry_t geometry = { back->framebuffer_id, back->width, back->height, 0, 0, 0, 0 };
+        const kms_buffer_t *drawn = &device->buffers[device->drawn];
+        plane_geometry_t geometry = { drawn->framebuffer_id, drawn->width, drawn->height, 0, 0, 0, 0 };
         request_add_plane(&request, &device->pipe.primary, device->pipe.crtc_id, &geometry);
     }
     if (cursor) request_add_cursor(&request, device);
@@ -137,7 +137,7 @@ static void legacy_cursor_result(kms_device_t *device, int64_t result) {
 /* SETCRTC sets the mode and shows the frame at once (no event); later frames flip on vblank. */
 static int64_t legacy_commit(kms_device_t *device) {
     kms_pipe_t *pipe = &device->pipe;
-    uint32_t framebuffer_id = device->buffers[!device->front].framebuffer_id;
+    uint32_t framebuffer_id = device->buffers[device->drawn].framebuffer_id;
     if (!device->modeset_needed) {
         struct drm_mode_crtc_page_flip flip = { .crtc_id = pipe->crtc_id, .fb_id = framebuffer_id, .flags = DRM_MODE_PAGE_FLIP_EVENT };
         return kms_ioctl(device->card, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
@@ -149,7 +149,7 @@ static int64_t legacy_commit(kms_device_t *device) {
     int64_t result = kms_ioctl(device->card, DRM_IOCTL_MODE_SETCRTC, &crtc);
     if (result) return result;
     device->modeset_needed = 0;
-    device->front = !device->front;
+    device->front = device->drawn;
     device->frame_waiting = 0;
     device->cursor.image_dirty = 1;
     output_presented_after_refresh(device->compositor);
@@ -198,22 +198,9 @@ void kms_flip_completed(kms_device_t *device) {
     device->commit_in_flight = 0;
     if (device->frame_in_flight) {
         device->frame_in_flight = 0;
-        device->front = !device->front;
+        device->front = device->drawn;
         output_presented(device->compositor);
     }
-    kms_commit_next(device);
-}
-
-/* The damage goes into the back buffer together with what changed while that buffer was on the screen. */
-void kms_present(compositor_t *compositor, pixman_region32_t *damage) {
-    kms_device_t *device = &kms_device;
-    for (int index = 0; index < KMS_BUFFER_COUNT; index++)
-        pixman_region32_union(&device->buffers[index].stale, &device->buffers[index].stale, damage);
-    if (!device->master || !device->connected) { output_presented_after_refresh(compositor); return; }
-    kms_buffer_t *back = &device->buffers[!device->front];
-    output_copy_to(compositor, back->image, &back->stale);
-    pixman_region32_clear(&back->stale);
-    device->frame_waiting = 1;
     kms_commit_next(device);
 }
 

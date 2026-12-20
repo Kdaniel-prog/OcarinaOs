@@ -37,7 +37,7 @@ static void mode_blob_destroy(kms_device_t *device) {
     device->mode_blob = 0;
 }
 
-/* Another display or mode: new buffers when the size changed, then a modeset with the next frame. */
+/* Another display or mode: a new buffer when the size changed, then a modeset with the next frame. */
 static void display_connected(kms_device_t *device, const kms_pipe_t *pipe) {
     int resized = pipe->mode.hdisplay != device->pipe.mode.hdisplay || pipe->mode.vdisplay != device->pipe.mode.vdisplay;
     device->modeset_needed = 1;   /* nothing (a cursor move) is committed to the old pipe meanwhile */
@@ -46,11 +46,12 @@ static void display_connected(kms_device_t *device, const kms_pipe_t *pipe) {
     kms_output_mode_apply(device);
     if (resized) {
         kms_buffers_destroy(device);
-        if (kms_buffers_create(device) < 0 || output_resize(device->compositor, pipe->mode.hdisplay, pipe->mode.vdisplay) < 0) {
+        if (kms_buffers_create(device) < 0) {
             fprintf(stderr, "[wayland] KMS: no memory for a %ux%u screen\n", pipe->mode.hdisplay, pipe->mode.vdisplay);
             device->connected = 0;
             return;
         }
+        output_resize(device->compositor, pipe->mode.hdisplay, pipe->mode.vdisplay);
     }
     device->connected = 1;
     kms_display_restart(device);
@@ -58,7 +59,7 @@ static void display_connected(kms_device_t *device, const kms_pipe_t *pipe) {
 
 static void connectors_reprobe(kms_device_t *device) {
     kms_pipe_t pipe;
-    if (kms_pipe_choose(device, &pipe) < 0) { display_disconnected(device); return; }
+    if (kms_pipe_choose(device->card, device->atomic, &pipe) < 0) { display_disconnected(device); return; }
     if (device->connected && pipe_same(&pipe, &device->pipe)) return;
     display_connected(device, &pipe);
 }
@@ -72,7 +73,10 @@ static int uevent_readable(int socket, uint32_t mask, void *data) {
         message[length] = '\0';
         hotplug |= uevent_is_drm_hotplug(message, (size_t)length);
     }
-    if (hotplug) connectors_reprobe(data);
+    if (!hotplug) return 0;
+    kms_device_t *device = data;
+    if (!device->master) kms_master_regain(device);
+    connectors_reprobe(device);
     return 0;
 }
 

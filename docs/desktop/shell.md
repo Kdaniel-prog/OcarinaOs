@@ -87,7 +87,8 @@ shrinks back to its 48 px row when they close, so the rest of the screen gets th
 ### Tray
 The right end shows the keyboard layout ("HU", from `/run/ocarina/keyboard-layout`, which the compositor writes after
 every switch), the network state (wired, wireless or none, from netlink link and address events) and the date and time
-(`clock.conf`, again on every change). Each part opens its Settings page: keyboard, network, or date and time.
+(`clock.conf`, again on every change). The tray redraws only when one of them really changed, not on every write to
+`/run/ocarina` (init's PID files) or every netlink event. Each part opens its Settings page: keyboard, network, or date and time.
 
 ### Start menu
 The Start button and a tap of the Windows key open the menu of

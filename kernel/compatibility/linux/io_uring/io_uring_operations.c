@@ -198,7 +198,7 @@ static int64_t accept_attempt(io_uring_request_t *request) {
     open_file_t *accepted;
     int64_t result = socket_accept(request->file, &(socket_accept_t){ entry->addr, entry->addr2, entry->accept_flags }, &accepted);
     if (result < 0) return result;
-    if (!entry->file_index) return fd_install(fd_table_current(), accepted, 0, (entry->accept_flags & SOCK_CLOEXEC) != 0);
+    if (!entry->file_index) return fd_install_current(accepted, (entry->accept_flags & SOCK_CLOEXEC) != 0);
     result = io_uring_fixed_file_install(request->ring, accepted, entry->file_index);
     open_file_release(accepted);
     return result;
@@ -341,12 +341,13 @@ static int close_prepare(io_uring_request_t *request) {
 static int64_t close_issue(io_uring_request_t *request) {
     const struct io_uring_sqe *entry = &request->entry;
     if (entry->file_index) return io_uring_fixed_file_remove(request->ring, entry->file_index - 1);
-    fd_table_t *files = fd_table_current();
+    fd_table_t *files = fd_table_current_reference();
     open_file_t *file = fd_get_reference(files, entry->fd);
     int ring_file = file && io_uring_is_ring_file(file);
     if (file) open_file_release(file);
-    if (!file || ring_file) return -EBADF;
-    return fd_close(files, entry->fd);
+    int64_t result = !file || ring_file ? -EBADF : fd_close(files, entry->fd);
+    if (files) fd_table_release(files);
+    return result;
 }
 
 static int cancel_prepare(io_uring_request_t *request) {

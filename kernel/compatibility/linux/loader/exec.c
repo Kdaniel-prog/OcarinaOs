@@ -6,7 +6,7 @@
 #include "elf_loader.h"
 #include "hal/cpu/gdt.h"
 #include "sched/sched.h"
-#include "sched/kernel_lock.h"
+#include "vfs/vfs_lock.h"
 #include "mm/heap/heap.h"
 #include "mm/physical/pmm.h"
 #include <stddef.h>
@@ -103,14 +103,20 @@ static void release_fpu_and_tls(void) {
     msr_write(MSR_KERNEL_GS_BASE, 0);
 }
 
-static void kill_other_threads(linux_process_t *process, thread_t *self) {
+/* Claims the exec under the process lock, so two threads never both kill the others; -EAGAIN if one already did. */
+static int kill_other_threads(linux_process_t *process, linux_thread_t *self) {
     process_lock_acquire();
-    for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
-        if (thread == self || thread->state == THREAD_DEAD) continue;
-        thread->linux_thread->killed = 1;
-        linux_thread_kick(thread);
+    int refused = process->exec_in_progress || signal_fatal_pending(self);
+    if (!refused) {
+        process->exec_in_progress = 1;
+        for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
+            if (thread == self->thread || thread->state == THREAD_DEAD) continue;
+            thread->linux_thread->killed = 1;
+            linux_thread_kick(thread);
+        }
     }
     process_lock_release();
+    return refused ? -EAGAIN : 0;
 }
 
 static int other_threads_released(void *context) {
@@ -121,17 +127,17 @@ static int other_threads_released(void *context) {
 /* execve in a multi-threaded process (Linux de_thread): the others are killed, then freed by the reaper; a second exec fails. */
 static int stop_other_threads(linux_process_t *process) {
     linux_thread_t *self = linux_current_thread();
-    if (process->exec_in_progress || signal_fatal_pending(self)) return -EAGAIN;
-    process->exec_in_progress = 1;
-    kill_other_threads(process, self->thread);
-    int result = 0;
+    int result = kill_other_threads(process, self);
+    if (result < 0) return result;
     while (!other_threads_released(self->thread)) {
         if (linux_wait_queue_sleep_killable(&process->thread_released, other_threads_released, self->thread) == WAIT_INTERRUPTED) {
             result = -EAGAIN;
             break;
         }
     }
+    process_lock_acquire();
     process->exec_in_progress = 0;
+    process_lock_release();
     return result;
 }
 
@@ -276,15 +282,6 @@ static int exec_build(exec_plan_t *plan, vnode_t *file, const char *const *envp)
     return plan->stack_pointer < 0 ? (int)plan->stack_pointer : 0;
 }
 
-/* The new space is private to this call and file reads lock for themselves (docs/kernel/scheduler.md, stage 8). */
-static int exec_build_without_kernel_lock(exec_plan_t *plan, vnode_t *file, const char *const *envp) {
-    int held = kernel_lock_held();
-    if (held) kernel_lock_release();
-    int result = exec_build(plan, file, envp);
-    if (held) kernel_lock_acquire();
-    return result;
-}
-
 static void frame_reset(trap_frame_t *frame, uint64_t entry, uint64_t stack_pointer) {
     memory_set(frame, 0, sizeof(*frame));
     frame->rip    = entry;
@@ -313,7 +310,7 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
         linux_credentials_commit(plan->credentials.credentials);
     }
     io_uring_task_cancel(process);
-    process->execution_domain = plan->execution_domain;
+    __atomic_store_n(&process->execution_domain, plan->execution_domain, __ATOMIC_RELAXED);
     plan->space->brk_start = plan->space->brk_end = plan->image.main.image_end + plan->space->layout.brk_gap;
     if (process->files) fd_table_close_on_exec(process->files);
     signal_reset_on_exec(process);
@@ -326,9 +323,11 @@ static void exec_install(linux_process_t *process, exec_plan_t *plan, trap_frame
     }
     if (old_space) address_space_release(old_space);
     frame_reset(frame, plan->image.entry, (uint64_t)plan->stack_pointer);
+    process_lock_acquire();   /* setpgid, prctl and /proc read the image's names under it */
     process->executed = 1;
     string_copy(process->executable_path, plan->request->path, VFS_PATH_MAX);
     set_command_name(process, plan->request->path);
+    process_lock_release();
     linux_release_vfork_parent(process);
     exec_request_free(plan->request);
 }
@@ -343,18 +342,24 @@ int64_t linux_exec(linux_process_t *process, const char *path, const char *const
     memory_set(plan.request, 0, sizeof(*plan.request));
     plan.request->argv = argv;
     int is_current = process == linux_current_process();
+    vfs_lock_acquire();   /* chdir in another thread changes the cwd under it */
     int result = vfs_path_join(process->current_directory, path, plan.request->path);
+    vfs_lock_release();
     if (result < 0) return exec_fail(&plan, result);
     /* busybox runs its applets by executing itself through this magic link */
-    if (string_equal(plan.request->path, "/proc/self/exe")) string_copy(plan.request->path, process->executable_path, VFS_PATH_MAX);
+    if (string_equal(plan.request->path, "/proc/self/exe")) {
+        process_lock_acquire();
+        string_copy(plan.request->path, process->executable_path, VFS_PATH_MAX);
+        process_lock_release();
+    }
     vnode_t *file = executable_resolve(plan.request, &result);
     if (!file) return exec_fail(&plan, result);
     if (is_current)
         result = exec_credentials_compute(current_credentials(), file, linux_current_thread()->no_new_privileges,
                                           &plan.credentials);
-    plan.execution_domain = process->execution_domain &
+    plan.execution_domain = __atomic_load_n(&process->execution_domain, __ATOMIC_RELAXED) &
                             (plan.credentials.clear_personality ? ~(uint32_t)PER_CLEAR_ON_SETID : ~0U);
-    if (result == 0) result = exec_build_without_kernel_lock(&plan, file, envp);
+    if (result == 0) result = exec_build(&plan, file, envp);
     vnode_release(file);
     if (result == 0 && is_current) result = stop_other_threads(process);
     if (result < 0) return exec_fail(&plan, result);

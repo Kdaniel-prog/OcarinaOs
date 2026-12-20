@@ -79,17 +79,28 @@ static void network_read(tray_t *tray) {
     closedir(directory);
 }
 
-static void files_changed(int descriptor, void *context) {
+/* Init's PID files and other settings land in the same folders: only a changed layout or clock format redraws. */
+static int files_changed(int descriptor, void *context) {
     char buffer[NOTIFY_BUFFER] __attribute__((aligned(__alignof__(struct inotify_event))));
     while (read(descriptor, buffer, sizeof(buffer)) > 0) {}
-    layout_read(context);
-    clock_format_read(&((tray_t *)context)->clock);
+    tray_t *tray = context;
+    char layout[TRAY_LAYOUT_CAPACITY];
+    clock_format_t clock = tray->clock;
+    snprintf(layout, sizeof(layout), "%s", tray->layout);
+    layout_read(tray);
+    clock_format_read(&tray->clock);
+    return strcmp(layout, tray->layout) != 0 || clock.clock_24_hour != tray->clock.clock_24_hour ||
+           strcmp(clock.date_format, tray->clock.date_format) != 0;
 }
 
-static void network_changed(int descriptor, void *context) {
+/* Every address and link event of every adapter arrives here; only a changed tray icon redraws. */
+static int network_changed(int descriptor, void *context) {
     char buffer[NOTIFY_BUFFER];
     while (recv(descriptor, buffer, sizeof(buffer), MSG_DONTWAIT) > 0) {}
-    network_read(context);
+    tray_t *tray = context;
+    tray_network_t network = tray->network;
+    network_read(tray);
+    return tray->network != network;
 }
 
 static int netlink_open(void) {
