@@ -131,6 +131,7 @@ It runs on one thread (HarfBuzz is built with `HB_NO_MT`, so it needs no libstdc
   then the top and overlay layers. A fullscreen window on top covers the taskbar too, like a game on Windows, until Start
   or a taskbar menu (a surface that takes the keyboard exclusively) opens over it.
 - <a id="window-management"></a>Windows (`xdg_shell/`): toplevels with titles, app ids, interactive move and resize.
+  A new window opens in the middle of the usable area, each one a step lower and to the right, always fully inside it.
   Dragging a window to the left or right screen edge snaps it to that half, to the top edge maximizes it; a tinted box
   shows where it will land. Dragging a maximized or snapped window by its title bar gives back its old size under the
   pointer. Win+Left and Win+Right snap (and come back from the other half), Win+Up maximizes, Win+Down restores and then

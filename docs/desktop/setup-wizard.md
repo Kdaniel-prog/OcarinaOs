@@ -29,7 +29,8 @@ One folder per topic; the core stays at the top.
 
 ## Pages and navigation
 The sidebar lists the 14 steps of the mockup (`setup_step_t`); `pages[]` in `navigation.c` has a row for each. Done
-steps are ticked and take you back when clicked.
+steps are ticked and take you back when clicked. On a low screen (a 1366x768 laptop) the rows get shorter so all 14
+stay above the hints.
 
 A frame is: `navigation_apply` (a requested page change: the old page's `leave`, `setup_answers_save`,
 `setup_accessibility_apply`, the new step) → on a new page `toolkit_focus_reset`, its `enter` and the log line
