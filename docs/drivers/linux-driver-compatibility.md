@@ -13,50 +13,103 @@ after `make linux-compatibility-fetch`).
 
 ## GPU driver infrastructure
 
-The optional Linux compatibility ISO links Linux 6.18 drm_mm, drm_buddy, the DRM VMA offset manager,
-DMA fences (including array, chain and unwrap), dma_resv, the DRM scheduler, drm_exec,
-private GEM, GPUVM and the TTM system and range managers. Run
-`make linux-compatibility-fetch` before `make linux-compatibility-iso` after updating the source list.
-The stock kernel still serves /dev/dri through kernel/drm. The Linux driver shim has no DRM file
-table yet, so the linker omits the scheduler helper that looks up a syncobj by userspace handle.
+The Linux compatibility ISO links Linux 6.18's DRM core (`drm.ko`'s files), the KMS helpers (`drm_kms_helper`),
+GEM shmem, drm_exec, GPUVM, drm_buddy, drm_mm, the VMA offset manager, dma-buf with sync_file, DMA fences (array,
+chain, unwrap), dma_resv, the DRM scheduler, all of TTM (`drivers/gpu/drm/ttm` without the AGP backend), and two
+Linux DRM drivers: `virtio_gpu` (`drivers/gpu/drm/virtio`, GEM shmem) and `bochs` (`drivers/gpu/drm/tiny/bochs.c`,
+GEM VRAM helpers on TTM, QEMU's standard VGA `1234:1111`), all unmodified (`upstream/upstream.mk`, GPU-1).
 
-The shim runs deferred IRQ work on its event thread, supports state-selective task wakeups and
-implements reservation locking with wait-die and wound-wait contexts. After initcalls, graphics.c
-checks aligned address ranges, allocation and return of buddy blocks, waiting on a DMA reservation
-and dispatching a CPU completion through a DRM scheduler entity. The smoke check looks for
-`DRM range, buddy, DMA reservation and scheduler job`. These checks use ordinary RAM. They do
-not exercise a hardware ring, VRAM, native firmware loading or concurrent reservation contention.
+**`ocarina.drm=linux`** (boot parameter; `make linux-compatibility-iso` also writes `ocarina-linux-graphics.iso`
+with it set) hands the GPU to Linux: `kmain` does not start the native virtio-gpu driver, devfs makes no
+`kernel/drm` nodes, and `pci.c` delegates virtio-gpu (`1af4:1050`) and QEMU's standard VGA (`1234:1111`) to Linux. Upstream `virtio_pci` and
+`virtio_gpu` probe it, the DRM core registers minor 0 and the shim's devtmpfs makes `/dev/dri/card0` (`root:video`
+0660) and `/dev/dri/renderD128` (`root:render` 0666) for it. Without the parameter `kernel/drm` keeps the GPU
+([graphics.md](graphics.md)). Smoke step 7 boots the graphics ISO under UEFI with `-vga virtio`; `drm_test` opens
+card0 of Linux's DRM and runs its core KMS path there: connector probe, dumb buffer, `mmap`, `SETCRTC`,
+`DIRTYFB`, a page flip with its event, `CLOSEFB` and the restore (`[drm-test] KMS test passed, console restored`).
+The plane checks are driver-generic: an overlay plane, when the driver has one, shows a framebuffer through an atomic
+commit and keeps it alive after `CLOSEFB`; on virtio-gpu the legacy cursor ioctls upload, move and hide a cursor, and
+the cursor plane appears only after `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and follows atomic commits. `kernel/drm`'s
+own plane layout, formats and vblank timing are checked only on the native driver (Linux's virtio_gpu has no vblank
+interrupt). A second boot with `-vga std` runs the same KMS path on Linux's `bochs`, whose dumb buffers live in VRAM
+through TTM.
 
-The graphics address test takes a reference to a private GEM object, locks its reservation through
-drm_exec and checks GPUVM reserved regions, overlap rejection, interval lookup, removal and teardown.
-The linker selects private GEM and GPUVM entry points explicitly. A driver supplies its reservation
-object. File-backed GEM and the default GPUVM reservation object require Linux file release support.
-GPUVM tracks addresses in software. Each hardware backend still has to program its page tables.
+After the initcalls, `graphics/graphics.c` also checks aligned address ranges, buddy blocks, waiting on a DMA
+reservation, a CPU completion through a DRM scheduler entity, private GEM objects under drm_exec, and GPUVM reserved
+regions and lookups. These checks use ordinary RAM: no hardware ring, no VRAM, no native firmware loading.
 
-The page test maps two allocated pages in reverse order with a repeated page. It verifies aliasing,
-reverse translation and teardown. Scattered RAM mappings are supervisor-only and non-executable.
-Device BAR mappings keep their own cache policy. The bridge rejects a conflicting cache mode
-for RAM pages and only accepts frames belonging to the Linux page allocator.
+TTM (`graphics/graphics_memory.c` self-test): two test devices with `ttm_device_init`, a 16-page range manager whose
+"VRAM" is RAM (so every move can be checked byte by byte) and `ttm_bo_move_memcpy`. Objects move from VRAM to system
+memory and back through the page pool in cached, write-combined and uncached mode and through the DMA-coherent pool
+(`use_dma_alloc`), a fifth object evicts one of four that fill VRAM, and `ttm_device_swapout` copies a populated
+object to shmem and brings it back on its next mapping (`[linux] self-test: TTM moved buffers through cached,
+write-combined, uncached and DMA-coherent pools, evicted and swapped them`). What TTM needs from the shim:
+- `ttm_pool` caching: `set_pages_array_wc`/`uc` flush the caches (see "Write-combining"), `vmap` honours the
+  `pgprot`'s memory type, and DMA-coherent pages can be vmapped like shim pages.
+- Shrinkers (`memory/shrinker.c`): `shrinker_alloc`/`register`/`free` keep a list; OcarinaOs's system reclaim calls
+  `linux_compatibility_shrink` (`reclaim_set_cache_shrinker`) after the page cache, so TTM's pools give pages back under
+  memory pressure. A busy Linux lock skips the pass (`linux_compatibility_call_try_enter`): reclaim never waits for
+  Linux code that may itself wait for memory.
+- `split_page` (`pmm_split_block`), `si_meminfo`, folio locks, `shmem_read_mapping_page_gfp`, `clear_page_*`
+  (assembly: `asm/page_64.h` calls them with only `%rax`, `%rcx` and `%rdi` clobbered), `copy_page`, `memset_io`,
+  `vmf_insert_pfn_prot`, `drain_workqueue`, `queue_work_node`.
+- `shmem_writeout` fails: shim shmem pages have no swap device, so TTM's backup copies stay in RAM (they do leave the
+  GPU's pool, which is what `ttm_bo_shrink` needs). Swapping them out to zram is open.
 
-The graphics memory test uses a 16-page logical TTM aperture. It checks system resource accounting,
-bounded placements, exhaustion and reuse of a released interval. The shim rejects eviction with
-`-EBUSY` while a manager owns live resources. The I/O bridge supports write-combining mappings
-when requested and dispatches reservation callbacks to the device. No physical VRAM is allocated
-by these tests.
+Unmodified Mesa renders on Linux's `virtio_gpu` (smoke step 13 on the graphics ISO): libdrm finds the card through
+its `/sys` class devices, virgl draws the OpenGL ES triangle, and Venus draws the Vulkan one with blob resources
+mapped from the host-visible region. What is still open for GPU-1 is the default switch
+and the deletion of `kernel/drm` ([backlog](../backlog.md)).
 
-Upstream ttm_tt_create and ttm_tt_destroy dispatch to the backend under the buffer reservation. The TTM boot test covers repeat creation, unpopulation, final release and creation after destruction.
-
-Cached system buffers use zeroed kernel pages and upstream TTM kmap and vmap helpers.
-The boot test checks overlapping CPU mappings, clean repopulation, DMA mask rejection,
-retry and release. It maps two regions of an actual TTM page through a test device, checks
-the inclusive bus limit and rejects an overflowing offset, oversized segment and boundary
-crossing. It also checks that a failure on the second segment leaves the first untouched.
-These CPU-side checks exercise neither a hardware IOMMU nor device transfers. The default allocator rejects external pages,
-noncached backing and coherent DMA pools. Swap and backup are unsupported.
-
-Remaining integration includes DRM device and file lifetimes, TTM migration, buffer sharing,
-syncobj handles and GPU-specific backends. Mesa NVK needs nouveau kernel support. The NVIDIA open
-modules would require their own compatible userspace. Keep these paths distinct.
+### Files and device nodes
+Linux DRM, misc devices and Linux sockets are reached through files, so the shim implements the part of the Linux VFS
+it needs (`filesystem/file.c`, `filesystem/shmem.c`, `memory/mapping.c`, `system_call/user_access.c`) and the bridge
+maps them onto OcarinaOs objects (`kernel_bridge_files.c`):
+- **Character devices.** `register_chrdev` regions live in an xarray by major (dynamic majors as in
+  `fs/char_dev.c`). `device_add` of a device with a `devt` creates its node through the bridge, named by the class's
+  or type's `devnode` (`dri/card0`), as devtmpfs does. A device with a class also becomes a class device of the
+  OcarinaOs driver model below the PCI function it sits on (`/sys/class/drm/card0`, `/sys/dev/char/226:0`), so
+  libdrm's `drmGetDevices2` finds Linux's cards the way it finds `kernel/drm`'s. Opening the node opens a Linux `struct file` with the region's
+  operations (`chrdev_open`), and the bridge wraps it in a vnode. Nodes without a udev rule get devtmpfs's mode 0600.
+- **Misc devices.** `misc_register` (`device/misc_device.c`) registers the misc major once with an `open` that hands
+  the file the miscdevice's own operations, as `drivers/char/misc.c` does, and makes `/dev/<name>` and
+  `/sys/class/misc/<name>`. `/dev/uhid`'s node is marked `kernel_locked`: its reports reach native evdev, which still
+  relies on the kernel lock.
+- **Device attributes in sysfs.** A class device whose class has `dev_groups` (a backlight, a wiphy) becomes a class
+  device too, without a node. `device/attribute.c` collects the visible attributes of the unnamed groups of its class,
+  type and device (`is_visible` applied), and the bridge makes one sysfs file per attribute. A read or write retains the
+  OcarinaOs device, takes the Linux lock and calls the attribute's `show` (into a page of its own, for `sysfs_emit`) or
+  `store` (a NUL-terminated copy). `device_del` clears the file's Linux device under the same lock, so a late reader gets
+  `-ENODEV` instead of a freed device. Named groups (subdirectories) are not shown. `sysfs_notify` is Linux's stub
+  without `CONFIG_SYSFS`, which fits: native sysfs files never wake `poll`.
+- **Pseudo files.** `kern_mount`, `alloc_file_pseudo`, `anon_inode_getfile` (one shared inode) and `dentry_open`
+  build `struct file`s with Linux's own reference counting (`file_ref`); the last `fput` runs the driver's `release`,
+  then the dentry's `d_release` (dma-buf frees its buffer there) and the inode's `evict_inode`.
+- **Descriptors.** `get_unused_fd_flags` reserves a slot in the caller's OcarinaOs table with a placeholder,
+  `fd_install` replaces it with an open file of the Linux file's vnode (made on its first descriptor), and `fget`
+  returns the Linux file behind a descriptor. So dma-buf and sync_file descriptors pass through `SCM_RIGHTS`, `dup`
+  and `close` like any other file. The bridge references the descriptor table for each of these, since a lock-free
+  ioctl may race `close_range`'s unshare. The last release of a Linux file's vnode clears its wrapper under the Linux
+  lock, so an `fd_install` that finds the wrapper meanwhile revives the vnode instead of using a freed one.
+- **read, write, poll, ioctl** go to the file's `file_operations`, without the kernel lock (`lock_free`, which covers `ioctl` too):
+  each enters Linux code through `linux_compatibility_call_enter`, which takes the Linux lock. A Linux wait queue that `poll` registered on gets a hook
+  entry whose wake function wakes the vnode's OcarinaOs poll queue, so `poll`/`epoll` on a DRM fd sleeps until a
+  vblank or flip event arrives. `read` and `write` give the driver the kernel buffer the VFS passes, marked with
+  `linux_compatibility_kernel_buffer_enter` so `copy_*_user` uses it directly for the length of the call; drivers with
+  only `read_iter`/`write_iter` get a kernel-vector `iov_iter`. `readv` and `writev` make one call of all the vectors.
+- **Sockets.** A Linux socket's `struct file` comes from `anon_inode_getfile` too; its last `fput` releases the socket.
+- **mmap.** The vnode's `mmap_redirect` calls the driver's `mmap` with a `vm_area_struct` whose addresses are offsets
+  (the user address differs per process). `vmf_insert_pfn`, `vm_insert_page` and `remap_pfn_range` record frames in an
+  xarray by page index (a whole-area remap is one number); a user page fault asks the area's `fault` handler the first
+  time. Areas of a file are in an interval tree, so `unmap_mapping_range` finds them in O(log n).
+- **shmem.** `shmem_file_setup` makes a file whose pages are allocated zeroed on first use and kept in its xarray
+  page cache, so an untouched GEM object costs no memory.
+- **User memory.** `copy_from_user`, `copy_to_user`, `get_user`/`put_user` (the x86 register conventions of
+  `getuser.S`/`putuser.S`), `strncpy_from_user` and the `memdup_user` family (`system_call/user_access.c`) go through
+  `kernel/mm/virtual/user_memory.h`, so SMAP and fault handling are the kernel's; the Linux lock is dropped around
+  them ([bluetooth.md](bluetooth.md#user-memory)).
+- **Identity.** A user thread passing through runs as a temporary task with its process id and a `struct pid`, which
+  DRM keeps per client; `capable()` asks the caller's OcarinaOs credentials.
 
 ## Target Linux version
 - **Linux 6.18 LTS**, tag `v6.18` (`LINUX_UPSTREAM_TAG` in `kernel/driver_compatibility/linux/upstream/upstream.mk`).
@@ -86,29 +139,44 @@ modules would require their own compatible userspace. Keep these paths distinct.
   only `migrate_disable()` reads it, and Linux code never migrates here.
 - The output goes to `third_party/linux/build/`, ignored by git.
 
-### Threads and the kernel lock
-- Linux code assumes `CONFIG_SMP=n`: per-CPU data is a plain variable, spinlocks compile to nothing and `current` is
-  the per-CPU `current_task`.
-- That holds on the SMP kernel because Linux code runs only in kernel threads, and kernel code runs under the
-  **kernel lock** and is not preemptible ([scheduler.md](../kernel/scheduler.md)). A Linux thread gives the lock up only when
-  it blocks or yields, and sets `current_task` again when it runs.
-- Every kernel thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, and a kernel
-  thread that calls in (the network thread transmitting on a Wi-Fi netdev) gets one on its first call, and a user
-  thread gets a temporary one for the length of the call (`linux_compatibility_call_enter`). The bridge
-  keeps it in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current` from it on
-  every entry point and after bridge calls that may sleep (VFS reads for firmware).
+### Threads and the Linux lock
+- Linux code assumes `CONFIG_SMP=n`: per-CPU data (`current`, `__preempt_count`, the radix-tree preload pool) is one
+  plain variable, spinlocks compile to `preempt_disable` and RCU readers only disable preemption.
+- That holds on the SMP kernel because Linux code runs on **one CPU at a time, under the shim's own Linux lock**
+  (`linux_compatibility_lock_acquire` in `kernel_bridge.c`), never because of the kernel lock. The Linux lock is a
+  sleeping FIFO lock (`kernel/lib/locks/sleep_lock.h`), not recursive:
+  - shim threads take it in `linux_compatibility_task_main` before their first Linux instruction and keep it while
+    they run;
+  - every other thread takes it in `linux_compatibility_call_enter` (a user thread in a DRM ioctl or a Bluetooth socket
+    call, the network thread transmitting on a Wi-Fi netdev) unless it already holds it, and the outermost
+    `linux_compatibility_call_leave` drops it again; memory reclaim uses `linux_compatibility_call_try_enter`, which
+    gives up instead of waiting;
+  - it is dropped whenever a Linux thread sleeps or yields (`task_block`, `task_yield` in `scheduling.c`), and the
+    bridge drops it around calls that may sleep long or take the network lock (firmware reads, interface
+    registration) and around user copies that may fault ([bluetooth.md](bluetooth.md#locking-klock-1)); it is taken
+    back before Linux code continues, like the kernel lock across `schedule()`.
+- So the shim does not depend on the kernel lock: an entry from a system call that runs without the kernel lock (a
+  `lock_free` file such as a DRM node, an `AF_BLUETOOTH` socket or `/dev/vhci`, KLOCK-1) is as safe as one under it.
+- Lock order: the address-space locks, the network lock and the kernel lock come before the Linux lock
+  ([scheduler.md](../kernel/scheduler.md#lock-order)). Waiting for the Linux lock sleeps, which gives up the kernel
+  lock.
+- Interrupt handlers never run Linux code: the bridge's routine only marks the line and wakes its `irq` thread.
+- Every thread that runs Linux code has a `task_struct`: shim threads get theirs when they start, a kernel thread that
+  calls in gets one on its first call, and a user thread gets a temporary one for the length of the call, which
+  carries its process id and a `struct pid` (DRM keeps one per client). Kernel threads share one `signal_struct`. The
+  bridge keeps the task in `thread_t.linux_compatibility_task`; `linux_compatibility_current_refresh()` sets `current`
+  from it after every reacquisition of the Linux lock.
 - Shim threads have no fixed limit; each is a kernel process of its own, which the kernel services thread frees when
   the thread ends. Blocking with a non-zero preempt count (inside a spinlock, RCU read section or with bottom
   halves off) prints `BUG: scheduling while atomic` once.
-- `wake_up_process` always wakes the thread, even when its state already reads `TASK_RUNNING`: on another CPU the
-  sleeper's state store may not be visible yet, and the scheduler's wake permit makes the extra wake harmless. The
-  shim's own sleepers set their state with `linux_compatibility_set_current_state`, which adds the full barrier that
-  `set_current_state` lacks with `CONFIG_SMP=n`.
-- So "check a condition, then sleep" cannot race with a waker, and mutexes, rwsems, completions and wait queues need
-  no extra locking. A wake that arrives before the thread blocks is kept by the scheduler's wake permit.
+- `wake_up_process` always wakes the thread, even when its state already reads `TASK_RUNNING`: the scheduler's wake
+  permit makes the extra wake harmless, and a wake that arrives before the thread blocks is kept. So "check a
+  condition, then sleep" under the Linux lock cannot race with a waker, and mutexes, rwsems, completions, wait queues,
+  `ww_mutex` and SRCU need no lock of their own.
 - Sleeps with a timeout (`schedule_timeout`, `msleep`, the `linux-events` thread waiting for the next `timer_list`)
   block in `sched_block_current` with a nanosecond deadline, which arms a kernel timer event. Nothing polls.
-- When the kernel lock is split per subsystem, the shim needs its own lock with the same rules.
+- Linux code running on several CPUs at once needs `CONFIG_SMP=y`: real per-CPU areas, ticket spinlocks and tree RCU.
+  That is ticket SHIM-SMP in the backlog; until then the Linux lock is the shim's one lock.
 
 ### Symbol isolation
 - The shim and upstream objects are linked into one relocatable `third_party/linux/build/linux.o`
@@ -116,7 +184,13 @@ modules would require their own compatible userspace. Keep these paths distinct.
 - `upstream/isolate.sh` then checks that Linux code calls nothing in the OcarinaOs kernel except `linux_compatibility_*`
   bridge functions, and renames the few names both worlds define (`kmalloc`, `kfree`) to `linux_*` on the Linux side.
 - `jiffies` and `jiffies_64` are linker aliases of the kernel's `tick_count`, as `jiffies = jiffies_64` in Linux's own
-  `vmlinux.lds`.
+  `vmlinux.lds`. The kernel is tickless, so `tick_count` moves only on timer interrupts, scheduling and idle exit.
+  Every Linux read of the monotonic clock (`ktime_get`) moves it on too, so a thread busy in Linux code on an
+  otherwise idle machine never sees a stale `jiffies`.
+- Linux compares `jiffies` by signed difference, and L2CAP arms its connect timer at `jiffies + MAX_SCHEDULE_TIMEOUT`.
+  The timer tree's key is therefore the expiry clamped to at most `LONG_MAX / 2` ticks ahead, so such a timer sorts
+  last and never fires. Keyed by the raw value, it sorted first, hid every other timer, and `linux-events` spun on a
+  deadline that seemed to have passed.
 - The default kernel links no Linux code at all; `linux_compatibility_initialize` is a weak symbol there, and `kmain`
   prints `[linux] driver compatibility layer: no Linux drivers built in`.
 
@@ -126,20 +200,24 @@ modules would require their own compatible userspace. Keep these paths distinct.
         │  #include <linux/...>
  upstream headers (+ asm/bug.h override)        third_party/linux/source/include/, kernel/driver_compatibility/linux/include/asm/
         │  calls
- shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,graphics}/
+ shim implementation (Linux names)              kernel/driver_compatibility/linux/{runtime,memory,device,network,system_call,graphics}/
         │  calls only linux_compatibility_* (stdint types)
- kernel bridge                                  kernel/driver_compatibility/linux/kernel_bridge.{h,c}
+ bridges                                        kernel/driver_compatibility/linux/{kernel_bridge,device_bridge}.{h,c}, kernel_bridge_files.c
         │  calls
  OcarinaOs kernel: PMM/VMM, scheduler, shared PCI driver, VFS, serial
 ```
-- Shim folders: `runtime/` (modules, threads, workqueues, timers, RCU, printk, strings, firmware, crypto), `memory/`
-  (allocators, pages, page pools, DMA, MMIO), `device/` (device core, PCI, interrupts), `network/` (`sk_buff`,
-  net devices, NAPI, netlink), `graphics/` (DRM support). They include `driver_compatibility/linux/internal.h` by its
+- Shim folders: `runtime/` (modules, threads, kthread workers, workqueues, timers, RCU and SRCU, printk, strings, firmware, crypto, CPU features), `memory/`
+  (allocators, pages, page pools, DMA, MMIO, `mmap` areas), `device/` (device core, PCI, interrupts, I2C
+  transfers, misc devices, input), `filesystem/` (files, inodes, character devices, shmem), `network/` (`sk_buff`, net devices, NAPI,
+  netlink; `socket/` Linux socket families, `algorithm/` AF_ALG), `system_call/` (user memory,
+  `LINUX_COMPATIBILITY_CALL`, poll forwarding for code reached from system calls), `graphics/` (DRM support and self-tests). They include `driver_compatibility/linux/internal.h` by its
   path from `kernel/` (`-iquote kernel`).
-- **The bridge is the only shim file that includes OcarinaOs headers.** The kernel has its own `kmalloc(size)`,
+- **The bridges are the only shim files that include OcarinaOs headers** (`kernel_bridge.c` for memory, threads and
+  PCI; `kernel_bridge_files.c` for files, descriptors, device nodes and mappings; `device_bridge.c` for sockets,
+  input and user memory, see [bluetooth.md](bluetooth.md)). The kernel has its own `kmalloc(size)`,
   `kfree`, `virt_to_phys`, `phys_to_virt` and `pci_find_capability` with different signatures. Keeping the two header
   worlds apart, and renaming clashes in `linux.o`, means neither side has to rename anything.
-- The bridge header uses only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
+- The bridge headers use only plain C types, because Linux's `<linux/types.h>` and the kernel's `<stdint.h>` disagree
   on `uint64_t`.
 - Build (`upstream/upstream.mk`):
   - Shim files are built with the Linux headers as system headers and `-Wall -Wextra -Werror`: a shim warning stops
@@ -164,14 +242,21 @@ modules would require their own compatible userspace. Keep these paths distinct.
   3. runs the boot self-tests (see "Self-tests");
   4. sets up the one network namespace (`init_net`);
   5. builds `struct pci_dev`s for the delegated PCI devices;
-  6. runs the initcalls in level order, 0 to 7.
+  6. runs the initcalls in level order, 0 to 7, and then wakes the kernel thread that starts init
+     (`linux_compatibility_wait_for_drivers` in `kmain`'s `userspace_start`), so, as on Linux, init and its services
+     find the device nodes of the built-in drivers (`/dev/dri/card0` and `renderD128`) already there.
 - On the Linux-compat ISO the initcalls are: cfg80211 (registers nl80211), mac80211, `mac80211_hwsim` (two radios),
-  virtio-pci and virtio-rng.
+  the DRM core (its class and debugfs root), virtio-pci, virtio-rng, `virtio_gpu`, `bochs` and
+  the Wi-Fi PCI drivers.
 - `driver_register` and `device_add` match drivers to devices through the bus `match` and `probe` callbacks, as the
   Linux driver core does. On a match the shim logs `<bus> <device>: bound to driver <name>`.
+- `device_add` marks the device registered (`kobj.state_in_sysfs`, read by `device_is_registered`) and `device_del`
+  clears the mark. Callers such as Bluetooth's `hci_conn_del_sysfs` pick `device_unregister` or a bare `put_device`
+  from it. Without the mark, the last `put_device` freed a device that its parent's child list still linked.
 
 ### Delegation table
-- Only PCI devices listed in `delegated_devices[]` (`pci.c`) become visible to Linux drivers. Today these are virtio-rng
+- Only PCI devices listed in `delegated_devices[]` (`pci.c`) become visible to Linux drivers, plus virtio-gpu
+  `1af4:1050` (`delegated_graphics_devices[]`) when the kernel boots with `ocarina.drm=linux`. Today these are virtio-rng
   `1af4:1005` and `1af4:1044`, RTL8822CE `10ec:c822`/`10ec:c82f` (rtw88) and RTL8852AE `10ec:8852`/`10ec:a85a` (rtw89).
 - Without the table, upstream `virtio_pci` would claim virtio-net, virtio-blk and virtio-gpu, which have native
   OcarinaOs drivers.
@@ -189,13 +274,13 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | `dma_alloc_coherent`, `dma_set_mask_and_coherent` | `dma_allocate` under the device's `coherent_dma_mask` and any nonzero bus limit (PMM DMA32 zone for 32-bit masks), zeroed | Identity DMA, so bus address = physical address. Masks below 32 bits are refused. There are no bounce buffers and no IOMMU. |
 | `ioremap`, `ioremap_wc`, `iounmap`, `pci_iomap`, `ioread*`/`iowrite*` | `vmm_map_mmio`, `vmm_map_mmio_write_combining`, `vmm_unmap_mmio` | Port-I/O cookies follow `lib/iomap.c` (`PIO_OFFSET` 0x10000). Uncached or write-combining (PAT), 2 MiB pages where aligned, NULL when the window is full ([memory.md](../kernel/memory.md#dma-buffers-and-device-memory)). |
 | PCI config access, BARs, `pci_enable_device`, `pci_set_master`, capabilities | shared PCI driver `kernel/hal/bus/pci` | Legacy config space only. Extended capabilities (≥ 0x100) report "absent" until H1 brings ECAM. |
-| `pci_alloc_irq_vectors`, `request_irq` | `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=n`, so drivers ask for INTx; `pdev->irq` is `32 + device index`. See "Interrupts". |
+| `pci_alloc_irq_vectors`, `pci_irq_vector`, `pci_enable_msi`, `pci_enable_msix_range`, `request_irq` | `pci_enable_msix` / `pci_enable_msi` with `idt_allocate_vector` per vector; without vectors `pci_attach_interrupt_without_msix` (MSI, else INTx) | `CONFIG_PCI_MSI=y`. INTx is `32 + device index`, message vector *n* is `4096 + 32 × device index + n`. See "Interrupts". |
 | `task_struct`, `kthread`-style tasks, `current`, `schedule`, `wake_up_process` | `process_create(PERSONALITY_KERNEL)` + `thread_create` (every kernel stack is 16 KiB with a guard page below, as Linux drivers expect; never DMA from a stack buffer) | A per-thread table in the bridge maps the scheduler thread to its `task_struct`. |
-| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the kernel lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
-| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the kernel lock gives the mutual exclusion. |
+| `wait_queue_head`, `wait_event*`, `completion`, `mutex`, `rwsem` | thread block / wake on the scheduler, under the Linux lock | `wait_event` is upstream's macro; the shim implements `prepare_to_wait_event`, `__wake_up` and the sleeping locks. |
+| `spinlock_t`, `rwlock_t` | upstream `CONFIG_SMP=n` versions | They only disable preemption/interrupts; the Linux lock gives the mutual exclusion. |
 | RCU | `CONFIG_TINY_RCU`; `call_rcu` callbacks run on `linux-events` | Readers never sleep and no other Linux code runs while one is inside a read-side section, so `synchronize_rcu()` returns at once. |
 | `jiffies`, `HZ`, `msleep`, `schedule_timeout`, `timer_list` | `tick_count` (10 ms units, derived from the system clock) | A pending timer owns a node in an expiry-ordered `timerqueue` (O(log n) add and delete, O(1) earliest); `linux-events` runs the expired ones and sleeps until the earliest with one kernel timer event (`kernel/sched/timer.c`). Callbacks run on the `linux-events` thread. |
-| `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | Callbacks run at tick resolution (10 ms), enough for beacons (102.4 ms). Boot time = monotonic time; real time adds the CMOS offset. |
+| `hrtimer`, `ktime_get*` | upstream `lib/timerqueue.c` on `linux-events`; `system_timer_nanoseconds` | `linux-events` sleeps until the earliest hrtimer's nanosecond deadline (`sched_block_current` on the one-shot LAPIC timer), so callbacks run on time instead of on the next 10 ms tick. Boot time = monotonic time; real time adds the CMOS offset. |
 | tasklets | queue run on `linux-events` | A tasklet scheduled while disabled is dropped. |
 | raw notifier chains | `notifier.c` | Priority-ordered, locked by their users (rtnl). |
 | `udelay`, `ndelay` (`__udelay`, `__const_udelay`, `__ndelay`) | port `0x80` writes (about 1 µs each) | Short delays only, as in Linux. |
@@ -208,15 +293,25 @@ modules would require their own compatible userspace. Keep these paths distinct.
 | `workqueue_struct`, `queue_work`, `delayed_work` | one worker thread per queue, started lazily | Ordered and unbound queues share the same model. A queue whose worker cannot start hands its work to `system_wq`; `destroy_workqueue` lets the worker finish and exit. |
 | `xarray`, `idr`, `ida`, scatterlists, bitmaps | upstream `lib/` files | Built unmodified. |
 | `request_firmware` | VFS `vfs_lookup("/lib/firmware/<name>")` | See "Firmware". |
-| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
-| device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | sysfs attributes are accepted and ignored until there is a `/sys`. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
+| `printk`, `dev_*`, `pr_*`, `netdev_*` | The kernel log ([logging.md](../kernel/logging.md#kernel-log)), prefix `[linux] ` | `%pV`, `%pM`, `%pMR` and `%p` are supported. `KERN_*` levels become the record level (none: warning), `KERN_CONT` continues the line. `sscanf` knows `%d %u %x %n`. |
+| device model, devres, `kobject`, classes, `device_create`, faux devices, platform drivers | own lists | A class keeps its added devices for `class_find_device`. Class devices with a node or with `dev_groups` appear in `/sys` (see "Files and device nodes"); other sysfs attributes are accepted and ignored. Platform drivers are never matched (their one user, `mac80211_hwsim`, binds its devices itself). |
 | module parameters | compiled-in defaults | Nothing parses a Linux command line. |
+| `sock_register`, `struct socket`, `proto_ops`, `sk_*` callbacks, `sockfd_lookup` | `network/socket/` behind `kernel/compatibility/linux/network/driver_socket/` | Linux socket families become Linux-ABI socket families; buffers arrive as kernel copies ([bluetooth.md](bluetooth.md#sockets)). |
+| `AF_ALG` `ecb(aes)`, `cmac(aes)`; `crypto_kpp` `ecdh` | `network/algorithm/`, `runtime/crypto_kpp.c` on upstream `crypto/ecdh.c` | For BlueZ's emulator and SMP ([bluetooth.md](bluetooth.md#af_alg)). |
+| `misc_register`, `file_operations` | `device/misc_device.c` on the shim's character devices (`filesystem/file.c`, `kernel_bridge_files.c`) | `/dev/<name>` with the misc major, as `drivers/char/misc.c`; each open gets its own `struct file` ([bluetooth.md](bluetooth.md#character-devices)). |
+| `input_dev`, input handlers | `device/input.c` | Every Linux input device is a native `/dev/input/eventN` ([bluetooth.md](bluetooth.md#input-h36)). |
+| `copy_*_user`, `get_user`, `put_user`, `capable` | `system_call/user_access.c` on the kernel's user-memory helpers | ([bluetooth.md](bluetooth.md#user-memory)). |
 
 ### Interrupts
-- `request_threaded_irq` attaches the device's real interrupt through the bridge with
-  `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
-  MSI-X is never chosen, because the Linux driver (built with `CONFIG_PCI_MSI=n`) does not program its vectors.
-- The handler needs the kernel lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
+- `pci_alloc_irq_vectors` (`device/pci_vectors.c`) tries MSI-X, then one MSI vector, then INTx, as
+  `drivers/pci/msi/api.c` does. Each MSI-X entry gets its own IDT vector (`idt_allocate_vector`) and is programmed
+  with `pci_enable_msix`; at most 32 vectors per device. `pci_irq_vector` returns the vector's Linux interrupt number,
+  and `pci_free_irq_vectors` clears the enable bits (`pci_disable_message_interrupts`), turns INTx back on and
+  returns the IDT vectors. Affinity masks are ignored: Linux code runs on one CPU at a time.
+- `pci_enable_msix_range` accepts entries `0..n-1` in order, which is what every linked driver passes.
+- `request_threaded_irq` on a message vector only installs the line's signal; on the INTx number it attaches the
+  device's interrupt with `pci_attach_interrupt_without_msix`: MSI if the device has it, else INTx through the IOAPIC.
+- The handler needs the Linux lock, so it cannot run in interrupt context. The bridge's interrupt routine only marks
   the line pending and wakes the line's own `irq` thread, which runs the handler and the threaded handler. A threaded
   handler that sleeps therefore stalls no timer, tasklet or other interrupt line.
 - `free_irq` and `disable_irq` wait for the handler pass that is running (`synchronize_irq`). `free_irq` first marks
@@ -225,7 +320,8 @@ modules would require their own compatible userspace. Keep these paths distinct.
 - A level-triggered INTx would fire again at once, so the bridge sets the device's *Interrupt Disable* command bit
   until the handler has run (the trick VFIO uses for INTx). MSI is edge-triggered and needs no masking.
 - The `irq` threads and `linux-events` block when nothing is pending: no polling, no periodic wakeups.
-- Smoke step 7 checks `(1af4:1005) interrupt: INTx` (virtio has MSI-X only, so it falls back to INTx).
+- Smoke step 7 checks both paths: virtio-rng with `vectors=0` (no MSI-X) on `(1af4:1005) interrupt: INTx`, and
+  Linux virtio-gpu with one MSI-X vector per queue plus config (`virtio-pci 0000:00:01.0: 3 MSI-X vectors`).
 
 ### Pages, vmemmap and page pools
 Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `compound_head`, the `page->pp` fields) run unchanged on our frames.
@@ -263,6 +359,72 @@ Linux inlines (`page_to_pfn`, `pfn_to_page`, `page_address`, `page_ref_*`, `comp
   page pool for a recycled pool page (`pp_recycle`) and to `page_frag_free` otherwise.
   `skb_add_rx_frag` still copies the fragment into the linear part, then drops its page reference the same way.
 
+### I2C and DDC
+- `device/i2c.c` is the part of Linux's I2C core GPU drivers use: `i2c_add_adapter` and `i2c_add_numbered_adapter`
+  number adapters with an IDA and register them as `i2c-<n>` devices, `i2c_del_adapter` waits for the release, and
+  `i2c_transfer` holds the adapter's bus lock (`lock_ops`, else one shared mutex) and retries on `-EAGAIN`.
+- Linux's `drivers/i2c/algos/i2c-algo-bit.c` is built unmodified (`CONFIG_I2C_ALGOBIT`): drivers that bit-bang DDC
+  over GPIO pins (radeon, i915's GMBUS fallback, many display bridges) hand it their line callbacks.
+- Boot self-test (`device/i2c_bit_self_test.c`): a simulated EDID EEPROM at address 0x50 answers on two open-drain
+  lines; `drm_probe_ddc` finds it, an offset write plus repeated-START read returns the 128-byte base block, and
+  `drm_edid_valid` accepts it (`[linux] self-test: i2c-algo-bit read a valid EDID over DDC from a simulated EEPROM`).
+
+### Backlight
+- Linux's `drivers/video/backlight/backlight.c` is built unmodified (`CONFIG_BACKLIGHT_CLASS_DEVICE`). A GPU driver's
+  panel backlight (`intel_backlight`, `amdgpu_bl0`, `nv_backlight`) appears as `/sys/class/backlight/<name>` with
+  `brightness`, `actual_brightness`, `max_brightness`, `type`, `scale` and `bl_power`, served through "Device attributes in sysfs".
+- A `BACKLIGHT_RAW` (native) backlight makes the ACPI video backlights (`acpi_videoN`, [platform.md](platform.md#backlight-kernelhalplatformacpidevicesacpi_videoc))
+  leave sysfs, as Linux's `video_detect` prefers the native one on current firmware. The ACPI video brightness keys
+  stay: they arrive as `KEY_BRIGHTNESSUP`/`DOWN` on the "Video Bus" evdev device, and the desktop writes the native
+  backlight's `brightness`.
+- Boot self-test (`device/backlight_self_test.c`): a simulated panel registers a platform backlight, its sysfs files
+  read back the properties, a write of 42 reaches `update_status` and `actual_brightness`, a write above the maximum is
+  refused, `backlight_device_get_by_name` finds it, and after unregistering its files are gone
+  (`[linux] self-test: backlight class set and read a panel's brightness through /sys/class/backlight`).
+
+### PRIME render offload
+- A hybrid laptop renders on one GPU and scans out on the other: the render card exports a buffer as a dma-buf
+  (`PRIME_HANDLE_TO_FD`), and the display card imports it (`PRIME_FD_TO_HANDLE`) and makes a framebuffer of it. Mesa
+  does this for `DRI_PRIME` and Vulkan device selection; the compositor does it for a game on the discrete GPU.
+- Smoke step 7 checks it with two Linux DRM drivers in one QEMU: `virtio_gpu` renders (shmem buffers, its own dma-buf
+  operations) and Linux's `cirrus-qemu` (`CONFIG_DRM_CIRRUS_QEMU`, GEM shmem helpers, `drm_gem_shmem_prime_import_no_map`)
+  displays. `drm_test` finds both cards, imports the render card's dumb buffer on the display card, sets it on the
+  display CRTC (the shadow-plane blit maps it through `dma_buf_vmap`), maps the dma-buf itself (Linux refuses
+  `MAP_DUMB` of an imported buffer) and sees a pixel the render card writes afterwards
+  (`[drm-test] PRIME offload: cirrus-qemu scanned out a buffer virtio_gpu rendered`). bochs cannot take part: its VRAM
+  objects have no page list to share.
+
+### Hybrid graphics: vga_switcheroo and the lid
+- Linux's `drivers/gpu/vga/vga_switcheroo.c` is built unmodified (`CONFIG_VGA_SWITCHEROO`). The GPU drivers register
+  with it: amdgpu and radeon as clients plus their ATPX handler, nouveau as a client plus its Optimus `_DSM`
+  handler, i915 as the integrated client, and the HDA driver as the discrete GPU's audio client. Those handlers live in
+  the vendor drivers; this layer gives them the core: client ids from the handler, the audio function bound to its
+  GPU, DDC switching so the inactive GPU can read the panel's EDID, and the power domain whose runtime suspend
+  switches the mux to the integrated GPU and powers the discrete one off (D3cold, needs `CONFIG_PM`).
+- Not there yet: the switch control (Linux's `debugfs` file `vgaswitcheroo/switch`; there is no `debugfs`) and the VGA
+  arbiter (`CONFIG_VGA_ARB`), so no client is marked as the boot GPU and a mux switch cannot be asked for. Muxless
+  laptops (almost all current ones) need neither: they use PRIME offload and runtime D3cold.
+- Boot self-test (`graphics/switcheroo_self_test.c`): two simulated GPUs and the discrete GPU's audio function
+  register, then a simulated handler; vga_switcheroo enables itself, takes the client ids from the handler, tells the
+  audio client its GPU, switches DDC to the discrete GPU and back, and disables itself when the clients leave
+  (`[linux] self-test: vga_switcheroo bound two GPUs and an audio function to a simulated ATPX/_DSM handler`).
+- `acpi_lid_open` (`device/acpi_button.c`, `CONFIG_ACPI_BUTTON`) answers from the kernel's lid device
+  ([platform.md](platform.md)): 1 open, 0 closed, `-ENODEV` without a lid. nouveau and radeon use it to report a
+  closed laptop panel as disconnected. Turning the panel off when the lid closes is the compositor's job, as with
+  logind: the lid is an evdev `SW_LID` switch.
+
+### Write-combining
+- A Linux driver's memory type reaches the user's page tables. `vmf_insert_pfn` records the area's `vm_page_prot`,
+  `remap_pfn_range` its own protection; `linux_compatibility_mapping_page` returns the physical address with the
+  `_PAGE_CACHE_MASK` bits (PWT, PCD, PAT) in its low bits, and the fault path (`address_space.c`) puts them into the
+  PTE and keeps them through `mprotect`. The PAT is Limine's layout, so `pgprot_writecombine` is entry 5 and
+  `pgprot_noncached` entry 3, the same entries `vmm_map_mmio_write_combining` and `vmm_map_mmio` use.
+- `set_pages_array_wc` flushes the pages from the CPU caches (`drm_clflush_pages`) and leaves the direct map
+  write-back. Nothing writes through the direct-map alias afterwards, so no dirty line can overwrite what the device or a
+  WC mapping wrote; reads through both aliases rely on the CPU keeping its caches coherent across memory types
+  (self-snoop).
+  Changing the direct map itself (splitting its 2 MiB and 1 GiB pages, as Linux's `set_memory_wc` does) is still open.
+
 ### Self-tests
 The `linux-init` thread runs three checks before the initcalls; smoke step 7 expects all three lines:
 - 64 workqueues, each with its own live worker thread, run and flush one work item each, then are destroyed
@@ -282,7 +444,9 @@ The `linux-init` thread runs three checks before the initcalls; smoke step 7 exp
 - `request_firmware_nowait` runs the load on `system_wq`.
 - The VFS root is a ramfs filled from Limine modules: a module whose command line is `firmware:<name>` becomes
   `/lib/firmware/<name>` (`kernel/core/main.c`). The Linux-compat ISO packs `regulatory.db` this way.
-- Loading from the root disk comes with the H5 root filesystem.
+- The shim starts after `root=PARTUUID=` switched `/` to the disk (`root_filesystem_mount` runs first in `kmain`),
+  so an installed system loads `/lib/firmware/<name>` from its root partition; files must be stored uncompressed
+  (Linux's `.zst`/`.xz` fallback is not built).
 - `linux-firmware` has its own per-file licenses. Like the kernel source, it is fetched at build time, only the files
   a driver needs, and is never committed.
 
@@ -330,10 +494,11 @@ The `linux-init` thread runs three checks before the initcalls; smoke step 7 exp
   - virtqueue DMA with coherent memory, interrupts, completions, workqueues, IDA and initcall ordering.
 - **No native OcarinaOs driver uses that device.**
 - **The virtio core is reusable.** Later Linux virtio drivers need it: virtio-input, virtio-snd, virtio-crypto.
-- **bochs DRM (`drivers/gpu/drm/tiny/bochs.c`) was rejected for stage 1:**
-  - It drives the same Bochs VBE device as the native `kernel/drivers/gpu/bga/bga.c`, which is the overlap the rules forbid.
-  - It pulls in the DRM core, the KMS atomic helpers, fbdev emulation and the GEM VRAM helpers on TTM. That is the
-    stage-2 surface, roughly 100k lines of upstream code, with no way to test the basics separately.
+- **bochs DRM (`drivers/gpu/drm/tiny/bochs.c`) was rejected for stage 1:** it pulls in the DRM core, the KMS atomic
+  helpers, fbdev emulation and the GEM VRAM helpers on TTM. That is the stage-2 surface, roughly 100k lines of
+  upstream code, with no way to test the basics separately. Since stage 2 links that surface anyway, bochs is the
+  second Linux DRM test case (GEM VRAM on TTM next to virtio_gpu's GEM shmem). It owns the device only under
+  `ocarina.drm=linux`; the native `kernel/drivers/gpu/bga/bga.c` only saves the VBE registers around S3.
 
 ## Build and test
 ```bash
@@ -397,8 +562,7 @@ Each ticket lists what it needs, what to build, and how it is checked.
 ### Stage 1b: platform integration (after H1, H3, H5 are merged)
 - [x] 1.3 **Real interrupts.** Done 2026-12-12: `request_irq` attaches MSI or INTx through `pci_attach_interrupt`,
   handlers run on per-line `irq` threads, and the per-tick polling is gone (see "Interrupts").
-  - Still open: MSI-X with several vectors (`CONFIG_PCI_MSI=y`, `pci_alloc_irq_vectors`, `pci_irq_vector`) for
-    iwlwifi's per-queue interrupts.
+  MSI-X with several vectors per device done 2026-12-19 (hw-gpu): `CONFIG_PCI_MSI=y`, `pci_alloc_irq_vectors`.
 - [ ] 1.4 **Firmware files.** Partly done 2026-12-14: Limine modules named `firmware:<name>` appear as `/lib/firmware/<name>`, and `regulatory.db` loads that way (smoke step 14). Open: the `linux-firmware` files of the real drivers (ticket 3.6).
   - Fetch the needed `linux-firmware` files at build time.
   - Interim: pack them as Limine modules under `/lib/firmware`. Final: load from the H5 root filesystem.
@@ -419,13 +583,16 @@ framebuffer.
   - `drivers/dma-buf` (dma-fence, dma-resv, sync_file);
   - `drivers/gpu/drm` core (drm_drv, drm_file, drm_ioctl, GEM, PRIME, KMS atomic + helpers, drm_mm, drm_buddy, drm_exec,
     the scheduler);
-  - `drivers/gpu/drm/ttm`.
+  - `drivers/gpu/drm/ttm` (all of it since 2026-12-19, with the TTM self-test).
 - [ ] 2.2 **Shim API for that infrastructure:**
   - Locking and data structures: `ww_mutex`, `rbtree` + interval tree, `rhashtable`, real `struct page` array.
   - Memory: PAT write-combining for pages and user mappings (`set_memory_wc`/`uc`, `pgprot_writecombine`),
-    `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM.
-  - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer, `pm_runtime` stubs.
-  - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration.
+    `dma_map_sg`/`sg_table`, `shmem_file_setup` for GEM. User mappings honour the driver's memory type and
+    `set_pages_array_wc` flushes caches since 2026-12-19 (see "Write-combining"); the direct-map split is open.
+  - Threads and time: `kthread_*`, `hrtimer` on the LAPIC timer (done 2026-12-19), `pm_runtime` stubs (the headers'
+    `CONFIG_PM=n` inlines).
+  - Interfaces: `debugfs` stubs, `i2c_adapter` for DDC, backlight and hwmon registration. I2C adapters and
+    `i2c-algo-bit` done 2026-12-19 (see "I2C and DDC").
 - [ ] 2.3 **`/dev/dri/card0` and `renderD128`.**
   - Bridge `struct file_operations` (open, release, `unlocked_ioctl`, mmap, poll, read) onto devfs.
   - `vm_area_struct` + `vm_operations_struct.fault` onto the VMM page-fault path, so GEM objects can be mmapped.
@@ -468,7 +635,7 @@ framebuffer.
     `page_frag_*`, `page_pool_*`, `build_skb` and `napi_build_skb`. Intel adapters are delegated by class (0x0280 from
     vendor 8086; iwlwifi's own ID table picks the chip), MT7921E/MT7922/MT7920 by device ID. QEMU has no Intel or MediaTek
     Wi-Fi device, so both are **linked, untested on real hardware**.
-  - Every driver needs its firmware (ticket 1.4); iwlwifi also needs MSI-X with several vectors (ticket 1.3).
+  - Every driver needs its firmware (ticket 1.4); their MSI-X vectors come from `pci_alloc_irq_vectors` (ticket 1.3).
 
 ### Real-hardware test procedure (ticket 3.6)
 1. `make linux-compatibility-fetch && make linux-compatibility-iso`; write
@@ -483,10 +650,13 @@ framebuffer.
 5. Report the PCI ID, the firmware lines and the first error to the backlog (ticket HW).
 
 ## Known limitations
-- Linux drivers get one interrupt per device (MSI or INTx); MSI-X with several vectors is ticket 1.3's open part.
+- MSI-X vectors all target the bootstrap CPU, and multi-message MSI is not offered (drivers get one MSI vector).
 - `vmalloc` is physically contiguous. `struct page` exists for frames the shim hands out (see "Pages, vmemmap and page pools"), not for small `kmalloc` objects. `skb_add_rx_frag` copies the fragment.
 - DMA is identity-mapped. Masks below 32 bits are refused. There is no IOMMU and no bounce buffering.
 - `iounmap` leaves the mapping in place.
-- Each workqueue has one worker. sysfs and uevents are accepted and dropped.
-- Linux code runs on one CPU at a time (the kernel lock), even on an SMP machine.
+- Each workqueue has one worker. Uevents are accepted and dropped.
+- Linux code runs on one CPU at a time (the Linux lock; SHIM-SMP lifts it), even on an SMP machine.
+- `unmap_mapping_range` forgets recorded frames, but PTEs already in a process stay until it unmaps them.
+- The direct map stays write-back under write-combined or uncached pages (see "Write-combining").
+- Class files, named attribute groups, binary attributes and kobject attributes are accepted and dropped; only class devices with a device number or `dev_groups` appear in `/sys`.
 - Linux module unload is not supported. Drivers are built in, and initcalls run once at boot.

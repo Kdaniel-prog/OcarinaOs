@@ -5,7 +5,9 @@
 #include "vfs/cache/dentry.h"
 #include "vfs/notify.h"
 #include "vfs/vfs_lock.h"
+#include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define ANONYMOUS_FILE_PERMISSIONS    0600
@@ -18,7 +20,6 @@
 #define SMALL_TRANSFER_MAX            256           /* tiny transfers (eventfd, single bytes) use the stack, not the heap */
 #define MAX_RW_COUNT                  0x7FFFF000ULL /* Linux caps one transfer at INT_MAX rounded down to a page */
 
-static fd_table_t *current_files(void) { return linux_current_process()->files; }
 /* A referenced descriptor for calls that only use its vnode, whose operations lock themselves (vfs_operation_begin). */
 static open_file_t *current_file(int64_t fd) { return fd_get_current_reference((int)fd); }
 /* Keeps the file alive if another thread closes fd during a sleep (docs/kernel/scheduler.md, "Files without the kernel lock"). */
@@ -195,6 +196,50 @@ static int64_t vector_import(uint64_t vector_address, uint64_t count, struct iov
     return 0;
 }
 
+/* The iovecs of one readv or writev as transfer memory, so a whole_vectors file sees them as one buffer. */
+typedef struct {
+    const struct iovec *vector;
+    uint64_t            count;
+} vector_memory_t;
+
+typedef struct {
+    void    *kernel;
+    uint64_t count;
+    int      to_user;   /* the direction */
+} vector_copy_t;
+
+/* Walks to the segment holding position, then copies segment by segment. */
+static int vector_memory_copy(const vector_memory_t *memory, uint64_t position, vector_copy_t copy) {
+    uint8_t *bytes = copy.kernel;
+    uint64_t count = copy.count;
+    for (uint64_t index = 0; index < memory->count && count; index++) {
+        uint64_t length = memory->vector[index].iov_len;
+        if (position >= length) { position -= length; continue; }
+        uint64_t chunk = length - position < count ? length - position : count;
+        uint64_t user = memory->vector[index].iov_base + position;
+        if ((copy.to_user ? copy_to_user(user, bytes, chunk) : copy_from_user(bytes, user, chunk)) < 0) return -EFAULT;
+        bytes += chunk;
+        count -= chunk;
+        position = 0;
+    }
+    return count ? -EFAULT : 0;
+}
+
+static int vector_copy_out(const void *context, uint64_t position, const void *source, uint64_t count) {
+    return vector_memory_copy(context, position, (vector_copy_t){ (void *)source, count, 1 });
+}
+
+static int vector_copy_in(const void *context, uint64_t position, void *destination, uint64_t count) {
+    return vector_memory_copy(context, position, (vector_copy_t){ destination, count, 0 });
+}
+
+static int64_t vector_transfer_whole(open_file_t *file, vector_request_t *request, const struct iovec *vector) {
+    vector_memory_t vectors = { vector, request->count };
+    transfer_memory_t memory = { vector_copy_out, vector_copy_in, &vectors };
+    return request->writing ? open_file_write_memory(file, &memory, request->requested, request->offset)
+                            : open_file_read_memory(file, &memory, request->requested, request->offset);
+}
+
 int64_t open_file_vector_transfer(open_file_t *file, vector_request_t *request) {
     int allowed = request->writing ? file_write_allowed(file) : file_read_allowed(file);
     if (allowed < 0) return allowed;
@@ -206,6 +251,11 @@ int64_t open_file_vector_transfer(open_file_t *file, vector_request_t *request) 
     int64_t total = vector_import(request->vector_address, request->count, vector);
     request->requested = 0;
     for (uint64_t index = 0; total >= 0 && index < request->count; index++) request->requested += vector[index].iov_len;
+    if (total >= 0 && file->operations && file->operations->whole_vectors) {
+        total = vector_transfer_whole(file, request, vector);
+        kfree(vector);
+        return total;
+    }
     for (uint64_t index = 0; total >= 0 && index < request->count; index++) {
         if (!vector[index].iov_len) continue;
         int64_t offset = request->offset < 0 ? -1 : request->offset + total;
@@ -272,15 +322,18 @@ static int64_t position_set(open_file_t *file, int64_t offset, uint64_t whence) 
     return (int64_t)file->position;
 }
 
-/* A lock-free file's position moves under the VFS lock, as its reads and writes do; other files hold the kernel lock. */
+/* The position moves under both locks that reads and writes keep it with: the position lock (filesystems that lock
+   themselves, getdents64's cursor) and the VFS lock (ramfs); other files hold the kernel lock as well. */
 static int64_t sys_lseek(int64_t fd, int64_t offset, uint64_t whence) {
     open_file_t *file = current_file_reference(fd);
     if (!file) return -EBADF;
     int64_t result = -ESPIPE;
     if (file->vnode) {
+        sleep_lock_acquire(&file->position_lock);
         vfs_lock_acquire();
         result = position_set(file, offset, whence);
         vfs_lock_release();
+        sleep_lock_release(&file->position_lock);
     }
     open_file_release(file);
     return result;
@@ -371,7 +424,7 @@ static int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags) {
     if (first > INT32_MAX) return 0;
     fd_table_t *table = fd_table_current_reference();
     if (!table) return 0;
-    for (int fd = fd_next_open_locked(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open_locked(table, fd + 1)) {
+    for (int fd = fd_next_open(table, (int)first); fd >= 0 && (uint64_t)fd <= last; fd = fd_next_open(table, fd + 1)) {
         if (flags & CLOSE_RANGE_CLOEXEC) fd_close_on_exec_set(table, fd, 1);
         else fd_close(table, fd);
     }
@@ -408,17 +461,39 @@ static int64_t sys_dup2(int64_t old_fd, int64_t new_fd) {
     return new_fd;
 }
 
-/* file is held by the caller's reference: a close in another thread may free it without the kernel lock. */
-static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uint64_t argument) {
-    fd_table_t *table = current_files();
+/* A descriptor and its table, both held by references: another thread may close it or unshare the table. */
+typedef struct descriptor_reference {
+    fd_table_t  *table;
+    open_file_t *file;
+    int          fd;
+} descriptor_reference_t;
+
+static int descriptor_reference_take(int64_t fd, descriptor_reference_t *descriptor) {
+    descriptor->table = fd_table_current_reference();
+    descriptor->file = fd_get_reference(descriptor->table, (int)fd);
+    descriptor->fd = (int)fd;
+    if (descriptor->file) return 0;
+    if (descriptor->table) fd_table_release(descriptor->table);
+    return -EBADF;
+}
+
+static void descriptor_reference_drop(descriptor_reference_t *descriptor) {
+    open_file_release(descriptor->file);
+    fd_table_release(descriptor->table);
+}
+
+static int64_t file_control(const descriptor_reference_t *descriptor, uint64_t command, uint64_t argument) {
+    fd_table_t *table = descriptor->table;
+    open_file_t *file = descriptor->file;
+    int fd = descriptor->fd;
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
         if (argument >= fd_open_limit()) return -EINVAL;
         open_file_retain(file);
         return fd_install(table, file, (int)argument, command == F_DUPFD_CLOEXEC);
-    case F_GETFD: return fd_close_on_exec_get(table, (int)fd) ? FD_CLOEXEC : 0;
-    case F_SETFD: fd_close_on_exec_set(table, (int)fd, (argument & FD_CLOEXEC) != 0); return 0;
+    case F_GETFD: return fd_close_on_exec_get(table, fd) ? FD_CLOEXEC : 0;
+    case F_SETFD: fd_close_on_exec_set(table, fd, (argument & FD_CLOEXEC) != 0); return 0;
     case F_GETFL: return file->status_flags;
     case F_SETFL: {   /* a lock-free FIONBIO may change the same word meanwhile */
         uint32_t old = __atomic_load_n(&file->status_flags, __ATOMIC_RELAXED), wanted;
@@ -428,7 +503,7 @@ static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uin
     }
     case F_GETLK: case F_SETLK: case F_SETLKW:
     case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
-        return file_lock_fcntl(file, &(record_lock_call_t){ (int)fd, (int)command, argument });
+        return file_lock_fcntl(file, &(record_lock_call_t){ fd, (int)command, argument });
     case F_ADD_SEALS: return memfd_add_seals(file, (uint32_t)argument);
     case F_GET_SEALS: return memfd_get_seals(file);
     default:
@@ -437,18 +512,19 @@ static int64_t file_control(open_file_t *file, int64_t fd, uint64_t command, uin
 }
 
 static int64_t sys_fcntl(int64_t fd, uint64_t command, uint64_t argument) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    int64_t result = file_control(file, fd, command, argument);
-    open_file_release(file);
+    descriptor_reference_t descriptor;
+    if (descriptor_reference_take(fd, &descriptor) < 0) return -EBADF;
+    int64_t result = file_control(&descriptor, command, argument);
+    descriptor_reference_drop(&descriptor);
     return result;
 }
 
-static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint64_t argument) {
+static int64_t file_ioctl(const descriptor_reference_t *descriptor, uint64_t request, uint64_t argument) {
+    open_file_t *file = descriptor->file;
     int32_t nonblocking;
     switch (request) {
-    case FIOCLEX:  fd_close_on_exec_set(current_files(), (int)fd, 1); return 0;
-    case FIONCLEX: fd_close_on_exec_set(current_files(), (int)fd, 0); return 0;
+    case FIOCLEX:  fd_close_on_exec_set(descriptor->table, descriptor->fd, 1); return 0;
+    case FIONCLEX: fd_close_on_exec_set(descriptor->table, descriptor->fd, 0); return 0;
     case FIONBIO:
         if (get_user(nonblocking, argument) < 0) return -EFAULT;
         if (nonblocking) __atomic_fetch_or(&file->status_flags, O_NONBLOCK, __ATOMIC_RELAXED);
@@ -459,25 +535,16 @@ static int64_t file_ioctl(open_file_t *file, int64_t fd, uint64_t request, uint6
     }
 }
 
+/* A file that is not lock_free runs its ioctl under the kernel lock, like its read and write. */
 static int64_t sys_ioctl(int64_t fd, uint64_t request, uint64_t argument) {
-    open_file_t *file = current_file(fd);
-    if (!file) return -EBADF;
-    int64_t result = file_ioctl(file, fd, request, argument);
-    open_file_release(file);
+    descriptor_reference_t descriptor;
+    if (descriptor_reference_take(fd, &descriptor) < 0) return -EBADF;
+    int kernel_lock_needed = !descriptor.file->operations->lock_free;
+    if (kernel_lock_needed) kernel_lock_acquire();
+    int64_t result = file_ioctl(&descriptor, request, argument);
+    if (kernel_lock_needed) kernel_lock_release();
+    descriptor_reference_drop(&descriptor);
     return result;
-}
-
-/* Both ends go into table; Linux reports EFAULT and leaves no descriptors behind. */
-static int64_t pipe_install(fd_table_t *table, open_file_t *ends[2], uint64_t fds_address, int close_on_exec) {
-    int read_fd = fd_install(table, ends[0], 0, close_on_exec);
-    if (read_fd < 0) { open_file_release(ends[1]); return read_fd; }
-    int write_fd = fd_install(table, ends[1], 0, close_on_exec);
-    if (write_fd < 0) { fd_close(table, read_fd); return write_fd; }
-    int32_t descriptors[2] = { read_fd, write_fd };
-    if (copy_to_user(fds_address, descriptors, sizeof(descriptors)) == 0) return 0;
-    fd_close(table, read_fd);
-    fd_close(table, write_fd);
-    return -EFAULT;
 }
 
 static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
@@ -486,15 +553,7 @@ static int64_t sys_pipe2(uint64_t fds_address, uint64_t flags) {
     if (pipe_create(&ends[0], &ends[1]) < 0) return -ENOMEM;
     ends[0]->status_flags |= (uint32_t)flags & O_NONBLOCK;
     ends[1]->status_flags |= (uint32_t)flags & O_NONBLOCK;
-    fd_table_t *table = fd_table_current_reference();   /* calls without the kernel lock hold the table */
-    if (!table) {
-        open_file_release(ends[0]);
-        open_file_release(ends[1]);
-        return -EBADF;
-    }
-    int64_t result = pipe_install(table, ends, fds_address, (flags & O_CLOEXEC) != 0);
-    fd_table_release(table);
-    return result;
+    return fd_install_pair_current(ends, fds_address, (flags & O_CLOEXEC) != 0);
 }
 
 static int64_t sys_pipe(uint64_t fds_address) { return sys_pipe2(fds_address, 0); }

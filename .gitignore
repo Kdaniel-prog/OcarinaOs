@@ -9,6 +9,8 @@
 /ocarina-*-self-test.iso
 /iso-*-self-test/
 /ocarina-crash-test.iso
+/ocarina-block-test.iso
+/iso-block-test/
 /iso-crash-test/
 /ocarina-test.iso
 /ocarina-tsc-test.iso
@@ -34,6 +36,10 @@
 /third_party/linux/
 /third_party/harfbuzz/
 /third_party/inter/
+/third_party/espeak-ng/
+/third_party/tz/
+/third_party/cldr/
+/third_party/natural-earth/
 
 # Temporary files (kept on B:, not on the system drive)
 /.tmp/
@@ -43,6 +49,7 @@ __pycache__/
 /ocarina-install-command-line.iso
 /iso-install-command-line/
 /distribution/installer/installer
+/distribution/installer/mount
 /distribution/userspace/install_test/install_test
 
 /iso-install-test/

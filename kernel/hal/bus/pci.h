@@ -95,6 +95,8 @@ void pci_chipset_resume(void);
 /* MSI/MSI-X target the bootstrap CPU with a vector from idt_allocate_vector(); both return 0 on success, -1 if unsupported. */
 int      pci_enable_msi(const pci_device_t *device, uint8_t vector);
 int      pci_enable_msix(const pci_device_t *device, uint16_t entry_index, uint8_t vector);
+/* Per-queue interrupts: entry entry_index sends vector to the CPU with this local APIC ID; 0 or -1 as above. */
+int      pci_enable_msix_on_cpu(const pci_device_t *device, uint16_t entry_index, uint8_t vector, uint32_t destination_apic_id);
 uint16_t pci_msix_table_size(const pci_device_t *device);   /* 0 = no MSI-X capability */
 typedef enum {
     PCI_INTERRUPT_NONE,
@@ -107,6 +109,8 @@ typedef enum {
 pci_interrupt_mode_t pci_attach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
 /* For devices whose MSI-X mode needs per-cause routing the driver does not program (MSI, else INTx). */
 pci_interrupt_mode_t pci_attach_interrupt_without_msix(const pci_device_t *device, interrupt_handler_t handler, void *context);
+/* Clears the MSI and MSI-X enable bits; the vectors stay with whoever allocated them. */
+void pci_disable_message_interrupts(const pci_device_t *device);
 /* Undoes pci_attach_interrupt on a driver's error or removal path. */
 void pci_detach_interrupt(const pci_device_t *device, interrupt_handler_t handler, void *context);
 

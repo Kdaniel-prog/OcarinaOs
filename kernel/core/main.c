@@ -44,6 +44,7 @@
 #include "compatibility/windows/nt_syscall.h"
 #include "vfs/vfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
+#include "vfs/pseudo_filesystems/ramfs/boot_archive.h"
 #include "vfs/pseudo_filesystems/devfs/devfs.h"
 #include "vfs/pseudo_filesystems/procfs/procfs.h"
 #include "compatibility/linux/process/proc/process_files.h"
@@ -169,6 +170,11 @@ static void boot_module_install(const module_directories_t *directories, const s
         module_install_at_path(command_line, module);
         return;
     }
+    if ((name = module_name_after_prefix(command_line, "archive:"))) {
+        serial_puts(boot_archive_install(module->address, module->size) < 0 ? "[VFS] archive: damaged " : "[VFS] archive: unpacked ");
+        serial_puts(name); serial_puts("\n");
+        return;
+    }
     if ((name = module_name_after_prefix(command_line, "firmware:"))) {
         if (directories->firmware) ramfs_create_bigfile(directories->firmware, name, module->address, module->size);
         serial_puts("[VFS] firmware: /lib/firmware/"); serial_puts(name); serial_puts("\n");
@@ -224,6 +230,24 @@ static void userspace_launch(void) {
     serial_puts("[OcarinaOs] Starting "); serial_puts(program); serial_puts("\n");
     int result = linux_start_init(program);
     if (result < 0) kernel_panic("cannot start init: error %d", -result);
+}
+
+/* Linux's built-in drivers probe before init runs, so init finds their device nodes (docs/drivers/linux-driver-compatibility.md). */
+static void userspace_launch_thread(void) {
+    linux_compatibility_wait_for_drivers();
+    userspace_launch();
+    thread_exit();
+}
+
+static void userspace_start(void) {
+    if (!linux_compatibility_initialize || boot_parameters.linux_drivers_disabled) {
+        userspace_launch();
+        return;
+    }
+    process_t *process = process_create(PERSONALITY_KERNEL);
+    thread_t *thread = process ? thread_create(process, userspace_launch_thread) : NULL;
+    if (!thread) kernel_panic("cannot create the thread that starts init");
+    sched_add_thread(thread);
 }
 
 /* ── Kernel entry point ─────────────────────────────────────────────────── */
@@ -286,6 +310,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     cpu_idle_initialize();           /* C-states come from _CST */
     cpu_idle_sysfs_initialize();
     if (boot_parameters.mode_setting_disabled) serial_puts("[GPU] nomodeset: no GPU driver, the firmware framebuffer stays\n");
+    else if (boot_parameters.linux_graphics) serial_puts("[GPU] ocarina.drm=linux: the GPU goes to Linux's DRM drivers\n");
     else virtio_gpu_init();   /* no-op if no virtio-gpu device */
     gpu_identification_log_all();
 
@@ -370,7 +395,7 @@ void __attribute__((no_stack_protector)) kmain(void) {
     stack_self_test_start();
     gpu_self_test_start();
 
-    userspace_launch();
+    userspace_start();
     kernel_services_start();
     reclaim_initialize();
     linux_memory_reclaim_initialize();

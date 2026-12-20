@@ -4,7 +4,8 @@
 #include "lib/text/text.h"
 #include "vfs/vfs.h"
 
-/* The process and thread a /proc node describes; thread is NULL once every thread of a zombie is freed. */
+/* The process a /proc node describes, held by a reference; the thread is set only under the process lock and is NULL
+   once every thread of a zombie is freed. */
 typedef struct process_view {
     linux_process_t *process;
     linux_thread_t  *thread;
@@ -16,7 +17,7 @@ void process_filesystem_initialize(vnode_t *proc_directory);
 /* Linux __ptrace_may_access for PTRACE_MODE_READ: the same process, the same IDs, or CAP_SYS_PTRACE. */
 int  process_may_access(linux_process_t *target);
 
-/* The generated files of one process (process_information.c). */
+/* The generated files of one process (process_information.c); the shown ones and the writes run under the process lock. */
 void    process_information_stat(const process_view_t *view, text_t *text);
 void    process_information_statm(const process_view_t *view, text_t *text);
 void    process_information_status(const process_view_t *view, text_t *text);

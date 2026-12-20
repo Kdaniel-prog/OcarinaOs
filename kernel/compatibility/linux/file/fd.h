@@ -20,6 +20,7 @@ typedef struct file_operations {
     void     (*release)(struct open_file *file);
     int        lock_free;   /* read, write and poll take their own locks, not the kernel lock (docs/kernel/scheduler.md, KLOCK-1) */
     int        release_lock_free;   /* release takes its own locks: the last reference goes without the kernel lock */
+    int        whole_vectors;   /* readv and writev make one read or write of all the iovecs, as Linux read_iter/write_iter */
 } file_operations_t;
 
 typedef struct open_file {
@@ -30,7 +31,7 @@ typedef struct open_file {
     uint32_t                 type;           /* VFS_TYPE_* reported by fstat */
     uint64_t                 position;
     uint64_t                 directory_cursor;
-    sleep_lock_t             position_lock;  /* getdents: holds directory_cursor across the user copies (Linux f_pos_lock) */
+    sleep_lock_t             position_lock;  /* getdents, lseek and the reads and writes of self-locking files keep the position with it (Linux f_pos_lock) */
     vnode_t                 *vnode;          /* VFS-backed files and directories, referenced */
     struct dentry           *dentry;         /* name the file was opened by, referenced; NULL for anonymous files */
     char                    *anonymous_name; /* /proc/self/fd text of files without a dentry ("/dmabuf:", "/memfd:x") */
@@ -40,8 +41,8 @@ typedef struct open_file {
 
 /* Growable like Linux fdtable: slots plus bitmaps in one block, see docs/kernel/linux-abi.md ("Descriptor table"). */
 typedef struct fd_table {
-    spinlock_t    lock;                 /* every slot and bitmap change; growing also holds the kernel lock */
-    int           reference_count;      /* atomic; the last one is dropped under the kernel lock */
+    spinlock_t    lock;                 /* every slot and bitmap change and walk, and the growth that swaps the block */
+    int           reference_count;      /* atomic; every user holds one, so the last one walks the table alone */
     int           posix_locks_used;     /* set before this table's first POSIX record lock; close then drops the table's locks on the file */
     uint32_t      capacity;             /* descriptor slots, a power of two >= FD_TABLE_INITIAL_CAPACITY */
     open_file_t **files;
@@ -68,10 +69,18 @@ fd_table_t  *fd_table_create(void);              /* descriptors 0, 1 and 2 on th
 fd_table_t  *fd_table_copy(fd_table_t *source);
 void         fd_table_release(fd_table_t *table);
 void         fd_table_retain(fd_table_t *table);
-/* The calling process's table with a reference, for calls without the kernel lock; NULL after exit. */
+struct linux_process;
+/* A process's table with a reference (Linux get_files_struct); NULL after exit. */
+fd_table_t  *fd_table_reference_of(struct linux_process *process);
+/* The slot count of a process's table, 0 after exit; takes no reference, so it never closes files (/proc status). */
+uint32_t     fd_table_capacity_of(struct linux_process *process);
+/* The calling process's table with a reference; NULL after exit and in kernel threads. */
 fd_table_t  *fd_table_current_reference(void);
 /* fd_install at the lowest free descriptor of the calling process's table, held with a reference meanwhile. */
 int          fd_install_current(open_file_t *file, int close_on_exec);
+/* pipe2 and socketpair: both ends (references taken over) into the caller's table and their numbers to user memory;
+   Linux reports EFAULT and leaves no descriptors behind. */
+int64_t      fd_install_pair_current(open_file_t *ends[2], uint64_t descriptors_address, int close_on_exec);
 /* poll_syscalls.c: drops every epoll interest on a file that is being freed (Linux eventpoll_release). */
 void         epoll_forget_file(open_file_t *file);
 void         fd_table_close_on_exec(fd_table_t *table);
@@ -85,14 +94,10 @@ open_file_t *fd_get_reference(fd_table_t *table, int fd);
 open_file_t *fd_get_call_reference(int fd);
 /* The lookup alone, without taking the kernel lock (SCM_RIGHTS only queues the file). */
 open_file_t *fd_get_current_reference(int fd);
-/* Descriptor table of the calling Linux process, NULL from kernel threads and other personalities. */
-fd_table_t  *fd_table_current(void);
 int          fd_close(fd_table_t *table, int fd);
-/* The lowest open descriptor >= fd, or -1: walks the bitmap a word at a time. */
-int          fd_next_open(const fd_table_t *table, int fd);
-/* fd_next_open under the table lock, for calls without the kernel lock (close_range). */
-int          fd_next_open_locked(fd_table_t *table, int fd);
-int          fd_close_on_exec_get(const fd_table_t *table, int fd);
+/* The lowest open descriptor >= fd, or -1, read under the table lock: walks the bitmap a word at a time. */
+int          fd_next_open(fd_table_t *table, int fd);
+int          fd_close_on_exec_get(fd_table_t *table, int fd);
 void         fd_close_on_exec_set(fd_table_t *table, int fd, int close_on_exec);
 /* RLIMIT_NOFILE soft limit of the calling process: descriptors must stay below it (Linux rlimit(RLIMIT_NOFILE)). */
 uint64_t     fd_open_limit(void);

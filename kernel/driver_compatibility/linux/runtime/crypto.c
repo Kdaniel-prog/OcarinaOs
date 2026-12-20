@@ -393,3 +393,12 @@ int crypto_shash_digest(struct shash_desc *description, const u8 *data, unsigned
     crypto_shash_init(description);
     return crypto_shash_finup(description, data, length, out);
 }
+
+int crypto_shash_tfm_digest(struct crypto_shash *tfm, const u8 *data, unsigned int length, u8 *out)
+{
+    SHASH_DESC_ON_STACK(description, tfm);
+    description->tfm = tfm;
+    int error = crypto_shash_digest(description, data, length, out);
+    shash_desc_zero(description);
+    return error;
+}

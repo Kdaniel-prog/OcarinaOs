@@ -40,5 +40,7 @@ void    *page_allocate_without_waiting(memory_tag_t tag);
 int      reclaim_memory_low(void);
 /* Runs when an allocation still fails after direct reclaim: 1 when memory may have been freed (a process was killed). */
 void     reclaim_set_out_of_memory_handler(int (*handler)(void));
+/* Caches outside the page cache (the Linux shim's shrinkers) give back up to target pages of system-wide reclaim; returns how many. */
+void     reclaim_set_cache_shrinker(uint64_t (*shrinker)(uint64_t target));
 /* vm.swappiness (0..200): how much anonymous memory reclaim takes compared with file pages. */
 extern int64_t reclaim_swappiness;

@@ -1,8 +1,10 @@
 /* distribution/desktop/setup_wizard/frame.c — the wizard window: wallpaper, step sidebar and footer bar (docs/design/setup-mockup.html). */
 #include "setup_wizard.h"
+#include <math.h>
 #include <stdio.h>
 
 #define WINDOW_MARGIN_X        20.0f
+#define READ_ALOUD_TEXT_CAPACITY 512
 #define WINDOW_MARGIN_Y        16.0f
 #define WINDOW_RADIUS          12.0f
 #define WINDOW_FILL            0xDB202020u   /* --surface-mica */
@@ -117,21 +119,22 @@ static void step_circle(toolkit_canvas_t *canvas, const toolkit_rectangle_t *cir
     toolkit_draw_text(canvas, &text);
 }
 
-/* A visited step (before the current one, with a page) is ticked and takes you back to its page. */
+/* A visited step (before the current one, with a page) is ticked and takes you back to its page, unless the page has no way back. */
 static void step_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, int index, const toolkit_rectangle_t *row) {
     int done = index < (int)wizard->step && setup_page((setup_step_t)index), active = index == (int)wizard->step;
-    uint32_t state = done ? toolkit_region(canvas, &(toolkit_region_t){ *row, TOOLKIT_REGION_FOCUSABLE, NULL, 0 }) : 0;
+    int clickable = done && setup_page(wizard->step)->footer != SETUP_FOOTER_READ_ALOUD;
+    uint32_t state = clickable ? toolkit_region(canvas, &(toolkit_region_t){ *row, TOOLKIT_REGION_FOCUSABLE, NULL, 0 }) : 0;
     if (state & TOOLKIT_ACTIVATED) wizard->requested_step = (setup_step_t)index;
     if (active || (state & TOOLKIT_HOVERED))
         toolkit_draw_box(canvas, &(toolkit_box_t){ *row, STEP_RADIUS, TOOLKIT_COLOR_CARD_HOVER, NULL, 0, 0 });
     if (active)
-        toolkit_draw_box(canvas, &(toolkit_box_t){ { row->x, row->y + (STEP_HEIGHT - MARKER_HEIGHT) / 2, MARKER_WIDTH, MARKER_HEIGHT },
+        toolkit_draw_box(canvas, &(toolkit_box_t){ { row->x, row->y + (row->height - MARKER_HEIGHT) / 2, MARKER_WIDTH, MARKER_HEIGHT },
                                                    MARKER_RADIUS, TOOLKIT_COLOR_ACCENT, NULL, 0, 0 });
-    toolkit_rectangle_t circle = { row->x + STEP_PADDING, row->y + (STEP_HEIGHT - STEP_CIRCLE) / 2, STEP_CIRCLE, STEP_CIRCLE };
+    toolkit_rectangle_t circle = { row->x + STEP_PADDING, row->y + (row->height - STEP_CIRCLE) / 2, STEP_CIRCLE, STEP_CIRCLE };
     step_circle(canvas, &circle, index, done ? STEP_DONE : active ? STEP_ACTIVE : STEP_LATER);
     toolkit_color_t color = active ? TOOLKIT_COLOR_TEXT_PRIMARY : done ? TOOLKIT_COLOR_TEXT_SECONDARY : TOOLKIT_COLOR_TEXT_TERTIARY;
     toolkit_draw_text(canvas, &(toolkit_text_t){ setup_step_name((setup_step_t)index), circle.x + STEP_CIRCLE + BRAND_GAP,
-                                                 row->y + (STEP_HEIGHT - toolkit_text_line_height(canvas, STEP_LABEL_SIZE)) / 2, STEP_LABEL_SIZE,
+                                                 row->y + (row->height - toolkit_text_line_height(canvas, STEP_LABEL_SIZE)) / 2, STEP_LABEL_SIZE,
                                                  active ? TOOLKIT_WEIGHT_SEMIBOLD : TOOLKIT_WEIGHT_REGULAR, color, 0 });
     if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, row, STEP_RADIUS);
 }
@@ -172,23 +175,30 @@ static toolkit_rectangle_t window_area(const toolkit_canvas_t *canvas) {
                                   toolkit_canvas_height(canvas) - 2 * WINDOW_MARGIN_Y };
 }
 
+/* The line above the hints at the bottom of the sidebar. */
+static float hints_top(toolkit_canvas_t *canvas, const toolkit_rectangle_t *window) {
+    float rows_width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X - 2 * HINT_INSET, rows_height = (SIDEBAR_HINT_COUNT - 1) * HINT_ROW_GAP;
+    for (int index = 0; index < SIDEBAR_HINT_COUNT; index++) rows_height += hint_height(canvas, &sidebar_hints[index], rows_width);
+    return window->y + window->height - SIDEBAR_PADDING_BOTTOM - HINT_PADDING_TOP - rows_height;
+}
+
+/* The rows get shorter on a low screen (a 768-line laptop), so the last step stays above the hints. */
 static void steps_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard) {
     toolkit_rectangle_t window = window_area(canvas);
     float left = window.x + SIDEBAR_PADDING_X, width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X;
     float y = window.y + SIDEBAR_PADDING_TOP + BRAND_LOGO_SIZE + BRAND_BOTTOM;
-    for (int index = 0; index < SETUP_STEP_COUNT; index++, y += STEP_HEIGHT + STEP_GAP)
-        step_draw(canvas, wizard, index, &(toolkit_rectangle_t){ left, y, width, STEP_HEIGHT });
+    float pitch = fminf(STEP_HEIGHT + STEP_GAP, (hints_top(canvas, &window) - STEP_GAP - y) / SETUP_STEP_COUNT);
+    for (int index = 0; index < SETUP_STEP_COUNT; index++, y += pitch)
+        step_draw(canvas, wizard, index, &(toolkit_rectangle_t){ left, y, width, pitch - STEP_GAP });
 }
 
 static void sidebar_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *window) {
     sidebar_background(canvas, window);
     float left = window->x + SIDEBAR_PADDING_X, width = SIDEBAR_WIDTH - 2 * SIDEBAR_PADDING_X;
     brand_draw(canvas, wizard, left + BRAND_INSET, window->y + SIDEBAR_PADDING_TOP);
-    float rows_width = width - 2 * HINT_INSET, rows_height = (SIDEBAR_HINT_COUNT - 1) * HINT_ROW_GAP;
-    for (int index = 0; index < SIDEBAR_HINT_COUNT; index++) rows_height += hint_height(canvas, &sidebar_hints[index], rows_width);
-    float hints_top = window->y + window->height - SIDEBAR_PADDING_BOTTOM - HINT_PADDING_TOP - rows_height;
-    line_draw(canvas, &(toolkit_rectangle_t){ left, hints_top, width, 1 });
-    float y = hints_top + HINT_PADDING_TOP;
+    float rows_width = width - 2 * HINT_INSET, top = hints_top(canvas, window);
+    line_draw(canvas, &(toolkit_rectangle_t){ left, top, width, 1 });
+    float y = top + HINT_PADDING_TOP;
     for (int index = 0; index < SIDEBAR_HINT_COUNT; index++)
         y += hint_row(canvas, &sidebar_hints[index], &(toolkit_rectangle_t){ left + HINT_INSET, y, rows_width, 0 }) + HINT_ROW_GAP;
 }
@@ -202,6 +212,12 @@ static void read_aloud_button(toolkit_canvas_t *canvas, setup_wizard_t *wizard, 
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ "ic_fluent_read_aloud_24_regular", { area->x + inset, area->y + inset, READ_ALOUD_ICON_SIZE, READ_ALOUD_ICON_SIZE },
                                                  TOOLKIT_COLOR_TEXT_PRIMARY });
     if (state & TOOLKIT_FOCUSED) toolkit_draw_focus_ring(canvas, area, READ_ALOUD_SIZE / 2);
+}
+
+/* The width of the keycaps "Ctrl + Alt + R", the gap and the round button. */
+static float read_aloud_control_width(toolkit_canvas_t *canvas) {
+    toolkit_text_t keys = { "[Ctrl] + [Alt] + [R]", 0, 0, SHORTCUT_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_TERTIARY, 0 };
+    return toolkit_text_with_keys_width(canvas, &keys) + READ_ALOUD_GAP + READ_ALOUD_SIZE;
 }
 
 /* The keycaps "Ctrl + Alt + R" and the round read-aloud button at the right end; returns their width. */
@@ -218,14 +234,15 @@ static float read_aloud_control(toolkit_canvas_t *canvas, setup_wizard_t *wizard
 
 /* "Step N of 14", the title and the lead at the top of the page; returns the height they took. */
 static float heading_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *main) {
-    const setup_page_t *page = setup_page(wizard->step);
+    const char *title, *lead;
+    setup_page_heading(wizard, &title, &lead);
     float control = read_aloud_control(canvas, wizard, main->x + main->width, main->y);
     float width = main->width - control - HEADING_GAP, y = main->y;
     char eyebrow[EYEBROW_TEXT_LIMIT];
     snprintf(eyebrow, sizeof(eyebrow), "Step %d of %d", (int)wizard->step + 1, SETUP_STEP_COUNT);
     y += toolkit_draw_text(canvas, &(toolkit_text_t){ eyebrow, main->x, y, EYEBROW_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_ACCENT, 0 }) + EYEBROW_BOTTOM;
-    y += toolkit_draw_text(canvas, &(toolkit_text_t){ page->title, main->x, y, TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, width }) + LEAD_TOP;
-    y += toolkit_draw_text(canvas, &(toolkit_text_t){ page->lead, main->x, y, LEAD_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, width });
+    y += toolkit_draw_text(canvas, &(toolkit_text_t){ title, main->x, y, TITLE_SIZE, TOOLKIT_WEIGHT_SEMIBOLD, TOOLKIT_COLOR_TEXT_PRIMARY, width }) + LEAD_TOP;
+    y += toolkit_draw_text(canvas, &(toolkit_text_t){ lead, main->x, y, LEAD_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY, width });
     return y + HEADING_BOTTOM - main->y;
 }
 
@@ -238,10 +255,12 @@ setup_layout_t setup_frame_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard
     float main_x = window.x + SIDEBAR_WIDTH, main_width = window.width - SIDEBAR_WIDTH;
     toolkit_rectangle_t main = { main_x + MAIN_PADDING_X, window.y + MAIN_PADDING_TOP, main_width - 2 * MAIN_PADDING_X,
                                  window.height - MAIN_PADDING_TOP - FOOTER_HEIGHT - BODY_PADDING_BOTTOM };
-    float heading = setup_page(wizard->step)->title ? heading_draw(canvas, wizard, &main) : 0;
+    const setup_page_t *page = setup_page(wizard->step);
+    float heading = page->title ? heading_draw(canvas, wizard, &main) : 0;
     setup_layout_t layout = {
         { main.x, main.y + heading, main.width, main.height - heading },
         { main_x, window.y + window.height - FOOTER_HEIGHT, main_width, FOOTER_HEIGHT },
+        page->footer == SETUP_FOOTER_READ_ALOUD ? read_aloud_control_width(canvas) : 2 * BUTTON_WIDTH + BUTTON_GAP,
     };
     line_draw(canvas, &(toolkit_rectangle_t){ layout.footer.x, layout.footer.y, layout.footer.width - 1, 1 });
     return layout;
@@ -252,34 +271,55 @@ void setup_footer_note(toolkit_canvas_t *canvas, const setup_layout_t *layout, c
     float left = footer->x + MAIN_PADDING_X, middle = footer->y + footer->height / 2;
     toolkit_draw_icon(canvas, &(toolkit_icon_t){ icon, { left, middle - FOOTER_ICON_SIZE / 2, FOOTER_ICON_SIZE, FOOTER_ICON_SIZE }, TOOLKIT_COLOR_TEXT_SECONDARY });
     float note_x = left + FOOTER_ICON_SIZE + FOOTER_ICON_GAP;
-    float buttons = 2 * BUTTON_WIDTH + BUTTON_GAP + MAIN_PADDING_X;
+    float controls = layout->controls_width + MAIN_PADDING_X + FOOTER_ICON_GAP;
     toolkit_text_t note = { text, note_x, 0, FOOTER_TEXT_SIZE, TOOLKIT_WEIGHT_REGULAR, TOOLKIT_COLOR_TEXT_SECONDARY,
-                            footer->x + footer->width - MAIN_PADDING_X - buttons - note_x };
+                            footer->x + footer->width - controls - note_x };
     note.y = middle - toolkit_text_height(canvas, &note) / 2;
     toolkit_draw_text(canvas, &note);
 }
 
-static int footer_button(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, int next, int disabled) {
-    toolkit_button_t button = { *area, next ? "Next" : "Back", next ? "ic_fluent_arrow_right_24_regular" : NULL,
-                                next ? TOOLKIT_BUTTON_ACCENT : TOOLKIT_BUTTON_STANDARD, BUTTON_TEXT_SIZE, BUTTON_RADIUS, disabled };
+typedef enum {
+    FOOTER_BACK,
+    FOOTER_NEXT,
+    FOOTER_INSTALL,
+} footer_button_t;
+
+static int footer_button(toolkit_canvas_t *canvas, const toolkit_rectangle_t *area, footer_button_t kind, int disabled) {
+    static const char *const labels[] = { [FOOTER_BACK] = "Back", [FOOTER_NEXT] = "Next", [FOOTER_INSTALL] = "Install" };
+    static const char *const icons[] = { [FOOTER_BACK] = NULL, [FOOTER_NEXT] = "ic_fluent_arrow_right_24_regular", [FOOTER_INSTALL] = "ic_fluent_arrow_download_20_regular" };
+    toolkit_button_t button = { *area, labels[kind], icons[kind], kind == FOOTER_BACK ? TOOLKIT_BUTTON_STANDARD : TOOLKIT_BUTTON_ACCENT,
+                                BUTTON_TEXT_SIZE, BUTTON_RADIUS, disabled, kind == FOOTER_INSTALL };
     return toolkit_button(canvas, &button);
 }
 
-/* Back and Next at the right of the footer, then the step list: drawn after the page, so Tab reaches the page first. */
-void setup_frame_controls_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
-    const toolkit_rectangle_t *footer = &layout->footer;
+/* Back and Next (or Install) at the right of the footer. */
+static void buttons_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const toolkit_rectangle_t *footer) {
     float right = footer->x + footer->width - MAIN_PADDING_X, top = footer->y + (footer->height - BUTTON_HEIGHT) / 2;
     setup_step_t back = setup_neighbour_step(wizard, -1), next = setup_neighbour_step(wizard, 1);
     toolkit_rectangle_t next_area = { right - BUTTON_WIDTH, top, BUTTON_WIDTH, BUTTON_HEIGHT }, back_area = next_area;
+    const setup_page_t *page = setup_page(wizard->step);
+    footer_button_t forward = page->footer == SETUP_FOOTER_INSTALL ? FOOTER_INSTALL : FOOTER_NEXT;
     if (next != SETUP_STEP_COUNT) back_area.x -= BUTTON_WIDTH + BUTTON_GAP;
-    if (back != SETUP_STEP_COUNT && footer_button(canvas, &back_area, 0, 0)) wizard->requested_step = back;
-    if (next != SETUP_STEP_COUNT && footer_button(canvas, &next_area, 1, !setup_can_continue(wizard))) wizard->requested_step = next;
+    if (back != SETUP_STEP_COUNT && footer_button(canvas, &back_area, FOOTER_BACK, 0) && !(page->back && page->back(wizard))) wizard->requested_step = back;
+    if (next != SETUP_STEP_COUNT && footer_button(canvas, &next_area, forward, !setup_can_continue(wizard))) wizard->requested_step = next;
+}
+
+/* The footer's buttons or read-aloud control, then the step list: drawn after the page, so Tab reaches the page first. */
+void setup_frame_controls_draw(toolkit_canvas_t *canvas, setup_wizard_t *wizard, const setup_layout_t *layout) {
+    const toolkit_rectangle_t *footer = &layout->footer;
+    if (setup_page(wizard->step)->footer == SETUP_FOOTER_READ_ALOUD)
+        read_aloud_control(canvas, wizard, footer->x + footer->width - MAIN_PADDING_X, footer->y + (footer->height - READ_ALOUD_SIZE) / 2);
+    else buttons_draw(canvas, wizard, footer);
     steps_draw(canvas, wizard);
 }
 
 void setup_read_aloud(const setup_wizard_t *wizard) {
-    const setup_page_t *page = setup_page(wizard->step);
-    if (page->title) printf("[setup] read aloud: Step %d of %d. %s %s\n", (int)wizard->step + 1, SETUP_STEP_COUNT, page->title, page->lead);
-    else printf("[setup] read aloud: %s\n", setup_step_name(wizard->step));
+    const char *title, *lead;
+    char text[READ_ALOUD_TEXT_CAPACITY];
+    setup_page_heading(wizard, &title, &lead);
+    if (title) snprintf(text, sizeof(text), "Step %d of %d. %s %s", (int)wizard->step + 1, SETUP_STEP_COUNT, title, lead ? lead : "");
+    else snprintf(text, sizeof(text), "%s", setup_step_name(wizard->step));
+    toolkit_speak(wizard->window, &(toolkit_speech_t){ text, NULL, NULL });
+    printf("[setup] read aloud: %s\n", text);
     fflush(stdout);
 }

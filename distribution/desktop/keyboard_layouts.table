@@ -1,0 +1,35 @@
+# distribution/desktop/keyboard_layouts.table — the keyboard layouts OcarinaOs ships: <xkb layout>[-<variant>]|<name>|<letter row> (docs/desktop/compositor.md#keyboard-layouts).
+# The build compiles one keymap per line into keymaps.cpio; the setup wizard and Settings list them in this order.
+hu|Hungarian|QWERTZ
+hu-101_qwerty_comma_dead|Hungarian (101 keys, QWERTY)|
+us|English (US)|
+gb|English (UK)|
+us-intl|English (US, international)|
+de|German|QWERTZ
+at|German (Austria)|QWERTZ
+ch|German (Switzerland)|QWERTZ
+fr|French|AZERTY
+be|Belgian|AZERTY
+ro|Romanian|
+ro-std|Romanian (standard)|
+sk|Slovak|QWERTZ
+cz|Czech|QWERTZ
+pl|Polish|
+hr|Croatian|QWERTZ
+si|Slovenian|QWERTZ
+rs-latin|Serbian (Latin)|QWERTZ
+rs|Serbian (Cyrillic)|
+es|Spanish|
+it|Italian|
+nl|Dutch|
+pt|Portuguese|
+br|Portuguese (Brazil)|
+dk|Danish|
+no|Norwegian|
+se|Swedish|
+fi|Finnish|
+tr|Turkish|
+gr|Greek|
+bg|Bulgarian|
+ua|Ukrainian|
+ru|Russian|

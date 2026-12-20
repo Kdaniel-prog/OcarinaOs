@@ -15,17 +15,23 @@ define iso_create
 	$(LIMINE_DIR)/limine bios-install $(2)
 endef
 
-iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
+iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS) $(TIME_OUTPUTS) $(VOICE_ARCHIVE)
 	@mkdir -p iso/boot/limine iso/userspace iso/lib/x86_64-linux-gnu
 	cp distribution/boot/limine.conf iso/boot/limine/
 	cp $(USER_HELLO_ELF)   iso/userspace/hello
 	cp $(USER_WINTEST_PE)  iso/userspace/wintest.exe
 	cp $(USER_MACTEST_BIN) iso/userspace/mactest
-	mkdir -p iso/usr/bin iso/usr/share/ocarina/keymaps iso/usr/share/fonts/inter
+	mkdir -p iso/usr/bin iso/usr/share/ocarina iso/usr/share/fonts/inter
 	cp $(WAYLAND_COMPOSITOR_ELF) iso/usr/bin/ocarina-compositor
 	strip -o iso/usr/bin/ocarina-setup $(SETUP_ELF)
+	strip -o iso/usr/bin/ocarina-taskbar $(TASKBAR_ELF)
+	strip -o iso/usr/bin/ocarina-desktop $(DESKTOP_ELF)
+	strip -o iso/usr/bin/ocarina-files $(FILE_EXPLORER_ELF)
+	strip -o iso/usr/bin/ocarina-settings $(SETTINGS_ELF)
+	strip -o iso/usr/bin/ocarina-task-manager $(TASK_MANAGER_ELF)
+	cp $(APPLICATIONS_ARCHIVE) iso/usr/share/ocarina/applications.cpio
 	strip -o iso/lib/x86_64-linux-gnu/$(TOOLKIT_LIBRARY_NAME) $(TOOLKIT_LIBRARY)
-	cp $(KEYMAP_US)        iso/usr/share/ocarina/keymaps/us.xkb
+	cp $(KEYMAP_ARCHIVE)   iso/usr/share/ocarina/keymaps.cpio
 	cp $(ICON_PACK)        iso/usr/share/ocarina/icons.pack
 	cp $(LOGO_IMAGE)       iso/usr/share/ocarina/ocarina-logo.image
 	cp $(INTER_FONT)       iso/usr/share/fonts/inter/InterVariable.ttf
@@ -33,6 +39,8 @@ iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
 	cp docs/design/icons/LICENSE-fluentui-system-icons.txt iso/usr/share/licenses/fluentui-system-icons/LICENSE.txt
 	cp $(INTER_DIRECTORY)/LICENSE.txt iso/usr/share/licenses/inter/LICENSE.txt
 	cp $(HARFBUZZ_DIRECTORY)/COPYING iso/usr/share/licenses/harfbuzz/COPYING
+	$(call time_files_install,iso)
+	cp $(VOICE_ARCHIVE)    iso/usr/share/ocarina/voice.cpio
 	cp $(DRM_TEST_ELF)     iso/userspace/drm_test
 	cp $(ALSA_TEST_ELF)    iso/userspace/alsa_test
 	bash tools/fetch_busybox.sh iso/userspace/busybox
@@ -41,6 +49,7 @@ iso: $(KERNEL) userspace $(WAYLAND_OUTPUTS)
 	rm -rf iso/services && cp -r distribution/boot/services iso/services
 	cp $(UEVENT_TEST_ELF)  iso/userspace/uevent_test
 	cp $(INSTALLER_ELF)    iso/userspace/installer
+	cp $(MOUNT_ELF)        iso/userspace/mount
 	cp $(LIMINE_DIR)/BOOTX64.EFI iso/boot/limine/
 	@echo "[LIBS] Copying glibc and Wayland libraries..."
 	@for lib in $(GLIBC_LIBS) $(WAYLAND_LIBRARIES); do \
@@ -132,6 +141,16 @@ iso-gpu-self-test:
 	sed -i 's|^ *cmdline: recovery nomodeset$$|& ocarina.self_test=gpu|' $@/boot/limine/limine.conf
 	$(call iso_create,$@,ocarina-gpu-self-test.iso)
 	rm -rf $@
+
+# After make iso: the test ISO with libata.force=4:noncq, so SATA port 3 (ide.3, after the CD on ide.2) runs without NCQ (make test steps 30-33).
+BLOCK_TEST_ISO := ocarina-block-test.iso
+
+iso-block-test:
+	rm -rf iso-block-test && cp -r iso iso-block-test
+	$(call iso_add_test_service,iso-block-test)
+	$(call iso_set_command_line,iso-block-test,libata.force=4:noncq)
+	$(call iso_create,iso-block-test,$(BLOCK_TEST_ISO))
+	rm -rf iso-block-test
 
 # After make iso: panic=-1 reboots right after a panic (smoke step 18, docs/kernel/crash-capture.md).
 CRASH_TEST_ISO := ocarina-crash-test.iso

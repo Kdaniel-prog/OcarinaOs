@@ -3,6 +3,7 @@
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "mm/reclaim/swap/swap.h"
 #include "mm/reclaim/swap/swap_disk.h"
+#include "vfs/block_device/block_device_files.h"
 #include <stddef.h>
 
 #define PAGE_MASK (USER_PAGE_SIZE - 1)
@@ -61,7 +62,7 @@ static int64_t file_mmap(address_space_t *space, open_file_t *file, region_reque
     uint64_t offset = request.file_offset;
     if (vn->ops && vn->ops->mmap_redirect) {
         int error = -EINVAL;
-        if (!(vn = vn->ops->mmap_redirect(file, &offset, &error))) return error;
+        if (!(vn = vn->ops->mmap_redirect(file, &offset, request.length, &error))) return error;
     } else {
         vnode_retain(vn);
     }
@@ -187,7 +188,8 @@ static int64_t sys_msync(uint64_t address, uint64_t length, uint64_t flags) {
 }
 
 
-/* The swap name of a path: /dev/<device> for a block device (as Linux shows it in /proc/swaps), else the path itself. */
+/* The swap name of a path: /dev/<device> for a block device (as Linux shows it in /proc/swaps), else the path itself.
+   The device comes with a reference, since a hot-unplug may free it meanwhile; the caller releases it. */
 static int swap_name(uint64_t user_path, char *name, block_device_t **device) {
     int result = linux_resolve_path(AT_FDCWD, user_path, name);
     if (result < 0) return result;
@@ -195,7 +197,7 @@ static int swap_name(uint64_t user_path, char *name, block_device_t **device) {
     result = vfs_lookup(name, &vnode);
     *device = NULL;
     if (result < 0) return result;
-    if (vnode->type == VFS_TYPE_BLK) *device = vnode->private;
+    *device = block_device_file_device(vnode);
     vnode_release(vnode);
     if (!*device) return -EINVAL;   /* swap files are MEM-6 */
     string_copy(name, DEVICE_DIRECTORY, VFS_PATH_MAX);
@@ -212,6 +214,7 @@ static int64_t sys_swapon(uint64_t path, uint64_t flags) {
     if (result < 0) return result;
     int32_t priority = (flags & SWAP_FLAG_PREFER) ? (int32_t)(flags & SWAP_FLAG_PRIORITY_MASK) : SWAP_PRIORITY_NONE;
     result = swap_disk_open(device, name, priority);
+    block_device_release(device);
     return result < 0 ? result : 0;
 }
 
@@ -222,6 +225,7 @@ static int64_t sys_swapoff(uint64_t path) {
     block_device_t *device = NULL;
     int result = swap_name(path, name, &device);
     if (result < 0 && result != -ENOENT) return result;   /* /dev/zram0 has no device node */
+    if (device) block_device_release(device);   /* the area holds its own reference */
     swap_area_t *area = swap_area_deactivate(name);
     if (!area) return -EINVAL;
     for (int pass = 0; pass < SWAPOFF_PASSES; pass++) {

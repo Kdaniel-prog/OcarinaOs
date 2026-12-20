@@ -353,7 +353,8 @@ static int node_open(vnode_t *vnode, open_file_t *file) {
     return 0;
 }
 
-static vnode_t *node_map(open_file_t *file, uint64_t *offset, int *error) {
+static vnode_t *node_map(open_file_t *file, uint64_t *offset, uint64_t length, int *error) {
+    (void)length;   /* video_queue_map checks the offset against the buffer it names */
     video_device_t *device = file->private_data;   /* no device lock: mmap holds the address-space lock (docs/drivers/camera.md) */
     *error = -ENODEV;
     return device_disconnected(device) ? NULL : video_queue_map(&device->queue, offset, error);

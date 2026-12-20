@@ -14,6 +14,7 @@
 #define PTE_COPY_ON_WRITE   (1ULL << 10)   /* available bit: private page shared read-only, a write copies it */
 #define PTE_LAZY_FREE       (1ULL << 52)   /* ignored bit: MADV_FREE, reclaim may drop the page while it stays clean */
 #define PTE_SOFTWARE_BITS   (VMM_OWNED_PAGE | PTE_COPY_ON_WRITE)
+#define PTE_MEMORY_TYPE_BITS (VMM_WRITE_THROUGH | VMM_CACHE_DISABLE | VMM_PAT_SMALL)   /* a device page's PAT entry, kept by mprotect */
 #define PAGE_TABLE_SPAN     (VMM_ENTRIES_PER_TABLE * USER_PAGE_SIZE)
 #define HIGH_WATER_SAMPLE_BYTES (1ULL << 20)   /* releases of this size or more record the peak resident set first */
 #define BRK_LIMIT               (1ULL << 30)   /* the heap grows at most this far past its start */
@@ -61,7 +62,7 @@ static uint64_t protection_to_pte_flags(uint32_t protection) {
 static uint64_t pte_with_protection(uint64_t pte, uint32_t protection) {
     uint64_t flags = protection_to_pte_flags(protection);
     if (pte & PTE_COPY_ON_WRITE) flags &= ~VMM_WRITABLE;
-    return (pte & (VMM_ADDRESS_MASK | PTE_SOFTWARE_BITS | VMM_DIRTY)) | flags;
+    return (pte & (VMM_ADDRESS_MASK | PTE_SOFTWARE_BITS | PTE_MEMORY_TYPE_BITS | VMM_DIRTY)) | flags;
 }
 
 /* Only a fault that may sleep reclaims, throttles or waits for the OOM killer. */
@@ -662,7 +663,13 @@ static void swapped_pages_write(reclaim_walk_t *context) {
     context->swapped_count = 0;
 }
 
-/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. Other spaces are
+/* No page of these can go: locked and device memory, and shared file pages nothing writes back (ramfs, memfd: no shmem swap). */
+static int region_reclaimable(const memory_region_t *region) {
+    if (region->locked || region->kind == REGION_DEVICE) return 0;
+    return region->kind != REGION_FILE_SHARED || region_writes_back(region);
+}
+
+/* Walks from the cursor to the end of the space and wraps once, past regions with nothing to reclaim. Other spaces are
    only try-locked, because the caller may hold a space lock; the space the caller's own fault holds is scanned under
    that lock, so a thread at its cgroup's memory.max can swap out its own process while a writer waits. */
 void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
@@ -676,7 +683,7 @@ void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
     for (int pass = 0; pass < 2 && scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target; pass++) {
         memory_region_t *region = region_first_ending_above(space, pass ? 0 : start);
         for (; region && (!pass || region->range.start < start); region = region_next(region)) {
-            if (region->locked || region->kind == REGION_DEVICE) continue;
+            if (!region_reclaimable(region)) continue;
             context.region = region;
             page_table_walk_t walk = { .pagemap = space->pagemap, .start = maximum(region->range.start, pass ? 0 : start),
                                        .end = region->range.end, .visit = reclaim_visit, .context = &context };
@@ -1032,7 +1039,8 @@ static int region_fill_page(const fault_context_t *fault, uint64_t *physical_out
         uint64_t physical = operations->page(region->vnode, (region->file_offset + offset) / USER_PAGE_SIZE);
         vfs_operation_end(kernel);
         if (!physical) return -ENOMEM;
-        *physical_out = physical;
+        *physical_out = physical & VMM_ADDRESS_MASK;
+        *software_bits |= physical & PTE_MEMORY_TYPE_BITS;
         return 0;
     }
     uint64_t file_position = region->file_offset + offset;

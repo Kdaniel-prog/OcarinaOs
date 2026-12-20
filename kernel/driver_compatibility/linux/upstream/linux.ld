@@ -19,7 +19,6 @@ SECTIONS {
         *(.init.data .exit.data)
     }
     /DISCARD/ : {
-        *(.text.drm_sched_job_add_syncobj_dependency)
         *(.modinfo .export_symbol .discard.* .exitcall.exit)
     }
 }

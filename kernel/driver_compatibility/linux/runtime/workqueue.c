@@ -35,6 +35,8 @@ static DECLARE_WAIT_QUEUE_HEAD(work_finished);
 static void worker_main(void *argument)
 {
     struct workqueue_struct *queue = argument;
+    current->flags |= PF_WQ_WORKER;
+    current->worker_private = queue;
     for (;;) {
         linux_compatibility_set_current_state(TASK_INTERRUPTIBLE);
         struct work_struct *work = list_first_entry_or_null(&queue->pending, struct work_struct, entry);
@@ -55,6 +57,13 @@ static void worker_main(void *argument)
     __set_current_state(TASK_RUNNING);
     queue->worker = NULL;
     wake_up_all(&work_finished);
+}
+
+struct work_struct *current_work(void)
+{
+    if (!(current->flags & PF_WQ_WORKER))
+        return NULL;
+    return ((struct workqueue_struct *)current->worker_private)->running;
 }
 
 /* A queue whose worker cannot start hands its work to system_wq; false only when not even that is possible. */
@@ -116,12 +125,32 @@ void destroy_workqueue(struct workqueue_struct *queue)
     kfree(queue);
 }
 
+/* disable_work counts in the off-queue bits, as in Linux; INIT_WORK clears them. */
+static bool work_disabled(struct work_struct *work)
+{
+    return atomic_long_read(&work->data) & WORK_OFFQ_DISABLE_MASK;
+}
+
 bool queue_work_on(int cpu, struct workqueue_struct *queue, struct work_struct *work)
 {
     (void)cpu;
+    if (work_disabled(work))
+        return false;
     if (test_and_set_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(work)))
         return false;
     return workqueue_insert(queue, work);
+}
+
+bool queue_work_node(int node, struct workqueue_struct *queue, struct work_struct *work)
+{
+    (void)node;
+    return queue_work_on(WORK_CPU_UNBOUND, queue, work);
+}
+
+/* Work that requeues itself keeps the queue busy, so waiting for an idle queue also drains it. */
+void drain_workqueue(struct workqueue_struct *queue)
+{
+    __flush_workqueue(queue);
 }
 
 bool cancel_work(struct work_struct *work)
@@ -169,6 +198,8 @@ void delayed_work_timer_fn(struct timer_list *timer)
 bool queue_delayed_work_on(int cpu, struct workqueue_struct *queue, struct delayed_work *delayed, unsigned long delay)
 {
     (void)cpu;
+    if (work_disabled(&delayed->work))
+        return false;
     if (test_and_set_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(&delayed->work)))
         return false;
     if (!delay)
@@ -207,6 +238,34 @@ bool flush_delayed_work(struct delayed_work *delayed)
     if (timer_delete(&delayed->timer))
         workqueue_insert(delayed->wq, &delayed->work);
     return flush_work(&delayed->work);
+}
+
+bool disable_work(struct work_struct *work)
+{
+    bool was_pending = cancel_work(work);
+    atomic_long_add(1UL << WORK_OFFQ_DISABLE_SHIFT, &work->data);
+    return was_pending;
+}
+
+bool disable_work_sync(struct work_struct *work)
+{
+    bool was_pending = disable_work(work);
+    flush_work(work);
+    return was_pending;
+}
+
+bool disable_delayed_work(struct delayed_work *delayed)
+{
+    bool was_pending = cancel_delayed_work(delayed);
+    atomic_long_add(1UL << WORK_OFFQ_DISABLE_SHIFT, &delayed->work.data);
+    return was_pending;
+}
+
+bool disable_delayed_work_sync(struct delayed_work *delayed)
+{
+    bool was_pending = disable_delayed_work(delayed);
+    flush_work(&delayed->work);
+    return was_pending;
 }
 
 bool linux_compatibility_workqueues_initialize(void)

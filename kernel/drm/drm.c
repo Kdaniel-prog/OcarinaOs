@@ -19,7 +19,7 @@
 #define DRM_IOCTL_RENDER_ALLOW  1      /* Linux DRM_RENDER_ALLOW */
 #define DRM_IOCTL_MASTER        2      /* Linux DRM_MASTER: only the current master may call it */
 
-drm_device_t drm_device = { .magic_map = ID_TABLE_INITIALIZER(1) };
+drm_device_t drm_device = { .master_lock = SLEEP_LOCK_INITIALIZER, .magic_map = ID_TABLE_INITIALIZER(1) };
 
 /* GPU drivers in probe order; the first whose device is present drives card0. */
 static const drm_driver_t *const drivers[] = { &virtgpu_driver, &firmware_driver };
@@ -38,33 +38,33 @@ void drm_zero(void *destination, uint64_t length) {
 /* ── File descriptors for PRIME buffers and fences ──────────────────────── */
 
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags) {
-    fd_table_t *table = fd_table_current();
-    if (!table) return -EBADF;
     open_file_t *file;
     int result = open_file_from_vnode(vnode, "/dmabuf:", flags & DRM_RDWR, &file);
     if (result < 0) return result;
-    return fd_install(table, file, 0, (flags & DRM_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & DRM_CLOEXEC) != 0);
 }
 
-vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {
+int64_t drm_file_descriptor_vnode(int32_t file_descriptor, const vnode_ops_t *operations, vnode_t **vnode) {
     open_file_t *file = fd_get_current_reference(file_descriptor);
-    vnode_t *vnode = file ? file->vnode : NULL;
-    if (vnode) vnode_retain(vnode);
-    if (file) open_file_release(file);
-    return vnode;
-}
-
-int drm_file_descriptor_has_operations(int32_t file_descriptor, const vnode_ops_t *operations) {
-    vnode_t *vnode = drm_file_descriptor_vnode(file_descriptor);
-    int matches = vnode && vnode->ops == operations;
-    vnode_release(vnode);
-    return matches;
+    if (!file) return -EBADF;
+    int64_t result = file->vnode && file->vnode->ops == operations ? 0 : -EINVAL;
+    if (!result) {
+        vnode_retain(file->vnode);
+        *vnode = file->vnode;
+    }
+    open_file_release(file);
+    return result;
 }
 
 /* ── Open files (Linux drm_file) ────────────────────────────────────────── */
 
+drm_file_t *drm_master(void) { return __atomic_load_n(&drm_device.master, __ATOMIC_ACQUIRE); }
+
+static void master_store(drm_file_t *file) { __atomic_store_n(&drm_device.master, file, __ATOMIC_RELEASE); }
+
+/* Called with master_lock held. */
 static void master_set(drm_file_t *file) {
-    drm_device.master = file;
+    master_store(file);
     file->was_master = 1;
 }
 
@@ -78,38 +78,62 @@ static drm_file_t *drm_file_create(int render_node) {
     linux_process_t *process = linux_current_process();
     file->opener_process_id = process ? linux_pid(process) : 0;
     file->handles = (id_table_t)ID_TABLE_INITIALIZER(1);
+    file->handle_lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
     file->context_lock = (sleep_lock_t)SLEEP_LOCK_INITIALIZER;
+    file->event_lock = (spinlock_t)SPINLOCK_INITIALIZER;
     if (drm_device.driver->file_open && drm_device.driver->file_open(file)) { kfree(file); return NULL; }
     return file;
 }
 
+void drm_file_get(drm_file_t *file) { __atomic_add_fetch(&file->reference_count, 1, __ATOMIC_RELAXED); }
+
 void drm_file_put(drm_file_t *file) {
-    if (--file->reference_count) return;
+    if (__atomic_sub_fetch(&file->reference_count, 1, __ATOMIC_ACQ_REL)) return;
     linux_wait_queue_destroy(&file->event_queue);
     kfree(file);
 }
 
 /* Last close: like Linux drm_file_free, framebuffers, handles and the context go; objects others hold stay alive. */
+void drm_file_activate(drm_file_t *file) { __atomic_add_fetch(&file->active_count, 1, __ATOMIC_RELAXED); }
+
 void drm_file_deactivate(drm_file_t *file) {
-    if (--file->active_count) return;
-    if (drm_device.master == file) drm_device.master = NULL;
+    if (__atomic_sub_fetch(&file->active_count, 1, __ATOMIC_ACQ_REL)) return;
+    sleep_lock_acquire(&drm_device.master_lock);
+    if (drm_master() == file) master_store(NULL);
     if (file->magic) id_table_remove(&drm_device.magic_map, file->magic);
+    sleep_lock_release(&drm_device.master_lock);
     drm_mode_file_release(file);
     drm_handles_release(file);
     if (drm_device.driver->file_release) drm_device.driver->file_release(file);
     drm_file_put(file);
 }
 
-int drm_event_space_available(const drm_file_t *file, uint32_t count) {
-    return file->event_count + file->reserved_events + count <= DRM_EVENT_QUEUE_SIZE;
+int drm_event_space_available(drm_file_t *file, uint32_t count) {
+    uint64_t flags = spinlock_acquire_save(&file->event_lock);
+    int available = file->event_count + file->reserved_events + count <= DRM_EVENT_QUEUE_SIZE;
+    spinlock_release_restore(&file->event_lock, flags);
+    return available;
 }
+
+static void reservation_change(drm_file_t *file, int32_t change) {
+    uint64_t flags = spinlock_acquire_save(&file->event_lock);
+    file->reserved_events += (uint32_t)change;
+    spinlock_release_restore(&file->event_lock, flags);
+}
+
+void drm_event_reserve(drm_file_t *file) { reservation_change(file, 1); }
+void drm_event_unreserve(drm_file_t *file) { reservation_change(file, -1); }
 
 /* Callers check drm_event_space_available first (Linux drm_event_reserve_init fails the request with ENOMEM). */
 void drm_event_queue(drm_file_t *file, const struct drm_event_vblank *event) {
+    uint64_t flags = spinlock_acquire_save(&file->event_lock);
     file->events[(file->event_head + file->event_count) % DRM_EVENT_QUEUE_SIZE] = *event;
-    file->event_count++;
+    __atomic_store_n(&file->event_count, file->event_count + 1, __ATOMIC_RELEASE);
+    spinlock_release_restore(&file->event_lock, flags);
     linux_wait_queue_wake(&file->event_queue, POLLIN);
 }
+
+static int events_pending(drm_file_t *file) { return __atomic_load_n(&file->event_count, __ATOMIC_ACQUIRE) != 0; }
 
 /* ── Core ioctls ────────────────────────────────────────────────────────── */
 
@@ -189,18 +213,22 @@ static int64_t master_permission_check(const drm_file_t *file) {
 /* Like Linux drm_getmagic: one token per file, kept until the file closes. */
 static int64_t drm_get_magic(drm_file_t *file, void *data) {
     struct drm_auth *auth = data;
-    if (!file->magic && !id_table_allocate(&drm_device.magic_map, file, &file->magic)) return -ENOMEM;
+    sleep_lock_acquire(&drm_device.master_lock);
+    int64_t result = file->magic || id_table_allocate(&drm_device.magic_map, file, &file->magic) ? 0 : -ENOMEM;
     auth->magic = file->magic;
-    return 0;
+    sleep_lock_release(&drm_device.master_lock);
+    return result;
 }
 
 /* Like Linux drm_authmagic: the token is used up; nothing here is gated on authentication (DRI2 era). */
 static int64_t drm_auth_magic(drm_file_t *file, void *data) {
     (void)file;
     const struct drm_auth *auth = data;
-    if (!auth->magic || !id_table_find(&drm_device.magic_map, auth->magic)) return -EINVAL;
-    id_table_replace(&drm_device.magic_map, auth->magic, NULL);
-    return 0;
+    sleep_lock_acquire(&drm_device.master_lock);
+    int64_t result = auth->magic && id_table_find(&drm_device.magic_map, auth->magic) ? 0 : -EINVAL;
+    if (!result) id_table_replace(&drm_device.magic_map, auth->magic, NULL);
+    sleep_lock_release(&drm_device.master_lock);
+    return result;
 }
 
 /* DRM leases are not supported; clients such as wlroots treat EOPNOTSUPP as "no leases". */
@@ -211,20 +239,22 @@ static int64_t drm_lease_unsupported(drm_file_t *file, void *data) {
 
 static int64_t drm_set_master(drm_file_t *file, void *data) {
     (void)data;
+    sleep_lock_acquire(&drm_device.master_lock);
     int64_t result = master_permission_check(file);
-    if (result || drm_device.master == file) return result;
-    if (drm_device.master) return -EBUSY;
-    master_set(file);
-    return 0;
+    if (!result && drm_master() != file) result = drm_master() ? -EBUSY : 0;
+    if (!result) master_set(file);
+    sleep_lock_release(&drm_device.master_lock);
+    return result;
 }
 
 static int64_t drm_drop_master(drm_file_t *file, void *data) {
     (void)data;
+    sleep_lock_acquire(&drm_device.master_lock);
     int64_t result = master_permission_check(file);
-    if (result) return result;
-    if (drm_device.master != file) return -EINVAL;
-    drm_device.master = NULL;
-    return 0;
+    if (!result && drm_master() != file) result = -EINVAL;
+    if (!result) master_store(NULL);
+    sleep_lock_release(&drm_device.master_lock);
+    return result;
 }
 
 /* Core ioctls indexed by number like Linux drm_ioctls; matching by number lets older and newer struct sizes both work. */
@@ -306,35 +336,44 @@ static int64_t drm_file_ioctl(open_file_t *open_file, uint64_t request, uint64_t
     const drm_ioctl_descriptor_t *descriptor = ioctl_find(DRM_IOCTL_NR((uint32_t)request));
     if (!descriptor) return -EINVAL;
     if (file->render_node && !(descriptor->flags & DRM_IOCTL_RENDER_ALLOW)) return -EACCES;
-    if ((descriptor->flags & DRM_IOCTL_MASTER) && drm_device.master != file) return -EACCES;   /* Linux drm_ioctl_permit */
-    file->active_count++;
+    if ((descriptor->flags & DRM_IOCTL_MASTER) && drm_master() != file) return -EACCES;   /* Linux drm_ioctl_permit */
+    drm_file_activate(file);
     int64_t result = ioctl_run(file, descriptor, (uint32_t)request, argument);
     drm_file_deactivate(file);
     return result;
 }
 
+/* Moves whole events into the kernel buffer of the read; another reader may have taken them all first. */
+static uint64_t events_take(drm_file_t *file, uint8_t *buffer, uint64_t length) {
+    uint64_t copied = 0;
+    uint64_t flags = spinlock_acquire_save(&file->event_lock);
+    while (file->event_count && copied + sizeof(struct drm_event_vblank) <= length) {
+        drm_copy(buffer + copied, &file->events[file->event_head], sizeof(struct drm_event_vblank));
+        file->event_head = (file->event_head + 1) % DRM_EVENT_QUEUE_SIZE;
+        __atomic_store_n(&file->event_count, file->event_count - 1, __ATOMIC_RELEASE);
+        copied += sizeof(struct drm_event_vblank);
+    }
+    spinlock_release_restore(&file->event_lock, flags);
+    return copied;
+}
+
 /* Like Linux drm_read: blocks for a page-flip event unless O_NONBLOCK; a buffer too small for one event reads 0. */
 static int64_t drm_file_read(open_file_t *open_file, void *buffer, uint64_t length) {
     drm_file_t *file = open_file->private_data;
-    while (file->event_count == 0) {
-        int result = file_wait_ready(open_file, POLLIN);
-        if (result) return result;
+    for (;;) {
+        while (!events_pending(file)) {
+            int result = file_wait_ready(open_file, POLLIN);
+            if (result) return result;
+        }
+        uint64_t copied = events_take(file, buffer, length);
+        if (copied || length < sizeof(struct drm_event_vblank)) return (int64_t)copied;
     }
-    uint64_t copied = 0;
-    while (file->event_count && copied + sizeof(struct drm_event_vblank) <= length) {
-        struct drm_event_vblank event = file->events[file->event_head];
-        file->event_head = (file->event_head + 1) % DRM_EVENT_QUEUE_SIZE;
-        file->event_count--;
-        drm_copy((uint8_t *)buffer + copied, &event, sizeof(event));
-        copied += sizeof(event);
-    }
-    return (int64_t)copied;
 }
 
 static int drm_file_poll(open_file_t *open_file, poll_table_t *table) {
     drm_file_t *file = open_file->private_data;
     poll_wait(table, &file->event_queue);
-    return POLLOUT | (file->event_count ? POLLIN : 0);
+    return POLLOUT | (events_pending(file) ? POLLIN : 0);
 }
 
 /* The DRM state goes first, then the node reference the open file holds. */
@@ -345,19 +384,23 @@ static void drm_file_release(open_file_t *open_file) {
 
 static const file_operations_t drm_file_operations = {
     .read = drm_file_read, .poll = drm_file_poll, .ioctl = drm_file_ioctl, .release = drm_file_release,
+    .lock_free = 1,
 };
 
 /* Every open() gets its own DRM state, as in Linux drm_open; the first primary-node file becomes master (drm_master_open). */
 static int drm_node_open(vnode_t *vnode, open_file_t *open_file) {
     drm_file_t *file = drm_file_create((uintptr_t)vnode->private == DRM_NODE_RENDER);
     if (!file) return -ENOMEM;
-    if (!file->render_node && !drm_device.master) master_set(file);
+    sleep_lock_acquire(&drm_device.master_lock);
+    if (!file->render_node && !drm_master()) master_set(file);
+    sleep_lock_release(&drm_device.master_lock);
     open_file->operations = &drm_file_operations;
     open_file->private_data = file;
     return 0;
 }
 
-static vnode_t *drm_node_mmap_redirect(open_file_t *open_file, uint64_t *offset, int *error) {
+static vnode_t *drm_node_mmap_redirect(open_file_t *open_file, uint64_t *offset, uint64_t length, int *error) {
+    (void)length;
     return drm_gem_mmap_redirect(open_file->private_data, offset, error);
 }
 

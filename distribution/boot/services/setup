@@ -1,4 +1,5 @@
 command=/usr/bin/ocarina-setup
-after=compositor
+after=compositor mounts
 restart=on-failure
+ready=notify
 description=Starting setup

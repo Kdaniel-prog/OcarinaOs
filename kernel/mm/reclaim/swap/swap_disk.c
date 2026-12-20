@@ -26,6 +26,7 @@ typedef struct {
 
 static uint8_t  encryption_key[CHACHA20_KEY_BYTES];
 static int      encryption_key_ready;
+static sleep_lock_t encryption_key_lock = SLEEP_LOCK_INITIALIZER;
 static uint64_t write_counter;                    /* each write gets a fresh nonce, so no keystream is used twice */
 
 /* ChaCha20 with nonce (write number, 0): the same call encrypts and decrypts. */
@@ -46,7 +47,7 @@ static int disk_write(swap_area_t *area, uint64_t slot, const void *page) {
     swap_disk_t *disk = swap_backend_data(area);
     uint64_t *write_number = swap_backend_slot(area, slot);
     sleep_lock_acquire(&disk->lock);
-    *write_number = ++write_counter;
+    *write_number = __atomic_add_fetch(&write_counter, 1, __ATOMIC_RELAXED);   /* two disks write at once */
     page_crypt(disk->buffer, page, *write_number);
     int result = block_write(disk->device, slot * disk->sectors_per_page, disk->sectors_per_page, disk->buffer);
     sleep_lock_release(&disk->lock);
@@ -65,7 +66,7 @@ static int disk_read(swap_area_t *area, uint64_t slot, void *const *pages, uint3
 
 static void disk_destroy(swap_area_t *area) {
     swap_disk_t *disk = swap_backend_data(area);
-    disk->device->mounted = 0;
+    block_device_unclaim(disk->device);
     block_device_release(disk->device);
     kfree(disk->buffer);
     kfree(disk);
@@ -108,27 +109,37 @@ static swap_disk_t *disk_create(block_device_t *device) {
     return disk;
 }
 
+/* Made once, by the first swapon; two at once both wait for it under the key lock. */
+static void encryption_key_prepare(void) {
+    sleep_lock_acquire(&encryption_key_lock);
+    if (!encryption_key_ready) {
+        random_bytes(encryption_key, sizeof(encryption_key));
+        encryption_key_ready = 1;
+    }
+    sleep_lock_release(&encryption_key_lock);
+}
+
 int swap_disk_open(block_device_t *device, const char *name, int32_t priority) {
-    if (device->mounted) return -EBUSY;
     if (PAGE_BYTES % device->sector_size) return -EINVAL;
+    if (!block_device_claim(device)) return -EBUSY;
     swap_disk_t *disk = disk_create(device);
-    if (!disk) return -ENOMEM;
+    if (!disk) {
+        block_device_unclaim(device);
+        return -ENOMEM;
+    }
     block_device_retain(device);   /* the header read sleeps, and an unplugged disk's slot must never lead the area to a new disk */
     swap_area_description_t description = { .name = name, .backend = &disk_backend, .backend_data = disk, .priority = priority };
     int result = block_read(device, 0, disk->sectors_per_page, disk->buffer) < 0 ? -EIO : 0;
     if (result == 0) result = header_check(disk->buffer, device->sector_count / disk->sectors_per_page, &description);
-    if (result == 0 && !encryption_key_ready) {
-        random_bytes(encryption_key, sizeof(encryption_key));
-        encryption_key_ready = 1;
-    }
+    if (result == 0) encryption_key_prepare();
     if (result == 0) result = swap_area_add(&description);
     if (result < 0) {
         block_device_release(device);
+        block_device_unclaim(device);
         kfree(disk->buffer);
         kfree(disk);
         return result;
     }
-    device->mounted = 1;
     serial_puts("[SWAP] ");
     serial_puts(name);
     serial_puts(": ");

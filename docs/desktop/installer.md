@@ -2,7 +2,8 @@
 
 Until INST-1 everything ran from RAM: Limine loaded the kernel and every program as boot modules and `/` was a ramfs.
 Now a live session can install itself onto a disk, and the installed system boots from that disk alone with `/` on ext4.
-There is no installer UI yet (the OOBE disk page waits for the UI phase); the installer is a command-line program.
+The installer is a command-line program; the setup wizard's Disk page plans the partitions and its Install page runs it
+([setup-wizard.md](setup-wizard.md#install)).
 
 ## Design
 | Part | Where | Why there |
@@ -16,7 +17,11 @@ There is no installer UI yet (the OOBE disk page waits for the UI phase); the in
 of them, and the formatters are small. The host's `sgdisk`, `fsck.fat` and `e2fsck` check their output in the test.
 
 ## `ocarina-install`
-`/sbin/ocarina-install /dev/<disk> [--erase] [--power-off]` (the live ISO has it as a boot module).
+`/sbin/ocarina-install /dev/<disk> | --plan <file> | --from-command-line [--erase] [--configured] [--progress <fd>] [--power-off]`
+(the live ISO has it as a boot module). A disk alone means the whole-disk plan: a new GPT, a 512 MiB ESP and an ext4 root
+over the rest. `--plan` carries out the [partition plan](#partition-plan) the setup wizard wrote; `--configured` leaves the
+`setup` service out of the copy, because the wizard already ran; `--progress` writes the [progress stream](#progress-stream)
+to that descriptor.
 
 **Unattended start.** The ISO also ships the init service `installer` (`/sbin/ocarina-install --from-command-line --power-off`).
 It reads `/proc/cmdline`: with `ocarina.install=/dev/<disk>` on the boot entry's kernel command line it installs onto that disk
@@ -49,6 +54,43 @@ the installer unmounts each one (`[installer] unmounted /mnt/<device>`) before `
 Progress lines on the serial port: `[installer] GPT written on ...`, `ESP ready`, `root ready: ext4 with N files copied`,
 `installed: boot with root=PARTUUID=...`, or `[installer] FAILED: <step>`.
 
+### Partition plan
+A text file (`distribution/installer/plan.c`), one setting or operation per line; sizes and starts are MiB from the start
+of the disk:
+```
+disk=/dev/nvme0n1
+table=keep                      # or new: a new, empty GPT (then only create lines)
+erase=yes                       # the user agreed that data is lost; without it a plan that deletes data is refused
+use number=1 mount=/boot/efi    # an existing partition with its data (here another system's ESP)
+format number=4 filesystem=ext4 mount=/home
+delete number=5
+create start=614400 size=rest filesystem=ext4 mount=/ label=OcarinaOs
+```
+Operations: `create` (a new partition in free space, formatted; `size=rest` runs to the next partition or the end),
+`format` (an existing partition formatted again), `use` (mounted as it is) and `delete`. File systems: `ext4`, `fat32`,
+`swap` (the util-linux `mkswap` header, `swap.c`). Mount points: `/`, `/home`, `/boot/efi`, `none`. `label=` takes the
+rest of the line (a GPT name, 36 characters at most). Rules checked before anything is written: exactly one `/` (a new
+ext4), exactly one `/boot/efi` (FAT32), at most one `/home` (ext4), no overlapping or out-of-disk partitions.
+`plan_table.c` applies the lines to the GPT entries; `target.c` formats, fills the ESP and the root and writes
+`/etc/fstab` with a `PARTUUID=` line for every mount point but `/` and for every swap partition.
+
+### Progress stream
+With `--progress <fd>` the installer writes one line whenever a value changes:
+`progress <percent> <step>`, where the step is `disk` (partition table, ESP, root format), `system` (the live root
+without `/etc` and `/home`), `account` (`/etc` and `/home`: the account and every setup answer) or `finish` (`sync`);
+then `installed` or `failed <step>`. The wizard turns them into its progress bar, the step list and the time left.
+
+### Dual boot
+`boot_menu.c` writes `boot/limine/limine.conf` on the ESP: OcarinaOs first, then a chainload entry for every boot loader
+found on a reused ESP: Windows Boot Manager (`EFI/Microsoft/Boot/bootmgfw.efi`) and Linux loaders in
+`EFI/<distribution>/` (the shim first, for Secure Boot). Another system's fallback loader in `EFI/BOOT/BOOTX64.EFI` is
+kept as `EFI/BOOT/OLDBOOT.EFI` ("Previous boot loader") before Limine takes its place.
+
+### Mounts at boot
+`ocarina-mount` (`mount_all.c`, the `mounts` init service) reads the `PARTUUID=` lines of `/etc/fstab`, mounts each
+partition at its mount point and turns on its swap; other sources (`LABEL=`, `/dev/...`) are skipped. `/` itself comes
+from `root=PARTUUID=` on the kernel command line.
+
 ### Formatters
 - **FAT32**: fatgen103 layout; `fsck.fat -n` accepts it. Clusters are 4 KiB (one sector on 4Kn disks); the ESP is large enough
   that it always has more than 65525 clusters.
@@ -66,7 +108,7 @@ Progress lines on the serial port: `[installer] GPT written on ...`, `ESP ready`
 3. mounts it as `/` (`vfs_mount("/", ...)`: the new root replaces the old root dentry; the boot ramfs stays alive);
 4. creates `/sys /dev /proc /run /tmp /mnt` on the new root if missing and mounts the boot ramfs directories of the same name
    on them, so `/sys`, `/dev`, `/proc` (and the cgroup mount below `/sys`) survive and `/run`, `/tmp` stay in RAM;
-5. marks the device mounted, so `disk_mount_all` does not mount it a second time at `/mnt/<device>`.
+5. keeps the device claimed (`block_device_claim` in `disk_mount_at`), so `disk_mount_all` does not mount it a second time at `/mnt/<device>`.
 
 Failures (no partition with that GUID, unknown filesystem, anything but `PARTUUID=`) are logged as
 `[VFS] root=...: ..., staying on the boot ramfs`; without modules init then fails to start and the kernel panics as before.
@@ -76,7 +118,7 @@ module lines, so the installed system holds no copy of the programs in RAM.
 ## `mount(2)`
 `mount(source, target, fstype, 0, NULL)` for a block device node: needs `CAP_SYS_ADMIN`, flags must be 0 (`EINVAL`), `fstype` and
 `data` are ignored and the filesystem is probed (`ext2/3/4`, exFAT, NTFS, FAT), `ENOTBLK` for other sources, `EBUSY` when the
-device is mounted, `EINVAL` when no filesystem is found.
+device is mounted or swap (one claim per device, taken atomically before the probe), `EINVAL` when no filesystem is found.
 
 ## `umount2(2)`
 `umount2(target, 0)` needs `CAP_SYS_ADMIN`; other flags (`MNT_FORCE`, `MNT_DETACH`, `MNT_EXPIRE`, `UMOUNT_NOFOLLOW`) give `EINVAL`.
@@ -93,7 +135,7 @@ device is mounted, `EINVAL` when no filesystem is found.
    commit thread's list under `commit_list_lock`, which the thread holds across a commit pass, and removes
    `/proc/fs/jbd2/<device>-<inode>/`.
 4. On success the filesystem has freed its nodes and volume; the VFS drops the mount's dentries and frees the table slot, which
-   the next mount reuses. `disk_unmount` clears the device's `mounted` flag and drops the mount's device reference, so
+   the next mount reuses. `disk_unmount` gives the device's claim back (`block_device_unclaim`) and drops the mount's device reference, so
    `BLKRRPART` works again. The kernel logs `[VFS] Unmounted <path>`.
 
 `/proc/mounts` and `/proc/self/mountinfo` name a volume's source `/dev/<device>`, which is how the installer finds the mounts of its
@@ -127,6 +169,6 @@ without the ISO mounts the root by PARTUUID. The three other variants prove the 
 Real hardware (USB stick, BIOS machines) is in [hardware-test-checklist.md](../hardware-test-checklist.md#install-to-disk-inst-1).
 
 ## What is left (INST-1 remainder)
-BIOS boot (`limine bios-install`, a BIOS boot partition), a swap partition, a boot entry through efivarfs (BOOT-3; today the
-removable-media path is used), installing beside an existing OS (NTFS and ext4 shrinking, reusing its ESP, a Limine entry for it),
-the OOBE disk page, `/etc/fstab`-style mounting of the ESP at `/boot/efi`, and unmounting the target volumes before power-off.
+BIOS boot (`limine bios-install`, a BIOS boot partition), a boot entry through efivarfs (BOOT-3; today the removable-media
+path is used), shrinking an NTFS or ext4 partition to make room beside another system (today "Install beside" needs free
+space on the disk), and unmounting the target volumes before power-off.

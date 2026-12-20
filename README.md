@@ -101,6 +101,33 @@ make test         # run every boot scenario
 
 Build on Ubuntu 24.04 or WSL2; the package list is in [CLAUDE.md](CLAUDE.md#build--test-wsl2-ubuntu-from-windows-via-wslexe).
 
+### Install it onto a virtual disk
+
+Run these in a Linux or WSL shell from the repository folder. `-accel kvm` falls back to software emulation when KVM is not available
+(add yourself to the `kvm` group to make it fast).
+
+```bash
+# 1. build the ISO
+make && make iso
+
+# 2. create an empty 64 GB disk (sparse: it takes almost no space until the install writes to it)
+mkdir -p ~/ocarina-try && truncate -s 64G ~/ocarina-try/disk.img && cp /usr/share/OVMF/OVMF_VARS_4M.fd ~/ocarina-try/vars.fd
+
+# 3. boot the ISO: the setup wizard installs onto the disk
+qemu-system-x86_64 -machine q35 -accel kvm -accel tcg -cpu max -smp 2 -m 2G -vga none -device VGA,xres=1920,yres=1080 \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=$HOME/ocarina-try/vars.fd \
+  -drive file=$HOME/ocarina-try/disk.img,if=none,id=disk0,format=raw -device virtio-blk-pci,drive=disk0 \
+  -device qemu-xhci -device usb-tablet -nic user,model=e1000 -cdrom ocarina.iso -boot d
+
+# 4. boot the installed system: the same command without the last two options (-cdrom ocarina.iso -boot d)
+
+# 5. delete the disk
+rm -rf ~/ocarina-try
+```
+
+Use `-device virtio-vga` instead of `-device VGA,xres=1920,yres=1080` to run the desktop through DRM/KMS, as on a real graphics card.
+From Windows PowerShell, open a WSL shell first (`wsl`): PowerShell replaces `$HOME` with the Windows folder.
+
 ## Contributing
 
 Bug reports, hardware reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).

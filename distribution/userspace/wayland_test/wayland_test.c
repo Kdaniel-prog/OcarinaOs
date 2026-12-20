@@ -1,15 +1,18 @@
 /* distribution/userspace/wayland_test/wayland_test.c — boot check: an upstream libwayland-client window on the compositor (docs/desktop/compositor.md). */
 #include "xdg-shell-client-protocol.h"
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
 #define WINDOW_WIDTH  480
 #define WINDOW_HEIGHT 320
 #define TIMEOUT_ROUNDS 2000
+#define FRAME_REPORT_COUNT 30   /* one a second: make test finds the second start-up settled and 3 idle seconds after it */
 
 typedef struct {
     struct wl_compositor *compositor;
@@ -115,6 +118,22 @@ static int wait_for(struct wl_display *display, const int *condition) {
     return *condition;
 }
 
+/* The compositor logs its presented frames on SIGUSR1, here once a second: make test sees that an idle desktop shows none. */
+static void idle_frames_report(struct wl_display *display) {
+    struct ucred compositor;
+    socklen_t length = sizeof(compositor);
+    if (getsockopt(wl_display_get_fd(display), SOL_SOCKET, SO_PEERCRED, &compositor, &length) < 0) {
+        perror("[wayland-test] SO_PEERCRED");
+        return;
+    }
+    for (int report = 0; report < FRAME_REPORT_COUNT; report++) {
+        kill(compositor.pid, SIGUSR1);
+        wl_display_roundtrip(display);
+        sleep(1);
+    }
+    printf("[wayland-test] frame reports done\n");
+}
+
 int main(void) {
     struct wl_display *display = NULL;
     for (int attempt = 0; attempt < 50 && !(display = wl_display_connect(NULL)); attempt++) usleep(100000);
@@ -143,6 +162,8 @@ int main(void) {
     }
     printf("[wayland-test] window shown, frame callback received, keyboard focus%s\n",
            client.keymap_received ? " and xkb keymap received" : ", but no keymap");
+    fflush(stdout);
+    idle_frames_report(display);
     fflush(stdout);
     wl_display_disconnect(display);
     return client.keymap_received ? 0 : 1;

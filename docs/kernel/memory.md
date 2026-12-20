@@ -176,8 +176,13 @@ current), a metadata buffer cache, readahead and a writeback thread.
   (`address_space_reclaim`); the CPU's accessed bit is the second chance: set means used since the last pass (cleared,
   no TLB flush needed on x86), clear means cold. These two generations are the active/inactive split for anonymous
   pages, as in MGLRU's page-table walk. Cold `MADV_FREE` pages that are still clean are freed; cold mapped file pages
-  are unmapped (the dirty bit goes to the page cache) so the file LRU can free them; locked and device regions are
-  skipped. Cold private pages go to swap (see [Swap](#swap)).
+  are unmapped (the dirty bit goes to the page cache) so the file LRU can free them. Regions with nothing to take are
+  skipped without counting against the scan budget: locked and device memory, and shared file mappings nothing writes
+  back (ramfs, memfd: Wayland `wl_shm` buffers; there is no shmem swap). Cold private pages go to swap (see [Swap](#swap)).
+- **Scan budget:** a pass looks at most 16 present PTEs per page it wants (16 × more for a cgroup), so an
+  allocation reaches the OOM killer after a direct batch that frees nothing; pages that can never go must not use up
+  that budget. A larger budget per failing batch (Linux scan priority) kept the step 9 OOM check from ever reaching
+  the kill (the guest stalled under pressure), so a failing batch is not retried with more.
 - **Balance:** a batch of 32 pages is split between file and anonymous pages in the ratio
   (200 − `vm.swappiness`) : `vm.swappiness` (default 60, `/proc/sys/vm/swappiness`), but while the inactive file list
   holds 4 batches or more only file pages are taken (Linux `cache_trim_mode`).
@@ -293,6 +298,9 @@ MEM-5, the Linux design and on-disk format (`kernel/mm/reclaim/swap/swap.c`, `zr
   so the cluster and its per-slot nonce stay while it sleeps; a page under a write stays in the cache, because
   `swap_free` then only marks it. The lock comes after the address-space lock: unmap, `MADV_DONTNEED`, `mremap` and
   fork call into swap with the space held.
+- **Claims:** a swap area claims its block device (`block_device_claim`), as a mount does, so `swapon` of a mounted
+  device and `mount` of a swap partition both get `EBUSY`; the claim goes back when the area is destroyed. Two disks
+  take their nonces from one atomic write counter.
 - **swapoff** stops allocation from the area, swaps its pages back in process by process (holding each address
   space across the sleeps) and frees the area once no entry and no write in flight refers to it (up to 4 passes,
   else `EBUSY` and the area is active again).

@@ -1,7 +1,6 @@
 #include "pipe.h"
 #include "compatibility/linux/process/task.h"
 #include "lib/locks/sleep_lock.h"
-#include "sched/kernel_lock.h"
 #include "mm/heap/heap.h"
 #include <stddef.h>
 
@@ -81,9 +80,7 @@ static int64_t pipe_read(open_file_t *file, void *buffer, uint64_t count) {
 
 static void pipe_broken(void) {
     signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
-    kernel_lock_acquire();
     signal_send_thread(linux_current_thread(), SIGPIPE, &information);
-    kernel_lock_release();
 }
 
 static int64_t pipe_write(open_file_t *file, const void *buffer, uint64_t count) {

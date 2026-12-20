@@ -1,0 +1,2 @@
+command=/sbin/ocarina-mount
+description=Mounting the disks

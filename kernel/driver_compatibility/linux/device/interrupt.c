@@ -31,6 +31,7 @@ struct interrupt_line {
     unsigned long       completed_passes;
     bool                stopping;
     bool                attached;      /* a PCI interrupt signals this line */
+    linux_compatibility_interrupt_source_t source;
     struct task_struct *thread;
     struct list_head    entry;
 };
@@ -108,7 +109,7 @@ static void interrupt_thread_main(void *argument)
         line->completed_passes++;
         wake_up_all(&interrupt_handlers_finished);
         if (line->attached)
-            linux_compatibility_pci_interrupt_unmask(linux_compatibility_pci_index_of_irq(line->irq));
+            linux_compatibility_pci_interrupt_unmask(&line->source);
     }
     __set_current_state(TASK_RUNNING);
     kfree(line);
@@ -137,18 +138,22 @@ static void interrupt_line_stop(struct interrupt_line *line)
     wake_up_process(line->thread);
 }
 
-static int interrupt_action_add(struct interrupt_action *action, int pci_index)
+/* source is NULL for a line no device signals (the self-test's). */
+static int interrupt_action_add(struct interrupt_action *action, const linux_compatibility_interrupt_source_t *source)
 {
     struct interrupt_line *line = interrupt_line_find(action->irq);
     if (!line) {
         line = interrupt_line_create(action->irq);
         if (!line)
             return -ENOMEM;
-        if (pci_index >= 0 && !linux_compatibility_pci_interrupt_attach(pci_index, interrupt_line_signal, line)) {
-            interrupt_line_stop(line);
-            return -ENODEV;
+        if (source) {
+            line->source = *source;
+            if (!linux_compatibility_pci_interrupt_attach(source, interrupt_line_signal, line)) {
+                interrupt_line_stop(line);
+                return -ENODEV;
+            }
         }
-        line->attached = pci_index >= 0;
+        line->attached = source != NULL;
     }
     list_add_tail(&action->entry, &interrupt_actions);
     return 0;
@@ -158,8 +163,8 @@ int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t 
                          unsigned long flags, const char *name, void *dev_id)
 {
     (void)flags;
-    int index = linux_compatibility_pci_index_of_irq(irq);
-    if (index < 0 || (!handler && !thread_function))
+    linux_compatibility_interrupt_source_t source;
+    if (!linux_compatibility_pci_interrupt_source(irq, &source) || (!handler && !thread_function))
         return -EINVAL;
     struct interrupt_action *action = kzalloc(sizeof(*action), GFP_KERNEL);
     if (!action)
@@ -169,7 +174,7 @@ int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t 
     action->thread_function = thread_function;
     action->name = name;
     action->dev_id = dev_id;
-    int error = interrupt_action_add(action, index);
+    int error = interrupt_action_add(action, &source);
     if (error)
         kfree(action);
     return error;
@@ -198,7 +203,7 @@ const void *free_irq(unsigned int irq, void *dev_id)
     struct interrupt_line *line = interrupt_line_find(irq);
     if (line && !interrupt_line_in_use(irq)) {
         if (line->attached)
-            linux_compatibility_pci_interrupt_detach(linux_compatibility_pci_index_of_irq(irq));
+            linux_compatibility_pci_interrupt_detach(&line->source);
         interrupt_line_stop(line);
     }
     return name;
@@ -302,7 +307,7 @@ static struct interrupt_action *storm_action(irq_handler_t handler, irq_handler_
         return NULL;
     *action = (struct interrupt_action){ .irq = SELF_TEST_IRQ, .handler = handler, .thread_function = thread_function,
                                          .name = "self-test", .dev_id = dev_id };
-    if (interrupt_action_add(action, -1) == 0)
+    if (interrupt_action_add(action, NULL) == 0)
         return action;
     kfree(action);
     return NULL;

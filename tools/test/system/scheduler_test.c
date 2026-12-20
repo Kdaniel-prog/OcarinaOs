@@ -1,5 +1,6 @@
 /* Scheduler, SMP and timer test (glibc -static, run inside OcarinaOs by make test step 10); see docs/kernel/scheduler.md. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -11,6 +12,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,13 +23,16 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/swap.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -1267,6 +1272,118 @@ static void test_inet_races(void) {
     report("INET-RACES", !atomic_load(&inet_failures) && hangup, detail);
 }
 
+#define SOCKET_ROUNDS     150
+#define SOCKET_NAME       "ocarina-socket-races"
+#define SOCKET_FLAP_NAME  "ocarina-socket-flap"
+
+static atomic_int socket_race_failures;
+static atomic_int socket_flapping;
+
+/* An abstract AF_UNIX address: a NUL byte, then the name (no socket file). */
+static socklen_t abstract_address(struct sockaddr_un *address, const char *name) {
+    memset(address, 0, sizeof(*address));
+    address->sun_family = AF_UNIX;
+    size_t length = strlen(name);
+    memcpy(address->sun_path + 1, name, length);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + length);
+}
+
+/* A full accept queue gives EAGAIN, as on Linux for a non-blocking connect; the client tries again. */
+static int connect_retrying(int fd, const char *name) {
+    struct sockaddr_un address;
+    socklen_t length = abstract_address(&address, name);
+    int result;
+    while ((result = connect(fd, (struct sockaddr *)&address, length)) < 0 && errno == EAGAIN) sched_yield();
+    return result;
+}
+
+static void *socket_client(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    for (int round = 0; round < SOCKET_ROUNDS; round++) {
+        int value = seed * SOCKET_ROUNDS + round, fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect_retrying(fd, SOCKET_NAME) < 0 || send(fd, &value, sizeof(value), 0) != sizeof(value))
+            atomic_fetch_add(&socket_race_failures, 1);
+        if (fd >= 0) close(fd);
+        int flap = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (flap < 0 || (connect_retrying(flap, SOCKET_FLAP_NAME) < 0 && errno != ECONNREFUSED)) atomic_fetch_add(&socket_race_failures, 1);
+        if (flap >= 0) close(flap);
+    }
+    return NULL;
+}
+
+/* A second listener binds, listens and closes again and again while the clients connect to it (refused or queued). */
+static void *socket_flapper(void *argument) {
+    (void)argument;
+    struct sockaddr_un address;
+    socklen_t length = abstract_address(&address, SOCKET_FLAP_NAME);
+    while (atomic_load(&socket_flapping)) {
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) < 0 || listen(listener, 4) < 0)
+            atomic_fetch_add(&socket_race_failures, 1);
+        sched_yield();
+        if (listener >= 0) close(listener);
+    }
+    return NULL;
+}
+
+/* fcntl and ioctl on a shared descriptor table: each thread's close-on-exec flag stays its own. */
+static void *descriptor_flag_worker(void *argument) {
+    (void)argument;
+    while (atomic_load(&socket_flapping)) {
+        int fd = dup(0);
+        if (fd < 0) continue;
+        int set = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC;
+        int cleared = ioctl(fd, FIONCLEX) == 0 && fcntl(fd, F_GETFD) == 0;
+        if (!set || !cleared) atomic_fetch_add(&socket_race_failures, 1);
+        close(fd);
+    }
+    return NULL;
+}
+
+/* Every connection is accepted once with its value; the accepted end names its peer's address. */
+static long long accept_all(int listener, int connections) {
+    long long sum = 0;
+    for (int accepted = 0; accepted < connections; accepted++) {
+        int connection = accept(listener, NULL, NULL), value = -1;
+        if (connection < 0) { atomic_fetch_add(&socket_race_failures, 1); continue; }
+        struct sockaddr_un own;
+        socklen_t length = sizeof(own);
+        if (getsockname(connection, (struct sockaddr *)&own, &length) < 0 || own.sun_family != AF_UNIX) atomic_fetch_add(&socket_race_failures, 1);
+        if (recv(connection, &value, sizeof(value), MSG_WAITALL) != sizeof(value)) atomic_fetch_add(&socket_race_failures, 1);
+        else sum += value;
+        close(connection);
+    }
+    return sum;
+}
+
+/* Socket setup calls, fcntl and ioctl without the kernel lock: AF_UNIX listeners lock their state and accept queue. */
+static void test_socket_races(void) {
+    struct sockaddr_un address;
+    socklen_t length = abstract_address(&address, SOCKET_NAME);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) < 0 || listen(listener, 8) < 0) {
+        report("SOCKET-RACES", 0, "cannot listen on an abstract AF_UNIX name");
+        return;
+    }
+    atomic_store(&socket_flapping, 1);
+    pthread_t clients[WORKER_COUNT - 1], flapper, flags;
+    pthread_create(&flapper, NULL, socket_flapper, NULL);
+    pthread_create(&flags, NULL, descriptor_flag_worker, NULL);
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&clients[index], NULL, socket_client, (void *)(intptr_t)index);
+    int connections = (WORKER_COUNT - 1) * SOCKET_ROUNDS;
+    long long sum = accept_all(listener, connections), expected = (long long)connections * (connections - 1) / 2;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_join(clients[index], NULL);
+    atomic_store(&socket_flapping, 0);
+    pthread_join(flapper, NULL);
+    pthread_join(flags, NULL);
+    close(listener);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d clients: %d connections accepted once with their values %s, a listener closing under connects, "
+             "fcntl and ioctl flags: %d failures", WORKER_COUNT - 1, connections, sum == expected ? "yes" : "no",
+             atomic_load(&socket_race_failures));
+    report("SOCKET-RACES", sum == expected && !atomic_load(&socket_race_failures), detail);
+}
+
 #define VFS_ROUNDS        200
 #define VFS_PIECE         512
 #define VFS_RECORDS       1024
@@ -2333,6 +2450,174 @@ static void test_process_races(void) {
     report("PROCESS-RACES", !atomic_load(&process_race_failures) && reaped_once, detail);
 }
 
+/* ── execve without the kernel lock: /proc readers hold the process and its old space while it is replaced ── */
+
+#define EXEC_RACE_ROUNDS   40
+#define EXEC_RACE_CHAIN    3     /* execs per child, each from a process with a second thread running */
+#define EXEC_RACE_READERS  2
+
+static atomic_int  exec_race_child;
+static atomic_int  exec_race_finished;
+static atomic_int  exec_race_failures;
+static atomic_long exec_race_reads;
+
+static const char *const exec_race_files[] = { "stat", "status", "statm", "cmdline", "environ", "maps", "comm", "limits" };
+
+static void *exec_chain_spinner(void *argument) {
+    char text[TEXT_CAPACITY];
+    for (;;) read_text("/proc/self/status", text, sizeof(text));
+    return argument;
+}
+
+/* "exec-chain N": a thread reads /proc/self while the main thread execs the next link, N times. */
+static int exec_chain(int remaining) {
+    if (remaining <= 0) return EXEC_CHILD_STATUS;
+    if (!self_path_known()) return 1;
+    pthread_t spinner;
+    pthread_create(&spinner, NULL, exec_chain_spinner, NULL);
+    char count[16];
+    snprintf(count, sizeof(count), "%d", remaining - 1);
+    char *arguments[] = { self_path, "exec-chain", count, NULL };
+    execv(self_path, arguments);
+    return 1;
+}
+
+/* A file may vanish with the process; what is read must still belong to it. */
+static void exec_race_read_all(pid_t child) {
+    char path[64], text[TEXT_CAPACITY];
+    for (size_t index = 0; index < sizeof(exec_race_files) / sizeof(exec_race_files[0]); index++) {
+        snprintf(path, sizeof(path), "/proc/%d/%s", (int)child, exec_race_files[index]);
+        if (read_text(path, text, sizeof(text)) && index == 0 && strtol(text, NULL, 10) != child)
+            atomic_fetch_add(&exec_race_failures, 1);
+        atomic_fetch_add(&exec_race_reads, 1);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)child);
+    write_text(path, "exec-racer");
+    snprintf(path, sizeof(path), "/proc/%d/exe", (int)child);
+    ssize_t length = readlink(path, text, sizeof(text) - 1);
+    if (length > 0 && text[0] != '/') atomic_fetch_add(&exec_race_failures, 1);
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)child);
+    DIR *directory = opendir(path);
+    if (!directory) return;
+    while (readdir(directory)) {}
+    closedir(directory);
+}
+
+static void *exec_race_reader(void *argument) {
+    while (!atomic_load(&exec_race_finished)) {
+        pid_t child = atomic_load(&exec_race_child);
+        if (child > 0) exec_race_read_all(child);
+        else sched_yield();
+    }
+    return argument;
+}
+
+static void test_exec_races(void) {
+    if (!self_path_known()) { report("EXEC-RACES", 0, "readlink /proc/self/exe"); return; }
+    pthread_t readers[EXEC_RACE_READERS];
+    for (int index = 0; index < EXEC_RACE_READERS; index++) pthread_create(&readers[index], NULL, exec_race_reader, NULL);
+    int failed_children = 0;
+    for (int round = 0; round < EXEC_RACE_ROUNDS; round++) {
+        pid_t child = fork();
+        if (child == 0) _exit(exec_chain(EXEC_RACE_CHAIN));
+        atomic_store(&exec_race_child, child);
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != EXEC_CHILD_STATUS)
+            failed_children++;
+        atomic_store(&exec_race_child, 0);
+    }
+    atomic_store(&exec_race_finished, 1);
+    for (int index = 0; index < EXEC_RACE_READERS; index++) pthread_join(readers[index], NULL);
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d children exec %d times each with a second thread running while %d threads read, write "
+             "and list their /proc files (%ld reads); %d children failed, %d wrong readings", EXEC_RACE_ROUNDS, EXEC_RACE_CHAIN,
+             EXEC_RACE_READERS, atomic_load(&exec_race_reads), failed_children, atomic_load(&exec_race_failures));
+    report("EXEC-RACES", !failed_children && !atomic_load(&exec_race_failures), detail);
+}
+
+/* ── mount, umount2, swapon and swapoff without the kernel lock: one claim per block device ── */
+
+#define MOUNT_RACE_ROUNDS      30
+#define MOUNT_RACE_MOUNTERS    2
+#define MOUNT_RACE_SWAPPERS    2
+#define MOUNT_RACE_POINT       "/tmp/mount-races"
+#define EXT4_MAGIC_OFFSET      0x438
+#define SWAP_SIGNATURE_OFFSET  4086
+
+static char mount_race_volume[16], mount_race_swap[16];
+static atomic_int mount_race_failures, mount_race_mounts, mount_race_swapons;
+
+static int disk_signature(const char *path, off_t offset, const char *signature, size_t length) {
+    char found[16];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int matches = fd >= 0 && pread(fd, found, length, offset) == (ssize_t)length && memcmp(found, signature, length) == 0;
+    if (fd >= 0) close(fd);
+    return matches;
+}
+
+/* The step-10 disks after the test disk sda: a small ext4 volume (mounted at boot) and a mkswap partition. */
+static int mount_race_disks_find(void) {
+    for (char letter = 'b'; letter <= 'h'; letter++) {
+        char path[16];
+        snprintf(path, sizeof(path), "/dev/sd%c", letter);
+        if (disk_signature(path, EXT4_MAGIC_OFFSET, "\x53\xef", 2)) memcpy(mount_race_volume, path, sizeof(path));
+        else if (disk_signature(path, SWAP_SIGNATURE_OFFSET, "SWAPSPACE2", 10)) memcpy(mount_race_swap, path, sizeof(path));
+    }
+    return mount_race_volume[0] && mount_race_swap[0];
+}
+
+static void mount_race_check(int result, int allowed, int other_allowed) {
+    if (result < 0 && errno != allowed && errno != other_allowed) atomic_fetch_add(&mount_race_failures, 1);
+}
+
+/* The volume mounts at one mount point at a time; the swap partition never mounts while it is swap. */
+static void *mount_racer(void *argument) {
+    char point[32];
+    snprintf(point, sizeof(point), MOUNT_RACE_POINT "-%d", (int)(intptr_t)argument);
+    mkdir(point, 0755);
+    for (int round = 0; round < MOUNT_RACE_ROUNDS; round++) {
+        int result = mount(mount_race_volume, point, "ext4", 0, NULL);
+        mount_race_check(result, EBUSY, EBUSY);
+        struct stat root;
+        if (result == 0 && (atomic_fetch_add(&mount_race_mounts, 1), stat(point, &root) < 0 || umount2(point, 0) < 0))
+            atomic_fetch_add(&mount_race_failures, 1);
+        result = mount(mount_race_swap, point, "ext4", 0, NULL);
+        mount_race_check(result, EBUSY, EINVAL);
+        if (result == 0) { atomic_fetch_add(&mount_race_failures, 1); umount2(point, 0); }
+    }
+    rmdir(point);
+    return NULL;
+}
+
+static void *swap_racer(void *argument) {
+    for (int round = 0; round < MOUNT_RACE_ROUNDS; round++) {
+        int result = swapon(mount_race_swap, 0);
+        mount_race_check(result, EBUSY, EBUSY);
+        if (result == 0 && (atomic_fetch_add(&mount_race_swapons, 1), swapoff(mount_race_swap) < 0)) atomic_fetch_add(&mount_race_failures, 1);
+        result = swapon(mount_race_volume, 0);
+        mount_race_check(result, EBUSY, EINVAL);
+        if (result == 0) { atomic_fetch_add(&mount_race_failures, 1); swapoff(mount_race_volume); }
+    }
+    return argument;
+}
+
+static void test_mount_races(void) {
+    if (!mount_race_disks_find()) { report("MOUNT-RACES", 0, "no ext4 volume and swap partition after /dev/sda"); return; }
+    char boot_mount[32];
+    snprintf(boot_mount, sizeof(boot_mount), "/mnt/%s", mount_race_volume + strlen("/dev/"));
+    if (umount2(boot_mount, 0) < 0) { report("MOUNT-RACES", 0, "umount2 of the volume mounted at boot"); return; }
+    pthread_t mounters[MOUNT_RACE_MOUNTERS], swappers[MOUNT_RACE_SWAPPERS];
+    for (int index = 0; index < MOUNT_RACE_MOUNTERS; index++) pthread_create(&mounters[index], NULL, mount_racer, (void *)(intptr_t)index);
+    for (int index = 0; index < MOUNT_RACE_SWAPPERS; index++) pthread_create(&swappers[index], NULL, swap_racer, NULL);
+    for (int index = 0; index < MOUNT_RACE_MOUNTERS; index++) pthread_join(mounters[index], NULL);
+    for (int index = 0; index < MOUNT_RACE_SWAPPERS; index++) pthread_join(swappers[index], NULL);
+    char detail[256];
+    snprintf(detail, sizeof(detail), "%d threads mount and unmount %s while %d swap %s on and off, each also trying the other's "
+             "device: %d mounts, %d swapons, %d failures", MOUNT_RACE_MOUNTERS, mount_race_volume, MOUNT_RACE_SWAPPERS,
+             mount_race_swap, atomic_load(&mount_race_mounts), atomic_load(&mount_race_swapons), atomic_load(&mount_race_failures));
+    report("MOUNT-RACES", atomic_load(&mount_race_mounts) && atomic_load(&mount_race_swapons) && !atomic_load(&mount_race_failures), detail);
+}
+
 /* ── pseudoterminals: one lock per terminal; job control signals go through the process lock ── */
 
 #define TERMINAL_RACE_WRITERS    2
@@ -2647,6 +2932,7 @@ static void test_reclaim_races(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "exec-child") == 0) return EXEC_CHILD_STATUS;
+    if (argc > 2 && strcmp(argv[1], "exec-chain") == 0) return exec_chain(atoi(argv[2]));
     test_cpu_frequency();
     test_thermal();
     test_parallel();
@@ -2655,6 +2941,7 @@ int main(int argc, char **argv) {
     test_vdso();
     test_file_races();
     test_inet_races();
+    test_socket_races();
     test_vfs_races();
     test_file_call_races();
     test_memory_races();
@@ -2663,6 +2950,8 @@ int main(int argc, char **argv) {
     test_cgroup_races();
     test_pi_races();
     test_process_races();
+    test_exec_races();
+    test_mount_races();
     test_terminal_races();
     test_io_uring_exit_races();
     test_reclaim_races();

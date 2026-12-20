@@ -65,11 +65,14 @@ kernel/drivers/gpu/virtio/virtio_gpu.c   control queue on kernel/hal/bus/virtio.
   `SUBMIT_3D` command streams (one descriptor per staging run). So no command needs more than a few contiguous pages.
   A thread without a free slot sleeps on the slot wait queue.
 - **Completion:** only by interrupt (MSI-X entry 0, or INTx checked through the ISR), never by polling. The interrupt
-  handler only wakes the completion wait queue; the woken threads drain the used ring in process context and mark
-  each finished slot, whoever submitted it (`[VGPU] control queue completes through MSI-X, 16 commands in flight`).
-  The kernel lock, dropped while a command sleeps ([../scheduler.md](../kernel/scheduler.md)), guards the free list and the
-  ring. A command not answered within 30 s marks the device failed; its slot and pages are never reused, because the
-  device may still write them.
+  handler drains the used ring under `queue_lock` and marks each finished slot, whoever submitted it, then wakes the
+  completion wait queue; a waiter drains too before it sleeps (`[VGPU] control queue completes through MSI-X, 16
+  commands in flight`). A command not answered within 30 s marks the device failed; its slot and pages are never
+  reused, because the device may still write them.
+- **Locks** (no kernel lock, see [Locking](#locking)): `queue_lock` (spinlock, interrupts off) over the control ring's
+  available and used indexes, each slot's `completed` and `fence_id` and the fence counter; `slot_lock` (spinlock) over
+  the free slot list; `cursor_lock` (sleep lock) over the one cursor command. A thread waits for a slot or a completion
+  on a wait queue, never under a spinlock; resource ids come from an atomic counter.
 - **Fences:** 3D transfers and `SUBMIT_3D` carry `VIRTIO_GPU_FLAG_FENCE` and a rising fence id. The device answers a
   fenced command only after the fence has signalled, so these calls return with the work done. A fence is pending
   exactly while the slot that carries it is in flight (`virtio_gpu_fence_signalled`, at most 16 slots to check), so
@@ -84,6 +87,20 @@ page stays allocated if the device times out. The firmware backend has no cursor
 Display changes arrive as virtio configuration interrupts: the transport gives them MSI-X entry 1
 (INTx: the ISR configuration bit), like Linux `virtio_pci`, so queue interrupts never read the ISR.
 The handler only wakes the DRM display worker, which reads `events_read` and reprobes the outputs.
+
+## Linux's DRM through the driver shim (`ocarina.drm=linux`, GPU-1)
+`kernel/drm` is the default DRM implementation. Booting with `ocarina.drm=linux` (`ocarina-linux-graphics.iso`)
+gives virtio-gpu to Linux 6.18's own DRM core and `virtio_gpu` driver instead, run unmodified through the driver
+shim; they make `/dev/dri/card0` and `renderD128`, with their class devices in `/sys` below the PCI function. That
+path does KMS (connector probe, dumb buffers, `SETCRTC`, `DIRTYFB`, page flips with events, `CLOSEFB`, the legacy
+cursor and the cursor plane), checked in smoke step 7, where a second boot runs the same KMS checks on Linux's `bochs`
+driver (QEMU's standard VGA, dumb buffers in VRAM through TTM) and a third boot checks PRIME render offload between two
+cards, `virtio_gpu` rendering and `cirrus-qemu` displaying ([details](linux-driver-compatibility.md#prime-render-offload)). Unmodified Mesa renders on it too: virgl OpenGL ES and
+Venus Vulkan with blob resources in the host-visible region (smoke step 13). Linux's `virtio_gpu` exposes no overlay
+plane, so the compositor must not rely on one there. Its files run without the kernel lock: every entry into Linux
+code takes the shim's Linux lock, which serializes it ([threads](linux-driver-compatibility.md#threads-and-the-linux-lock));
+step 7 runs the 4-thread race check on it too. Making it the default and removing `kernel/drm` is the rest of GPU-1
+([linux-driver-compatibility.md](linux-driver-compatibility.md#gpu-driver-infrastructure)).
 
 ## DRM device and driver (`kernel/drm`)
 Like Linux, the core works on a `drm_device_t` (the driver, the current master and the `GET_MAGIC` token map) and
@@ -142,7 +159,7 @@ in the user's request and zero-fills the rest. Older and newer struct sizes (for
 Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
 - **One `drm_file` per open file** (`dup` and `fork` share it): its GEM handle table, virgl context, event queue and
   framebuffers. Two `open()` calls in one process are two clients with separate handle numbers. A running ioctl holds
-  the `drm_file` active, so closing the descriptor in another thread cannot free it mid-call. When the last user goes
+  the `drm_file` active (an atomic count), so closing the descriptor in another thread cannot free it mid-call. When the last user goes
   (`close`, process exit), its framebuffers are removed, its handles dropped, its context destroyed (the host drops the
   context's resources, so no detach commands are sent) and the boot framebuffer comes back if the CRTC was left
   disabled (Linux fbdev restore). The small struct itself stays until the objects it created are gone, because they
@@ -171,8 +188,8 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   of 1 byte to 4 GiB - 4 KiB (virtio memory entries carry 32-bit lengths). QEMU accepts at most 16384 memory entries
   per resource, which a 512 MiB object meets even when built only from 64 KiB holes. `EXECBUFFER` takes at most 65536 handles,
   `CONTEXT_INIT` at most 4 parameters and `SETCRTC` at most 1 connector (`-EINVAL`, as Linux).
-- **Sleeping commands:** virtio-gpu commands sleep on the queue interrupt and drop the kernel lock ([../scheduler.md](../kernel/scheduler.md)),
-  so every "look up, sleep, use" goes through a reference, and tables change before a command sleeps:
+- **Sleeping commands:** virtio-gpu commands sleep on the queue interrupt, and ioctls of other threads run meanwhile on
+  other CPUs, so every "look up, sleep, use" goes through a reference, and tables change before a command sleeps:
   - a new handle is reserved empty while the context attach sleeps (Linux `drm_gem_handle_create_tail`), so nobody
     can close or use a half-made handle;
   - `GEM_CLOSE` removes the handle first, so a second close of the same handle fails with `EINVAL`;
@@ -187,6 +204,41 @@ Like Linux (`drm_file.c`, `drm_gem.c`, `drm_prime.c`, `virtgpu_ioctl.c`):
   `CLOCK_MONOTONIC`.
 - **virgl contexts** are created lazily, as in Linux: on the first handle, transfer or submission, or by `CONTEXT_INIT`.
   The first handle for a resource attaches it to the file's context. The last close detaches it.
+
+### Locking
+`/dev/dri/card0`, `renderD128` and `/dev/fb0` run `read`, `poll` and `ioctl` without the kernel lock on every CPU at
+once (`lock_free` in their file operations, which covers `ioctl` too, KLOCK-1 stage 7 in
+[../kernel/scheduler.md](../kernel/scheduler.md#removing-the-kernel-lock-klock-1)). Nothing in `kernel/drm` or the virtio-gpu
+driver relies on the kernel lock or on "nothing else runs". The locks, outermost first:
+| Lock | Kind | Guards |
+|------|------|--------|
+| `mode_lock` (`drm_mode.c`) | sleep lock | CRTCs, planes, framebuffers and their table and counts, mode blobs, queued commits, vblank requests; also the reservation of events (see below) |
+| `master_lock` (`drm_device`) | sleep lock | the master, `was_master`, `magic_map` and each file's `magic` (Linux `master_mutex`); the ioctl permission check reads the master atomically |
+| `handle_lock` (per file) | sleep lock | one handle change of the file at a time, held across the driver's `object_open` / `object_close`, so the first handle of an object attaches it to the context and the last one detaches it in order |
+| `context_lock` (per file) | sleep lock | virgl context creation and `CONTEXT_INIT`; `context_created` is then read atomically |
+| `object_lock` (`drm_gem.c`) | spinlock | the device's object table, every file's handle table, the handle links and `dma_buf_holds_reference` (Linux `table_lock`, `object_name_lock`) |
+| `event_lock` (per file) | spinlock | the event ring and its reservations |
+| `context_id_lock`, `host_visible_lock` (`drm_virtgpu.c`) | spinlocks | virgl context ids; the host-visible range allocator |
+| `queue_lock`, `slot_lock` (`virtio_gpu.c`) | spinlocks | see the virtio-gpu driver above |
+- **Reference counts are atomic.** A GEM object's last reference goes under `object_lock` together with its id
+  (Linux `kref_put_lock`), and lookups by handle or mmap offset take their reference under the same lock, so no lookup
+  revives a dying object. `drm_file` references, active counts and the per-file object and memory charges are atomic;
+  a create counts itself before it checks the limit, so two threads cannot both take the last slot.
+- **dma-buf node:** it holds one GEM reference while anything references it; `dma_buf_holds_reference` (under
+  `object_lock`) says whether it does, so a node released and referenced again on two CPUs gives back exactly one.
+- **Events:** only paths under `mode_lock` queue or reserve events, so room seen there stays (readers only add room);
+  `read` copies whole events into its kernel buffer under `event_lock` and never copies to user memory under it.
+- **Lists to user memory** (`GETRESOURCES`) are read in batches of 32 under `mode_lock` and stored after it is dropped.
+- **PRIME and fences** look descriptors up with a reference (`drm_file_descriptor_vnode`) and install them in a
+  referenced table, because `close_range` may unshare it meanwhile.
+- **`/dev/fb0`** reads only the boot framebuffer's fixed address and size, so it needs no lock (its file position has
+  none, as Linux character devices).
+- **Still under the kernel lock:** `open` of the nodes (VFS path lookup, stage 6), `mmap` (stage 4/5), the last
+  `close` of a file (`open_file_release`), growing a descriptor table during a PRIME export, and the kernel threads (display worker), which start with it but do not rely
+  on it.
+- **Race check:** `drm_test` starts 4 threads on one card0 file that create, map, fill, PRIME-export and re-import,
+  verify and close 64 buffers each (`[drm-test] 4 threads raced GEM create, map, PRIME and close on one file, contents
+  intact`, smoke step 3 with 4 CPUs, and on Linux's DRM in step 7).
 
 ## Device discovery (libdrm, Mesa)
 libdrm finds the GPU without udev: `drmGetNodeTypeFromFd` checks `st_rdev`, and `drmGetDevices2` walks `/sys`.
@@ -242,6 +294,20 @@ mapping and reads them back through a second one (`OCARINA-DRM-FRAGMENTED-OK`). 
 return to its baseline afterwards.
 
 Untested: `RING_IDX`, `TRANSFER_FROM_HOST`, EDID sizes, INTx completion.
+
+The Wayland compositor is the everyday KMS client ([compositor.md](../desktop/compositor.md#output)): on virtio-gpu it
+holds DRM master and draws straight into a dumb buffer: one buffer updated with `DIRTYFB` while frames are sparse,
+a second one flipped with nonblocking atomic commits while they come back to back (the first commit with
+`ALLOW_MODESET`). It moves the pointer on the cursor plane and reprobes the connectors on the card's `HOTPLUG=1`
+uevent. On the firmware scanout it keeps using `/dev/fb0` while that works. At boot `drm_test` opens `card0` first and
+is master until it exits; init starts the compositor only after that (`after=drm_test`, `ready=exit`), so the UEFI
+boot of `make test` step 3 checks both (`[wayland] KMS: DRM master acquired` after the `drm-test` lines). Step 29
+boots the compositor alone on virtio-gpu: KMS output, cursor plane, an idle desktop that presents no frame, and a QMP
+screendump of the scanout. The kernel keeps no RAM copy of the console for virtio-gpu: the boot framebuffer it can
+fall back to is the card's VGA memory, so there is nothing to free once the compositor is master (only the firmware
+`simpledrm` driver saves the console in RAM while a client's buffer is shown, and the compositor leaves that card to
+`/dev/fb0`). A console resize through QEMU's D-Bus display (`SetUIInfo` on `Console_0`) changes the preferred mode;
+the compositor follows with a new buffer and `[wayland] output 1024x768 on /dev/dri/card0 (KMS)` (checked by hand).
 
 GPU test profiles, synthetic devices, VFIO passthrough of real cards and the AMD/NVIDIA/Intel compatibility matrix:
 [gpu-testing.md](gpu-testing.md). Every boot logs one `[GPU]` line per display adapter

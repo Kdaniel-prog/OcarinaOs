@@ -38,11 +38,13 @@ include kernel/sources.mk
 
 include distribution/sources.mk
 
-.PHONY: all clean iso iso-test iso-tsc-test iso-wayland-test iso-crash-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs fuzz-usb
+.PHONY: all clean iso iso-test iso-tsc-test iso-wayland-test iso-crash-test iso-block-test boot-entry-iso iso-install-test iso-install-command-line run run-uefi run-uefi-3d userspace disk test analyze analyze-update ubsan-iso fuzz-smoke fuzz-partition fuzz-ext4 fuzz-fat fuzz-exfat fuzz-ntfs fuzz-usb
 
 all: $(KERNEL) userspace
 
+include distribution/time.mk
 include distribution/wayland.mk
+include distribution/voice.mk
 include distribution/userspace.mk
 
 # ── Kernel ────────────────────────────────────────────────────────────────────
@@ -67,7 +69,7 @@ kernel/compatibility/macos/%.o:               MEMORY_TAG := MEMORY_TAG_MACOS
 kernel/vfs/%.o:                 MEMORY_TAG := MEMORY_TAG_FILESYSTEM
 kernel/block/%.o:               MEMORY_TAG := MEMORY_TAG_FILESYSTEM
 kernel/net/%.o:                 MEMORY_TAG := MEMORY_TAG_NETWORK
-kernel/drivers/network/%.o kernel/drivers/bluetooth/%.o kernel/drivers/wifi/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
+kernel/drivers/network/%.o kernel/drivers/wifi/%.o:                    MEMORY_TAG := MEMORY_TAG_NETWORK
 kernel/drm/%.o:                 MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/drivers/gpu/%.o:                MEMORY_TAG := MEMORY_TAG_GRAPHICS
 kernel/power/%.o kernel/drivers/audio/%.o kernel/hal/bus/%.o kernel/hal/cpu/%.o kernel/drivers/input/%.o kernel/hal/platform/%.o kernel/drivers/storage/%.o kernel/drivers/usb/%.o kernel/drivers/camera/%.o: MEMORY_TAG := MEMORY_TAG_DRIVERS
@@ -204,11 +206,11 @@ test-ext4: iso
 	bash tools/test/storage/ext4_stress.sh
 
 clean:
-	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(TSC_TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(INSTALL_TEST_ISO) \
+	rm -f $(C_OBJS) $(UACPI_OBJECTS) $(ASM_OBJS) $(KERNEL) $(ISO) $(TEST_ISO) $(TSC_TEST_ISO) $(SELF_TEST_ISOS) $(CRASH_TEST_ISO) $(BLOCK_TEST_ISO) $(INSTALL_TEST_ISO) \
 	      $(INSTALL_COMMAND_LINE_ISO) $(WAYLAND_TEST_ISO) ocarina-graphics.iso ocarina-graphics-test.iso \
 	      $(INSTALL_TEST_OBJS) $(INSTALL_TEST_ELF) $(USER_HELLO_OBJ) $(USER_HELLO_ELF) $(USER_WINTEST_PE) $(USER_MACTEST_BIN) \
-	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(SPLASH_OBJS) $(SPLASH_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) \
+	      $(DRM_TEST_OBJS) $(DRM_TEST_ELF) $(ALSA_TEST_OBJS) $(ALSA_TEST_ELF) $(INIT_OBJS) $(INIT_ELF) $(SPLASH_OBJS) $(SPLASH_ELF) $(UEVENT_TEST_OBJS) $(UEVENT_TEST_ELF) $(INSTALLER_OBJS) $(INSTALLER_ELF) distribution/installer/mount_all.o $(MOUNT_ELF) \
 	      $(LINUX_COMPATIBILITY_OBJECTS) $(LINUX_COMPATIBILITY_LIBRARY) $(DEPENDENCY_FILES) $(VDSO_IMAGE)
-	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY) $(WAYLAND_BUILD)
+	rm -rf $(LINUX_UPSTREAM_OUTPUT) $(UBSAN_DIRECTORY) $(WAYLAND_BUILD) $(VOICE_BUILD)
 	rm -f $(C_SRCS:.c=.ubsan.o) $(C_SRCS:.c=.ubsan.d) $(UACPI_SOURCES:.c=.ubsan.o) $(UACPI_SOURCES:.c=.ubsan.d) \
 	      kernel/lib/ubsan.ubsan.o kernel/lib/ubsan.ubsan.d

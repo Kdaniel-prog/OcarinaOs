@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Packs the Fluent SVG icons that the given sources name into one file the toolkit searches by name (docs/desktop/compositor.md)."""
+"""Packs the icons that the given sources name into one file the toolkit searches by name (docs/desktop/compositor.md).
+
+C sources name an icon as a "ic_fluent_..." string (or "folder", the CC0 colour folder); desktop entries as Icon=ic_fluent_...
+"""
 
 import argparse
 import os
@@ -7,7 +10,7 @@ import re
 import struct
 
 MAGIC = b"OCIP"
-ICON_NAME = re.compile(rb'"(ic_fluent_[a-z0-9_]+)"')
+ICON_NAME = re.compile(rb'(?:"|^Icon=)(ic_fluent_[a-z0-9_]+|folder)(?="|\r?$)', re.MULTILINE)
 HEADER = struct.Struct("<4sI")   # magic, icon count
 ENTRY = struct.Struct("<III")    # name offset, SVG offset, SVG length (the SVG text ends with a zero byte)
 
@@ -40,7 +43,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--icons", required=True, help="directory with the Fluent SVG files")
     parser.add_argument("--output", required=True)
-    parser.add_argument("sources", nargs="+", help="C sources that name icons as \"ic_fluent_...\" strings")
+    parser.add_argument("sources", nargs="+", help="C sources and desktop entries that name icons")
     arguments = parser.parse_args()
     names = referenced_names(arguments.sources)
     with open(arguments.output, "wb") as stream:

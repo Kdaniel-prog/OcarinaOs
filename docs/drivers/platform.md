@@ -65,7 +65,8 @@ input devices start at `event3`.
 
 The lid (`PNP0C0D`) is a "Lid Switch" evdev device (product 5) with the `EV_SW` switch `SW_LID` (1 = closed). Like
 Linux it evaluates `_LID` at boot and on every `Notify(0x80)` and reports the state, so a missed close and open pair
-still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend) is the desktop's choice.
+still ends right; `EVIOCGSW` returns the current state. What a closed lid does (suspend) is the desktop's choice. `acpi_lid_state()` gives the last state to Linux GPU drivers (`acpi_lid_open`,
+[linux-driver-compatibility.md](linux-driver-compatibility.md#hybrid-graphics-vga_switcheroo-and-the-lid)).
 
 During sleep a button press or an opening lid ends s2idle and is the wake reason for S3; the `_PRW` wake GPEs of the
 buttons, the lid and the PS/2 keyboard and mouse are enabled for S3 ([sleep.md](sleep.md)).
@@ -98,8 +99,11 @@ A display output (a device with `_BCL` and `_BCM`, bus name `LNXVIDEO`) gets `/s
 `brightness` is an index into the sorted `_BCL` levels (after the two AC and battery defaults, like Linux's
 `acpi_video`), `max_brightness` the last index, `actual_brightness` the index of the `_BQC` level, `type` is `firmware`.
 Writing calls `_BCM`. Notify 0x86 and 0x87 send `KEY_BRIGHTNESSUP` and `KEY_BRIGHTNESSDOWN` from a "Video Bus" evdev device;
-user space sets the brightness. The driver writes the last level again on resume. Not done: native GPU backlights
-(PWM, DPCD) belong to the GPU drivers (H7-2), the output switch keys (0x80-0x85) and `_DOS`.
+user space sets the brightness. The driver writes the last level again on resume. When a GPU driver in the Linux
+shim registers its native backlight (PWM, DPCD), the `acpi_video` class devices leave sysfs and later outputs get none,
+as Linux prefers the native one; the keys stay
+([linux-driver-compatibility.md](linux-driver-compatibility.md#backlight)). Not done: the output switch keys
+(0x80-0x85) and `_DOS`.
 
 ### Embedded controller (`kernel/hal/platform/acpi/devices/acpi_embedded_controller.c`)
 The controller comes from the ECDT (boot-time description, ACPI 6.5 section 5.2.16) or else the first `PNP0C09` device
@@ -141,9 +145,9 @@ that and calls `sync()` first.
 2. `network_shutdown()`: a DHCPRELEASE for every bound lease (RFC 2131 4.4.6), then the NIC transmit queues
    drain.
 3. `vfs_sync_all()`: dirty pages, every filesystem's sync (journal commit, FAT clean flag) and the disk cache flushes.
-4. `block_shutdown_all()`: flushes every disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
+4. `block_shutdown_all()`: stops and drains every disk's request queue, flushes the disk, calls its `shutdown` hook (NVMe: normal shutdown through `CC.SHN`,
    waiting up to 5 s for `CSTS.SHST`; the status is re-read once per tick because NVMe gives no interrupt for it), then
-   keeps the block I/O lock so nothing reaches a disk again (Linux `device_shutdown`).
+   leaves the queues stopped so nothing reaches a disk again (Linux `device_shutdown`).
    `device_shutdown_all()` then runs the driver `shutdown` hooks (NICs, AHCI, xHCI, HDA, NVMe) and clears PCI bus mastering
    ([driver-model.md](driver-model.md#shutdown)).
 5. Power-off only: `uacpi_prepare_for_sleep_state(S5)` runs `_PTS(5)` and reads `\_S5` through the interpreter.

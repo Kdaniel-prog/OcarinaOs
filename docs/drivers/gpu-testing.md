@@ -132,6 +132,16 @@ kernel log on the screen, so the `GPU-TEST` lines appear there, and `dmesg | gre
 again. The card is the primary display in this setup, so only the read-only checks run on it. The disks are not
 touched: the image runs from RAM.
 
+The desktop on a real card: as long as only the firmware scanout exists, the compositor draws on `/dev/fb0`
+(`[wayland] output WxH on /dev/fb0`). Once a native driver owns `/dev/dri/card0` and releases `/dev/fb0`, it must log
+`[wayland] output WxH on /dev/dri/card0 (KMS)` and `[wayland] KMS: atomic commits, hardware cursor plane` (or
+`legacy page flips`), then `[wayland] listening on wayland-0`. `KMS: commit failed`, `KMS: DIRTYFB failed` or
+`cannot become DRM master` points at the driver's atomic, dirty-framebuffer or master handling ([compositor.md](../desktop/compositor.md#output)).
+Plugging another monitor in must log a new `[wayland] output` line. On a laptop with two GPUs the compositor drives the
+card whose connector has the display (the built-in panel first) and logs `[wayland] KMS: /dev/dri/cardN (<driver>)
+drives the screen: eDP-1 connected`; that line must name the GPU wired to the panel. Our kernel registers only
+`card0` today, so this needs the second GPU's DRM device first.
+
 ## Compatibility matrix
 ✅ verified on that hardware · 🧪 code ready, never run on that hardware · ❌ missing · ➖ does not apply.
 
@@ -142,6 +152,7 @@ touched: the image runs from RAM.
 | MSI/MSI-X programming | ✅ | 🧪 | 🧪 | 🧪 |
 | VRAM aperture, Resizable BAR | ➖ (system RAM) | 🧪 | 🧪 | 🧪 |
 | Firmware framebuffer display | ✅ | 🧪 (GOP) | 🧪 (GOP) | 🧪 (GOP) |
+| Desktop on KMS (compositor: dumb buffers, page flips, cursor plane, hot-plug) | ✅ atomic | 🧪 needs `amdgpu` KMS | 🧪 needs `nouveau` or NVIDIA KMS | 🧪 needs `i915`/`xe` KMS |
 | Function level reset | ✅ (idle device) | ❌ no FLR on Navi 48; vendor resets need `amdgpu` | ❌ needs the driver | ❌ needs the driver |
 | Command submission | ✅ virgl, Venus | ❌ needs `amdgpu` (GPU-2) | ❌ needs NVIDIA open modules (GPU-4) | ❌ needs `i915`/`xe` (GPU-3) |
 | 3D acceleration (OpenGL, Vulkan) | ✅ through the host | ❌ | ❌ | ❌ |

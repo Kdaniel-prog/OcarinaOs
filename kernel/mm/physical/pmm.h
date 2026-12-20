@@ -45,6 +45,8 @@ void    *pmm_allocate_block_below(uint64_t page_count, uint64_t highest_address,
 uint64_t pmm_block_pages(uint64_t physical);
 /* Frees the whole block that starts at physical; returns its length, or 0 (and does nothing) when there is none. */
 uint64_t pmm_free_block(uint64_t physical);
+/* Linux split_page: every page of the block becomes a block of its own, freed by itself. */
+void     pmm_split_block(uint64_t physical);
 
 size_t   pmm_free_pages(void);
 size_t   pmm_total_pages(void);

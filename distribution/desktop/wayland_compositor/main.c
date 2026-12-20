@@ -37,7 +37,8 @@ int main(void) {
     wl_list_init(&compositor.windows);
     wl_list_init(&compositor.frame_callbacks);
     if (output_initialize(&compositor) < 0 || surface_globals_initialize(&compositor) < 0 ||
-        xdg_shell_initialize(&compositor) < 0 || seat_initialize(&compositor) < 0) {
+        xdg_shell_initialize(&compositor) < 0 || layer_shell_initialize(&compositor) < 0 ||
+        foreign_toplevel_initialize(&compositor) < 0 || seat_initialize(&compositor) < 0) {
         fprintf(stderr, "[wayland] start-up failed\n");
         return 1;
     }

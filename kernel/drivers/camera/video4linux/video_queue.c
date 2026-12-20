@@ -231,12 +231,10 @@ int video_queue_dequeue(video_queue_t *queue, struct v4l2_buffer *buffer, int no
 int video_queue_export(video_queue_t *queue, struct v4l2_exportbuffer *export) {
     video_buffer_t *found = buffer_lookup(queue, export->type, export->index);
     if (!found || export->plane != 0 || (export->flags & ~(uint32_t)EXPORT_FLAGS_ALLOWED)) return -EINVAL;
-    fd_table_t *table = fd_table_current();
-    if (!table) return -EBADF;
     open_file_t *file;
     int result = open_file_from_vnode(&found->node, "/dmabuf:", export->flags & O_ACCMODE, &file);
     if (result < 0) return result;
-    int descriptor = fd_install(table, file, 0, (export->flags & O_CLOEXEC) != 0);
+    int descriptor = fd_install_current(file, (export->flags & O_CLOEXEC) != 0);
     if (descriptor < 0) return descriptor;
     export->fd = descriptor;
     return 0;

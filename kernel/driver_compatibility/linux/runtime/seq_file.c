@@ -1,5 +1,6 @@
 /* kernel/driver_compatibility/linux/runtime/seq_file.c — seq_file output helpers and debugfs attribute files; there is no VFS to read them (see docs/drivers/linux-driver-compatibility.md, "Wi-Fi"). */
 #include <linux/seq_file.h>
+#include <linux/seq_buf.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/sprintf.h>
@@ -36,6 +37,27 @@ void seq_printf(struct seq_file *m, const char *format, ...)
     va_start(arguments, format);
     seq_vprintf(m, format, arguments);
     va_end(arguments);
+}
+
+void __seq_puts(struct seq_file *m, const char *text)
+{
+    seq_write(m, text, strlen(text));
+}
+
+/* lib/seq_buf.c: a text that does not fit marks the buffer overflowed and is dropped. */
+int seq_buf_printf(struct seq_buf *buffer, const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int length = buffer->len < buffer->size
+               ? vsnprintf(buffer->buffer + buffer->len, buffer->size - buffer->len, format, arguments) : 0;
+    va_end(arguments);
+    if (buffer->len < buffer->size && buffer->len + length < buffer->size) {
+        buffer->len += length;
+        return 0;
+    }
+    seq_buf_set_overflow(buffer);
+    return -1;
 }
 
 void seq_putc(struct seq_file *m, char character)

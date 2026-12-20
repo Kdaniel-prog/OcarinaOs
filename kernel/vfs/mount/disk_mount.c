@@ -1,6 +1,6 @@
 /* kernel/vfs/mount/disk_mount.c — creates the block device nodes and mounts every recognised volume at /mnt/<device>. */
 #include "disk_mount.h"
-#include "vfs/block_device_files.h"
+#include "vfs/block_device/block_device_files.h"
 #include "vfs/vfs.h"
 #include "vfs/pseudo_filesystems/ramfs/ramfs.h"
 #include "vfs/disk_filesystems/ext4/ext2.h"
@@ -31,7 +31,6 @@ static int disk_mount_probe(block_device_t *device, const char *path, vnode_t *p
         if (result < 0) return result;
         vfs_mount_describe(root, kinds[index].type, kinds[index].magic);
         root->mount->device = device;
-        device->mounted = 1;
         return 0;
     }
     return VFS_ERROR_INVALID;
@@ -39,9 +38,13 @@ static int disk_mount_probe(block_device_t *device, const char *path, vnode_t *p
 
 int disk_mount_at(block_device_t *device, const char *path, vnode_t *parent) {
     if (device->removed) return VFS_ERROR_IO;
+    if (!block_device_claim(device)) return VFS_ERROR_BUSY;
     block_device_retain(device);
     int result = disk_mount_probe(device, path, parent);
-    if (result < 0) block_device_release(device);
+    if (result < 0) {
+        block_device_release(device);
+        block_device_unclaim(device);
+    }
     return result;
 }
 
@@ -49,7 +52,7 @@ int disk_unmount(const char *path) {
     block_device_t *device = NULL;
     int result = vfs_unmount(path, &device);
     if (result < 0 || !device) return result;
-    device->mounted = 0;
+    block_device_unclaim(device);
     block_device_release(device);
     return 0;
 }

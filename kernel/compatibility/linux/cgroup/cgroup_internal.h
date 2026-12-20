@@ -71,6 +71,7 @@ typedef struct cgroup_io {
     uint32_t           default_weight;     /* io.weight "default" */
     uint32_t           entry_count, entry_capacity;
     cgroup_io_entry_t *entries;
+    uint32_t           requests;           /* io.weight: requests queued or on the disk; cgroup_io_release waits for none */
 } cgroup_io_t;
 
 /* memory.events lines. */

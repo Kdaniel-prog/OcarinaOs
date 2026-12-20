@@ -4,8 +4,10 @@
 #include "compatibility/linux/cgroup/cgroup.h"
 #include "compatibility/linux/file/fd.h"
 #include "compatibility/linux/namespace/namespace.h"
+#include "compatibility/linux/process/process_lock.h"
 #include "mm/heap/heap.h"
 #include "vfs/cache/dentry.h"
+#include "vfs/vfs_lock.h"
 
 #define TEXT_CAPACITY          8192
 #define ROOT_DYNAMIC_BASE      (1ULL << 32)       /* readdir cursors below it belong to the ramfs entries */
@@ -34,9 +36,9 @@ typedef struct process_entry {
     uint16_t         permissions;
     uint16_t         flags;
     directory_kind_t directory;
-    void    (*show)(const process_view_t *view, text_t *text);
+    void    (*show)(const process_view_t *view, text_t *text);                          /* under the process lock */
     int64_t (*read)(const process_view_t *view, void *buffer, uint64_t offset, uint64_t length);
-    int64_t (*write)(const process_view_t *view, const void *buffer, uint64_t length);
+    int64_t (*write)(const process_view_t *view, const void *buffer, uint64_t length);  /* under the process lock */
     int64_t (*link)(const process_view_t *view, char *buffer, uint64_t size);
 } process_entry_t;
 
@@ -58,13 +60,15 @@ static vnode_ops_t      root_operations, process_directory_operations, file_oper
 int process_may_access(linux_process_t *target) {
     if (linux_current_process() == target) return 1;
     const credentials_t *caller = current_credentials();
+    process_lock_acquire();
     const credentials_t *other = linux_process_credentials(target);
-    if (other && caller->fsuid == other->euid && caller->fsuid == other->suid && caller->fsuid == other->uid &&
-        caller->fsgid == other->egid && caller->fsgid == other->sgid && caller->fsgid == other->gid)
-        return 1;
-    return capable(CAP_SYS_PTRACE);
+    int same = other && caller->fsuid == other->euid && caller->fsuid == other->suid && caller->fsuid == other->uid &&
+               caller->fsgid == other->egid && caller->fsgid == other->sgid && caller->fsgid == other->gid;
+    process_lock_release();
+    return same || capable(CAP_SYS_PTRACE);
 }
 
+/* Process lock: threads attach and are freed under it. */
 static linux_thread_t *thread_of_process(linux_process_t *process, int32_t tid) {
     linux_thread_t *any = NULL;
     for (thread_t *thread = process->process->threads; thread; thread = thread->process_next) {
@@ -75,11 +79,35 @@ static linux_thread_t *thread_of_process(linux_process_t *process, int32_t tid) 
     return tid ? NULL : any;
 }
 
+/* A reference keeps the process struct past a reap meanwhile (Linux get_pid_task); view_release drops it. */
 static int view_resolve(const process_node_t *node, process_view_t *view) {
+    process_lock_acquire();
     view->process = linux_process_find_any(node->pid);
-    if (!view->process) return -ESRCH;
+    int present = view->process && (!node->tid || thread_of_process(view->process, node->tid));
+    if (present) linux_process_hold(view->process);
+    process_lock_release();
+    view->thread = NULL;
+    return present ? 0 : -ESRCH;
+}
+
+static void view_release(process_view_t *view) { linux_process_put(view->process); }
+
+/* The view's thread stays valid until view_unlock, since threads are freed under the process lock. */
+static void view_lock(const process_node_t *node, process_view_t *view) {
+    process_lock_acquire();
     view->thread = thread_of_process(view->process, node->tid);
-    return node->tid && !view->thread ? -ESRCH : 0;
+}
+
+static void view_unlock(process_view_t *view) {
+    view->thread = NULL;
+    process_lock_release();
+}
+
+static int thread_present(const process_view_t *view, int32_t tid) {
+    process_lock_acquire();
+    int present = thread_of_process(view->process, tid) != NULL;
+    process_lock_release();
+    return present;
 }
 
 /* ── Node construction ──────────────────────────────────────────────── */
@@ -92,10 +120,12 @@ static vnode_t *node_create(const vnode_t *parent, const process_node_t *prototy
     process_node_t *node = kmalloc(sizeof(process_node_t));
     if (!node) return NULL;
     *node = *prototype;
+    process_lock_acquire();
     linux_process_t *process = linux_process_find_any(node->pid);
     const credentials_t *credentials = process ? linux_process_credentials(process) : NULL;
     node->vnode.uid          = credentials ? credentials->euid : 0;
     node->vnode.gid          = credentials ? credentials->egid : 0;
+    process_lock_release();
     node->vnode.flags        = VNODE_FLAG_MODE_SET;
     node->vnode.link_count   = node->vnode.type == VFS_TYPE_DIR ? 2 : 1;
     node->vnode.inode_number = INODE_BASE + ((uint64_t)node->pid << INODE_PROCESS_SHIFT) + inode_index;
@@ -156,12 +186,20 @@ static int64_t text_link(const char *text, char *buffer, uint64_t size) {
     return (int64_t)length;
 }
 
+/* execve sets the path under the process lock. */
 static int64_t link_executable(const process_view_t *view, char *buffer, uint64_t size) {
-    return view->process->zombie ? -ENOENT : text_link(view->process->executable_path, buffer, size);
+    process_lock_acquire();
+    int64_t result = view->process->zombie ? -ENOENT : text_link(view->process->executable_path, buffer, size);
+    process_lock_release();
+    return result;
 }
 
+/* chdir sets the name under the VFS lock. */
 static int64_t link_current_directory(const process_view_t *view, char *buffer, uint64_t size) {
-    return view->process->zombie ? -ENOENT : text_link(view->process->current_directory, buffer, size);
+    vfs_lock_acquire();
+    int64_t result = view->process->zombie ? -ENOENT : text_link(view->process->current_directory, buffer, size);
+    vfs_lock_release();
+    return result;
 }
 
 static int64_t link_root(const process_view_t *view, char *buffer, uint64_t size) {
@@ -282,13 +320,20 @@ static int dot_entries(const vnode_t *directory, uint64_t *cursor, vfs_directory
 
 /* ── /proc itself ───────────────────────────────────────────────────── */
 
+static int process_exists(int32_t pid) {
+    process_lock_acquire();
+    int exists = linux_process_find_any(pid) != NULL;
+    process_lock_release();
+    return exists;
+}
+
 static int root_lookup(vnode_t *directory, const char *name, vnode_t **out) {
     int result = ramfs_directory_operations->lookup(directory, name, out);
     if (result == 0) return 0;
     if (text_equal(name, "self")) { *out = self_create(directory, NODE_SELF); return *out ? 0 : -ENOMEM; }
     if (text_equal(name, "thread-self")) { *out = self_create(directory, NODE_THREAD_SELF); return *out ? 0 : -ENOMEM; }
     int32_t pid;
-    if (!parse_number(name, &pid) || !linux_process_find_any(pid)) return VFS_ERROR_NOT_FOUND;
+    if (!parse_number(name, &pid) || !process_exists(pid)) return VFS_ERROR_NOT_FOUND;
     *out = process_directory_create(directory, pid, 0);
     return *out ? 0 : -ENOMEM;
 }
@@ -305,10 +350,13 @@ static int root_readdir(vnode_t *directory, uint64_t *cursor, vfs_directory_entr
         return 1;
     }
     int32_t after = *cursor > ROOT_PROCESS_BASE ? (int32_t)(*cursor - ROOT_PROCESS_BASE) : 0;
+    process_lock_acquire();
     linux_process_t *process = linux_process_after(after);
-    if (!process) return 0;
-    number_entry_fill(entry, linux_pid(process), VFS_TYPE_DIR, INODE_BASE + ((uint64_t)linux_pid(process) << INODE_PROCESS_SHIFT));
-    *cursor = ROOT_PROCESS_BASE + (uint64_t)linux_pid(process);
+    int32_t pid = process ? linux_pid(process) : 0;
+    process_lock_release();
+    if (!pid) return 0;
+    number_entry_fill(entry, pid, VFS_TYPE_DIR, INODE_BASE + ((uint64_t)pid << INODE_PROCESS_SHIFT));
+    *cursor = ROOT_PROCESS_BASE + (uint64_t)pid;
     return 1;
 }
 
@@ -318,9 +366,12 @@ static int descriptor_access(const process_view_t *view) {
     return process_may_access(view->process) ? 0 : -EACCES;
 }
 
-/* The process's file at descriptor with a reference: another thread may close it and free it without the kernel lock. */
+/* The process's file at descriptor with a reference: another thread may close it, and the process may exit. */
 static open_file_t *descriptor_file(const process_view_t *view, int32_t descriptor) {
-    return view->process->files ? fd_get_reference(view->process->files, descriptor) : NULL;
+    fd_table_t *table = fd_table_reference_of(view->process);
+    open_file_t *file = fd_get_reference(table, descriptor);
+    if (table) fd_table_release(table);
+    return file;
 }
 
 static int descriptor_open(const process_view_t *view, int32_t descriptor) {
@@ -332,9 +383,12 @@ static int descriptor_open(const process_view_t *view, int32_t descriptor) {
 static int descriptors_lookup(vnode_t *directory, const process_node_t *node, const char *name, vnode_t **out) {
     process_view_t view;
     int result = view_resolve(node, &view);
-    if (result < 0 || (result = descriptor_access(&view)) < 0) return result;
+    if (result < 0) return result;
     int32_t descriptor;
-    if (!parse_number(name, &descriptor) || !descriptor_open(&view, descriptor)) return VFS_ERROR_NOT_FOUND;
+    if ((result = descriptor_access(&view)) == 0 && (!parse_number(name, &descriptor) || !descriptor_open(&view, descriptor)))
+        result = VFS_ERROR_NOT_FOUND;
+    view_release(&view);
+    if (result < 0) return result;
     node_kind_t kind = node->entry->directory == DIRECTORY_DESCRIPTORS ? NODE_DESCRIPTOR_LINK : NODE_DESCRIPTOR_INFORMATION;
     *out = descriptor_node_create(directory, node, kind, descriptor);
     return *out ? 0 : -ENOMEM;
@@ -345,7 +399,9 @@ static int threads_lookup(vnode_t *directory, const process_node_t *node, const 
     int result = view_resolve(node, &view);
     if (result < 0) return result;
     int32_t tid;
-    if (!parse_number(name, &tid) || !thread_of_process(view.process, tid)) return VFS_ERROR_NOT_FOUND;
+    int found = parse_number(name, &tid) && thread_present(&view, tid);
+    view_release(&view);
+    if (!found) return VFS_ERROR_NOT_FOUND;
     *out = process_directory_create(directory, node->pid, tid);
     return *out ? 0 : -ENOMEM;
 }
@@ -355,7 +411,9 @@ static int namespaces_lookup(vnode_t *directory, const process_node_t *node, con
     int result = view_resolve(node, &view);
     int kind = namespace_kind_find(name);
     if (result < 0) return result;
-    if (kind < 0 || view.process->zombie) return VFS_ERROR_NOT_FOUND;
+    int zombie = view.process->zombie;
+    view_release(&view);
+    if (kind < 0 || zombie) return VFS_ERROR_NOT_FOUND;
     *out = namespace_node_create(directory, node, kind);
     return *out ? 0 : -ENOMEM;
 }
@@ -373,6 +431,7 @@ static int process_directory_lookup(vnode_t *directory, const char *name, vnode_
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0) return result;
+    view_release(&view);
     *out = entry_create(directory, node, entry, index);
     return *out ? 0 : -ENOMEM;
 }
@@ -390,9 +449,12 @@ static int process_entries_readdir(vnode_t *directory, const process_node_t *nod
 static int descriptors_readdir(vnode_t *directory, const process_node_t *node, uint64_t *cursor, vfs_directory_entry_t *entry) {
     process_view_t view;
     int result = view_resolve(node, &view);
-    if (result < 0 || (result = descriptor_access(&view)) < 0) return result;
-    if (!view.process->files) return 0;
-    int descriptor = fd_next_open(view.process->files, (int)(*cursor - FIRST_ENTRY_CURSOR));
+    if (result < 0) return result;
+    if ((result = descriptor_access(&view)) < 0) { view_release(&view); return result; }
+    fd_table_t *table = fd_table_reference_of(view.process);
+    view_release(&view);
+    int descriptor = table ? fd_next_open(table, (int)(*cursor - FIRST_ENTRY_CURSOR)) : -1;
+    if (table) fd_table_release(table);
     if (descriptor < 0) return 0;
     number_entry_fill(entry, descriptor, node->entry->directory == DIRECTORY_DESCRIPTORS ? VFS_TYPE_LNK : VFS_TYPE_REG,
                       directory->inode_number + (uint64_t)descriptor + 1);
@@ -406,8 +468,11 @@ static int threads_readdir(vnode_t *directory, const process_node_t *node, uint6
     int result = view_resolve(node, &view);
     if (result < 0) return result;
     uint64_t after = *cursor - FIRST_ENTRY_CURSOR, best = 0;
+    process_lock_acquire();
     for (thread_t *thread = view.process->process->threads; thread; thread = thread->process_next)
         if (thread->state != THREAD_DEAD && thread->linux_thread && thread->tid > after && (!best || thread->tid < best)) best = thread->tid;
+    process_lock_release();
+    view_release(&view);
     if (!best) return 0;
     number_entry_fill(entry, (int64_t)best, VFS_TYPE_DIR, directory->inode_number + best);
     *cursor = FIRST_ENTRY_CURSOR + best;
@@ -419,7 +484,9 @@ static int namespaces_readdir(vnode_t *directory, const process_node_t *node, ui
     int result = view_resolve(node, &view);
     uint64_t kind = *cursor - FIRST_ENTRY_CURSOR;
     if (result < 0) return result;
-    if (kind >= NAMESPACE_KIND_COUNT || view.process->zombie) return 0;
+    int zombie = view.process->zombie;
+    view_release(&view);
+    if (kind >= NAMESPACE_KIND_COUNT || zombie) return 0;
     entry_fill(entry, namespace_kind_name((int)kind), VFS_TYPE_LNK, directory->inode_number + kind + 1);
     (*cursor)++;
     return 1;
@@ -443,12 +510,13 @@ static int file_open(vnode_t *vnode, open_file_t *file) {
     if (result < 0) return result;
     if (node->kind == NODE_ENTRY) {
         uint32_t access = file->status_flags & O_ACCMODE;
-        if (access != O_RDONLY && !node->entry->write) return -EACCES;
-        if (node->entry->flags & ENTRY_ACCESS_CHECKED && !process_may_access(view.process)) return -EACCES;
+        if (access != O_RDONLY && !node->entry->write) result = -EACCES;
+        else if (node->entry->flags & ENTRY_ACCESS_CHECKED && !process_may_access(view.process)) result = -EACCES;
     } else if (!process_may_access(view.process)) {
-        return -EACCES;
+        result = -EACCES;
     }
-    return 0;
+    view_release(&view);
+    return result;
 }
 
 static int64_t text_copy(const text_t *text, void *buffer, const uint64_t window[2]) {
@@ -459,7 +527,7 @@ static int64_t text_copy(const text_t *text, void *buffer, const uint64_t window
     return (int64_t)length;
 }
 
-static int64_t shown_read(const process_node_t *node, const process_view_t *view, void *buffer, const uint64_t window[2]) {
+static int64_t shown_read(const process_node_t *node, process_view_t *view, void *buffer, const uint64_t window[2]) {
     char *content = kmalloc(TEXT_CAPACITY);
     if (!content) return -ENOMEM;
     text_t text = { content, 0, TEXT_CAPACITY, 0 };
@@ -469,7 +537,9 @@ static int64_t shown_read(const process_node_t *node, const process_view_t *view
         if (file) descriptor_information(file, &text);
         if (file) open_file_release(file);
     } else {
+        view_lock(node, view);
         node->entry->show(view, &text);
+        view_unlock(view);
     }
     int64_t result = text_copy(&text, buffer, window);
     kfree(content);
@@ -481,9 +551,11 @@ static int64_t file_read(vnode_t *vnode, void *buffer, uint64_t offset, uint64_t
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0) return result;
-    if (node->kind == NODE_ENTRY && node->entry->read) return node->entry->read(&view, buffer, offset, length);
     const uint64_t window[2] = { offset, length };
-    return shown_read(node, &view, buffer, window);
+    int64_t produced = node->kind == NODE_ENTRY && node->entry->read ? node->entry->read(&view, buffer, offset, length)
+                                                                 : shown_read(node, &view, buffer, window);
+    view_release(&view);
+    return produced;
 }
 
 static int64_t file_write(vnode_t *vnode, const void *buffer, uint64_t offset, uint64_t length) {
@@ -492,7 +564,14 @@ static int64_t file_write(vnode_t *vnode, const void *buffer, uint64_t offset, u
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0) return result;
-    return node->kind == NODE_ENTRY && node->entry->write ? node->entry->write(&view, buffer, length) : -EACCES;
+    int64_t written = -EACCES;
+    if (node->kind == NODE_ENTRY && node->entry->write) {
+        view_lock(node, &view);
+        written = node->entry->write(&view, buffer, length);
+        view_unlock(&view);
+    }
+    view_release(&view);
+    return written;
 }
 
 /* Shells open writable files with O_TRUNC; they have no stored contents to cut. */
@@ -513,19 +592,25 @@ static int64_t self_link(node_kind_t kind, char *buffer, uint64_t size) {
     return text_link(text, buffer, size);
 }
 
+static int64_t view_link(const process_node_t *node, const process_view_t *view, char *buffer, uint64_t size) {
+    if (!process_may_access(view->process)) return -EACCES;
+    if (node->kind == NODE_NAMESPACE_LINK) return namespace_link(view->process, node->descriptor, buffer, size);
+    if (node->kind == NODE_ENTRY) return node->entry->link(view, buffer, size);
+    open_file_t *file = descriptor_file(view, node->descriptor);
+    if (!file) return -ENOENT;
+    int64_t length = descriptor_link(file, buffer, size);
+    open_file_release(file);
+    return length;
+}
+
 static int64_t link_read(vnode_t *vnode, char *buffer, uint64_t size) {
     const process_node_t *node = vnode->private;
     if (node->kind == NODE_SELF || node->kind == NODE_THREAD_SELF) return self_link(node->kind, buffer, size);
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0) return result;
-    if (!process_may_access(view.process)) return -EACCES;
-    if (node->kind == NODE_NAMESPACE_LINK) return namespace_link(view.process, node->descriptor, buffer, size);
-    if (node->kind == NODE_ENTRY) return node->entry->link(&view, buffer, size);
-    open_file_t *file = descriptor_file(&view, node->descriptor);
-    if (!file) return -ENOENT;
-    int64_t length = descriptor_link(file, buffer, size);
-    open_file_release(file);
+    int64_t length = view_link(node, &view, buffer, size);
+    view_release(&view);
     return length;
 }
 
@@ -534,8 +619,9 @@ static int namespace_link_follow(vnode_t *vnode, dentry_t **target) {
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0) return result;
-    if (!process_may_access(view.process)) return -EACCES;
-    return namespace_follow(view.process, node->descriptor, target);
+    result = process_may_access(view.process) ? namespace_follow(view.process, node->descriptor, target) : -EACCES;
+    view_release(&view);
+    return result;
 }
 
 /* ── Setup ──────────────────────────────────────────────────────────── */
@@ -547,8 +633,11 @@ void process_filesystem_initialize(vnode_t *proc_directory) {
     root_operations.readdir = root_readdir;
     proc_directory->ops = &root_operations;
     proc_directory->flags |= VNODE_FLAG_UNCACHED_NAMES;
-    process_directory_operations = (vnode_ops_t){ .release = node_release, .lookup = process_directory_lookup, .readdir = process_directory_readdir };
-    file_operations = (vnode_ops_t){ .release = node_release, .open = file_open, .read = file_read, .write = file_write, .truncate = file_truncate };
-    link_operations = (vnode_ops_t){ .release = node_release, .readlink = link_read };
-    namespace_link_operations = (vnode_ops_t){ .release = node_release, .readlink = link_read, .follow = namespace_link_follow };
+    process_directory_operations = (vnode_ops_t){ .release = node_release, .lookup = process_directory_lookup,
+                                                  .readdir = process_directory_readdir, .locks_itself = 1 };
+    file_operations = (vnode_ops_t){ .release = node_release, .open = file_open, .read = file_read, .write = file_write,
+                                     .truncate = file_truncate, .locks_itself = 1 };
+    link_operations = (vnode_ops_t){ .release = node_release, .readlink = link_read, .locks_itself = 1 };
+    namespace_link_operations = (vnode_ops_t){ .release = node_release, .readlink = link_read, .follow = namespace_link_follow,
+                                               .locks_itself = 1 };
 }
