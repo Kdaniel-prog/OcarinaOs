@@ -662,7 +662,13 @@ static void swapped_pages_write(reclaim_walk_t *context) {
     context->swapped_count = 0;
 }
 
-/* Walks from the cursor to the end of the space and wraps once; locked and device regions are skipped. Other spaces are
+/* No page of these can go: locked and device memory, and shared file pages nothing writes back (ramfs, memfd: no shmem swap). */
+static int region_reclaimable(const memory_region_t *region) {
+    if (region->locked || region->kind == REGION_DEVICE) return 0;
+    return region->kind != REGION_FILE_SHARED || region_writes_back(region);
+}
+
+/* Walks from the cursor to the end of the space and wraps once, past regions with nothing to reclaim. Other spaces are
    only try-locked, because the caller may hold a space lock; the space the caller's own fault holds is scanned under
    that lock, so a thread at its cgroup's memory.max can swap out its own process while a writer waits. */
 void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
@@ -676,7 +682,7 @@ void address_space_reclaim(address_space_t *space, reclaim_scan_t *scan) {
     for (int pass = 0; pass < 2 && scan->scanned < scan->budget && scan->freed + scan->unmapped < scan->target; pass++) {
         memory_region_t *region = region_first_ending_above(space, pass ? 0 : start);
         for (; region && (!pass || region->range.start < start); region = region_next(region)) {
-            if (region->locked || region->kind == REGION_DEVICE) continue;
+            if (!region_reclaimable(region)) continue;
             context.region = region;
             page_table_walk_t walk = { .pagemap = space->pagemap, .start = maximum(region->range.start, pass ? 0 : start),
                                        .end = region->range.end, .visit = reclaim_visit, .context = &context };
