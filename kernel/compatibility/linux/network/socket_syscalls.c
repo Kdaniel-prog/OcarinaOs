@@ -1,12 +1,12 @@
 #include "compatibility/linux/process/task.h"
 #include "compatibility/linux/network/unix/unix_socket.h"
 #include "vfs/cache/dentry.h"
+#include "vfs/vfs_lock.h"
 #include "mm/heap/heap.h"
 #include "socket.h"
 #include "compatibility/linux/network/driver_socket/driver_socket.h"
 #include "net/core/network_lock.h"
 #include "hal/platform/time/system_timer.h"
-#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define SOCKET_ADDRESS_FAMILY_SIZE sizeof(uint16_t)
@@ -140,9 +140,7 @@ static int64_t unix_receive(open_file_t *file, void *buffer, uint64_t count, int
 
 void socket_broken_pipe(void) {
     signal_information_t information = { .code = SI_USER, .sender_pid = linux_pid(linux_current_process()) };
-    kernel_lock_acquire();
     signal_send_thread(linux_current_thread(), SIGPIPE, &information);
-    kernel_lock_release();
 }
 
 static int64_t unix_send_broken(unix_sock_t *socket) {
@@ -217,19 +215,24 @@ static int64_t unix_ioctl(open_file_t *file, uint64_t request, uint64_t argument
     return put_user(pending, argument);
 }
 
-static void unix_release(open_file_t *file) {
-    unix_sock_t *socket = file->private_data;
+/* A listener closes under its state lock, so a connect holding it by a reference finds it closed (Linux unix_release_sock). */
+static void unix_endpoint_release(unix_sock_t *socket) {
     unix_sock_detach(socket);
-    if (socket->state == SOCK_ST_LISTENING) {
+    sleep_lock_acquire(&socket->state_lock);
+    if (unix_sock_state(socket) == SOCK_ST_LISTENING) {
+        __atomic_store_n(&socket->state, SOCK_ST_CLOSED, __ATOMIC_RELEASE);
         while (socket->aq_head != socket->aq_tail) {
             unix_sock_t *pending = socket->accept_q[socket->aq_head];
             socket->aq_head = (socket->aq_head + 1) % UNIX_ACCEPT_Q;
             unix_sock_detach(pending);
-            unix_sock_free(pending);
+            unix_sock_put(pending);
         }
     }
-    unix_sock_free(socket);
+    sleep_lock_release(&socket->state_lock);
+    unix_sock_put(socket);
 }
+
+static void unix_release(open_file_t *file) { unix_endpoint_release(file->private_data); }
 
 static const file_operations_t unix_operations = {
     .read = unix_read, .write = unix_write, .poll = unix_poll,
@@ -382,16 +385,6 @@ int64_t socket_file_write(open_file_t *file, const void *buffer, uint64_t count)
 
 static int is_socket(const open_file_t *file) { return file->operations == &unix_operations || is_family_socket(file); }
 
-/* A referenced socket file for calls under the kernel lock: a close in another thread may free other files without it. */
-static open_file_t *socket_file(int64_t fd, int64_t *error) {
-    open_file_t *file = fd_get_current_reference((int)fd);
-    if (!file) { *error = -EBADF; return NULL; }
-    if (is_socket(file)) return file;
-    open_file_release(file);
-    *error = -ENOTSOCK;
-    return NULL;
-}
-
 /* A referenced socket file, with the kernel lock for families that still need it; the caller releases it. */
 static open_file_t *socket_file_reference(int64_t fd, int64_t *error) {
     open_file_t *file = fd_get_call_reference((int)fd);
@@ -403,7 +396,7 @@ static open_file_t *socket_file_reference(int64_t fd, int64_t *error) {
 }
 
 static int install_socket(open_file_t *file, uint64_t type) {
-    return fd_install(linux_current_process()->files, file, 0, (type & SOCK_CLOEXEC) != 0);
+    return fd_install_current(file, (type & SOCK_CLOEXEC) != 0);
 }
 
 static void peer_credentials_set(unix_sock_t *socket, struct ucred credentials) {
@@ -416,7 +409,7 @@ static int unix_socket_create(int type, uint32_t status_flags, open_file_t **fil
     unix_sock_t *socket = unix_sock_alloc();
     if (!socket) return -ENOMEM;
     *file = unix_file_create(socket, status_flags);
-    if (!*file) { unix_sock_free(socket); return -ENOMEM; }
+    if (!*file) { unix_sock_put(socket); return -ENOMEM; }
     return 0;
 }
 
@@ -450,8 +443,8 @@ static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     open_file_t *first_file = first ? unix_file_create(first, (uint32_t)type & O_NONBLOCK) : NULL;
     open_file_t *second_file = second ? unix_file_create(second, (uint32_t)type & O_NONBLOCK) : NULL;
     if (!first_file || !second_file) {
-        if (first_file) open_file_release(first_file); else unix_sock_free(first);
-        if (second_file) open_file_release(second_file); else unix_sock_free(second);
+        if (first_file) open_file_release(first_file); else unix_sock_put(first);
+        if (second_file) open_file_release(second_file); else unix_sock_put(second);
         return -ENOMEM;
     }
     if (unix_connection_pair(first, second) < 0) {
@@ -461,18 +454,8 @@ static int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     }
     peer_credentials_set(first, current_ucred(1));
     peer_credentials_set(second, current_ucred(1));
-    fd_table_t *files = linux_current_process()->files;
-    int first_fd = install_socket(first_file, type);
-    if (first_fd < 0) { open_file_release(second_file); return first_fd; }
-    int second_fd = install_socket(second_file, type);
-    if (second_fd < 0) { fd_close(files, first_fd); return second_fd; }
-    int32_t pair[2] = { first_fd, second_fd };
-    if (copy_to_user(pair_address, pair, sizeof(pair)) < 0) {
-        fd_close(files, first_fd);
-        fd_close(files, second_fd);
-        return -EFAULT;
-    }
-    return 0;
+    open_file_t *ends[2] = { first_file, second_file };
+    return fd_install_pair_current(ends, pair_address, (type & SOCK_CLOEXEC) != 0);
 }
 
 /* ── Socket addresses (Linux move_addr_to_kernel / move_addr_to_user) ── */
@@ -499,11 +482,21 @@ static int64_t socket_address_build(open_file_t *file, int peer, socket_address_
     memory_set(address, 0, sizeof(*address));
     if (is_family_socket(file)) return socket_family_name(file, address, peer);
     unix_sock_t *socket = file->private_data;
-    if (peer && !socket->peer) return -ENOTCONN;
-    const char *path = peer ? socket->peer->path : socket->path;
+    int found = 1;
+    if (peer) {
+        unix_sock_lock(socket);   /* the peer may detach and be freed meanwhile */
+        found = socket->peer != NULL;
+        if (found) string_copy(address->local.sun_path, socket->peer->path, sizeof(address->local.sun_path));
+        unix_sock_unlock(socket);
+    } else {
+        sleep_lock_acquire(&socket->state_lock);   /* bind names it under the state lock */
+        string_copy(address->local.sun_path, socket->path, sizeof(address->local.sun_path));
+        sleep_lock_release(&socket->state_lock);
+    }
+    if (!found) return -ENOTCONN;
     address->local.sun_family = AF_UNIX;
-    string_copy(address->local.sun_path, path, sizeof(address->local.sun_path));
-    address->length = (uint32_t)(SOCKET_ADDRESS_FAMILY_SIZE + (path[0] ? string_length(path) + 1 : 0));
+    uint64_t length = string_length(address->local.sun_path);
+    address->length = (uint32_t)(SOCKET_ADDRESS_FAMILY_SIZE + (length ? length + 1 : 0));
     return 0;
 }
 
@@ -522,7 +515,9 @@ static int unix_address_path(const socket_address_t *address, char *path) {
         return 0;
     }
     char resolved[VFS_PATH_MAX];
+    vfs_lock_acquire();   /* chdir in another thread changes the cwd under it */
     int result = vfs_path_join(linux_current_process()->current_directory, name, resolved);
+    vfs_lock_release();
     if (result < 0) return result;
     if (string_length(resolved) >= UNIX_PATH_MAX) return -ENAMETOOLONG;
     string_copy(path, resolved, UNIX_PATH_MAX);
@@ -542,7 +537,7 @@ static int unix_create_socket_file(unix_sock_t *socket, const char *path) {
     return 0;
 }
 
-/* connect() target: the listener on the socket file at path, or a listener with an abstract name. */
+/* connect() target with a reference: the listener on the socket file at path, or a listener with an abstract name. */
 static int unix_find_listener(const char *path, unix_sock_t **listener) {
     vnode_t *node = NULL;
     int result = path[0] == '@' ? -ENOENT : vfs_lookup(path, &node);
@@ -556,24 +551,28 @@ static int unix_find_listener(const char *path, unix_sock_t **listener) {
     return path[0] == '@' ? -ECONNREFUSED : result;
 }
 
-static int64_t unix_bind(open_file_t *file, const socket_address_t *address) {
-    unix_sock_t *socket = file->private_data;
-    if (socket->state != SOCK_ST_UNBOUND || socket->path[0]) return -EINVAL;
+static int64_t unix_bind_locked(unix_sock_t *socket, const socket_address_t *address) {
+    if (unix_sock_state(socket) != SOCK_ST_UNBOUND || socket->path[0]) return -EINVAL;
     char path[UNIX_PATH_MAX + 1];
     int result = unix_address_path(address, path);
     if (result < 0) return result;
-    if (path[0] == '@' && unix_sock_find(path)) return -EADDRINUSE;
-    if (path[0] != '@') {
-        result = unix_create_socket_file(socket, path);
-        if (result < 0) return result;
-    }
-    string_copy(socket->path, path, UNIX_PATH_MAX);
-    return 0;
+    if (path[0] == '@') return unix_sock_name_abstract(socket, path);
+    result = unix_create_socket_file(socket, path);
+    if (result == 0) string_copy(socket->path, path, UNIX_PATH_MAX);
+    return result;
+}
+
+static int64_t unix_bind(open_file_t *file, const socket_address_t *address) {
+    unix_sock_t *socket = file->private_data;
+    sleep_lock_acquire(&socket->state_lock);
+    int64_t result = unix_bind_locked(socket, address);
+    sleep_lock_release(&socket->state_lock);
+    return result;
 }
 
 static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
     int64_t result = 0;
-    open_file_t *file = socket_file(fd, &result);
+    open_file_t *file = socket_file_reference(fd, &result);
     if (!file) return result;
     socket_address_t address;
     result = socket_address_from_user(&address, user_address, length);
@@ -583,43 +582,66 @@ static int64_t sys_bind(int64_t fd, uint64_t user_address, uint64_t length) {
 }
 
 static int64_t unix_listen(unix_sock_t *socket) {
-    if (!socket->path[0] || (socket->state != SOCK_ST_UNBOUND && socket->state != SOCK_ST_LISTENING)) return -EINVAL;
-    socket->state = SOCK_ST_LISTENING;
-    peer_credentials_set(socket, current_ucred(1));
-    return 0;
+    sleep_lock_acquire(&socket->state_lock);
+    sock_state_t state = unix_sock_state(socket);
+    int64_t result = !socket->path[0] || (state != SOCK_ST_UNBOUND && state != SOCK_ST_LISTENING) ? -EINVAL : 0;
+    if (result == 0) {
+        peer_credentials_set(socket, current_ucred(1));
+        __atomic_store_n(&socket->state, SOCK_ST_LISTENING, __ATOMIC_RELEASE);
+    }
+    sleep_lock_release(&socket->state_lock);
+    return result;
 }
 
 static int64_t sys_listen(int64_t fd, int64_t backlog) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
+    open_file_t *file = socket_file_reference(fd, &error);
     if (!file) return error;
     int64_t result = is_family_socket(file) ? socket_family_listen(file, (int)backlog) : unix_listen(file->private_data);
     open_file_release(file);
     return result;
 }
 
-static int64_t unix_connect(open_file_t *file, const socket_address_t *address) {
-    unix_sock_t *client = file->private_data;
-    if (client->state == SOCK_ST_CONNECTED) return -EISCONN;
-    if (client->state != SOCK_ST_UNBOUND) return -EINVAL;
-    char path[UNIX_PATH_MAX + 1];
-    int result = unix_address_path(address, path);
-    if (result < 0) return result;
-    unix_sock_t *listener = NULL;
-    result = unix_find_listener(path, &listener);
-    if (result < 0) return result;
+/* Both state locks held, the client's first: a listener never takes a client's lock (Linux unix_stream_connect). */
+static int unix_enqueue_connection(unix_sock_t *listener, unix_sock_t *client, const char *path) {
+    if (unix_sock_state(listener) != SOCK_ST_LISTENING) return -ECONNREFUSED;
     int next = (listener->aq_tail + 1) % UNIX_ACCEPT_Q;
     if (next == listener->aq_head) return -EAGAIN;
     unix_sock_t *server = unix_sock_alloc();
     if (!server) return -ENOMEM;
-    if (unix_connection_pair(server, client) < 0) { unix_sock_free(server); return -ENOMEM; }
+    if (unix_connection_pair(server, client) < 0) { unix_sock_put(server); return -ENOMEM; }
     peer_credentials_set(server, current_ucred(1));
     peer_credentials_set(client, listener->peer_credentials);
     string_copy(server->path, path, UNIX_PATH_MAX);
     listener->accept_q[listener->aq_tail] = server;
-    listener->aq_tail = next;
+    __atomic_store_n(&listener->aq_tail, next, __ATOMIC_RELEASE);
     unix_sock_wake(listener, POLLIN);
     return 0;
+}
+
+static int unix_connect_locked(unix_sock_t *client, const char *path) {
+    sock_state_t state = unix_sock_state(client);
+    if (state == SOCK_ST_CONNECTED) return -EISCONN;
+    if (state != SOCK_ST_UNBOUND) return -EINVAL;
+    unix_sock_t *listener = NULL;
+    int result = unix_find_listener(path, &listener);
+    if (result < 0) return result;
+    sleep_lock_acquire(&listener->state_lock);
+    result = unix_enqueue_connection(listener, client, path);
+    sleep_lock_release(&listener->state_lock);
+    unix_sock_put(listener);
+    return result;
+}
+
+static int64_t unix_connect(open_file_t *file, const socket_address_t *address) {
+    unix_sock_t *client = file->private_data;
+    char path[UNIX_PATH_MAX + 1];
+    int result = unix_address_path(address, path);
+    if (result < 0) return result;
+    sleep_lock_acquire(&client->state_lock);
+    result = unix_connect_locked(client, path);
+    sleep_lock_release(&client->state_lock);
+    return result;
 }
 
 int64_t socket_connect(open_file_t *file, uint64_t user_address, uint64_t length) {
@@ -642,18 +664,34 @@ static int64_t sys_connect(int64_t fd, uint64_t user_address, uint64_t length) {
     return result;
 }
 
+/* The next queued connection, or NULL when another accept took it first. */
+static unix_sock_t *unix_accept_take(unix_sock_t *listener) {
+    sleep_lock_acquire(&listener->state_lock);
+    unix_sock_t *server = NULL;
+    if (listener->aq_head != listener->aq_tail) {
+        server = listener->accept_q[listener->aq_head];
+        listener->aq_head = (listener->aq_head + 1) % UNIX_ACCEPT_Q;
+    }
+    sleep_lock_release(&listener->state_lock);
+    return server;
+}
+
 static int64_t unix_accept(open_file_t *file, uint32_t status_flags, open_file_t **accepted, socket_address_t *peer) {
     unix_sock_t *listener = file->private_data;
-    if (listener->state != SOCK_ST_LISTENING) return -EINVAL;
-    int result = file_wait_ready(file, POLLIN);
-    if (result < 0) return result;
-    unix_sock_t *server = listener->accept_q[listener->aq_head];
-    listener->aq_head = (listener->aq_head + 1) % UNIX_ACCEPT_Q;
+    if (unix_sock_state(listener) != SOCK_ST_LISTENING) return -EINVAL;
+    unix_sock_t *server = NULL;
+    while (!server) {
+        int result = file_wait_ready(file, POLLIN);
+        if (result < 0) return result;
+        server = unix_accept_take(listener);
+    }
     *accepted = unix_file_create(server, status_flags);
-    if (!*accepted) { unix_release(&(open_file_t){ .private_data = server }); return -ENOMEM; }
-    int64_t built = socket_address_build(*accepted, 1, peer);
-    if (built < 0) open_file_release(*accepted);
-    return built;
+    if (!*accepted) { unix_endpoint_release(server); return -ENOMEM; }
+    if (socket_address_build(*accepted, 1, peer) == -ENOTCONN) {   /* the client closed first: Linux still hands over its data */
+        peer->local.sun_family = AF_UNIX;
+        peer->length = SOCKET_ADDRESS_FAMILY_SIZE;
+    }
+    return 0;
 }
 
 /* Like Linux, a fault writing the peer address drops the new connection and returns -EFAULT. */
@@ -971,8 +1009,11 @@ static void receive_rights(struct msghdr *message, uint64_t flags, passed_files_
         int32_t        fds[UNIX_PASSED_FILES_MAX];
     } control;
     uint64_t fit = (capacity - sizeof(struct cmsghdr)) / sizeof(int32_t), delivered = 0;
-    kernel_lock_acquire();   /* installing descriptors changes the table, which still needs the kernel lock */
-    fd_table_t *files = linux_current_process()->files;
+    fd_table_t *files = fd_table_current_reference();
+    if (!files) {
+        passed_files_release(passed);
+        return;
+    }
     for (int index = 0; index < passed->count; index++) {
         if (delivered == fit) { open_file_release(passed->files[index]); message->msg_flags |= MSG_CTRUNC; continue; }
         int fd = fd_install(files, passed->files[index], 0, (flags & MSG_CMSG_CLOEXEC) != 0);
@@ -985,7 +1026,7 @@ static void receive_rights(struct msghdr *message, uint64_t flags, passed_files_
         message->msg_flags |= MSG_CTRUNC;
         delivered = 0;
     }
-    kernel_lock_release();
+    fd_table_release(files);
     if (!delivered) return;
     uint64_t used = CMSG_ALIGN(control.header.cmsg_len);
     message->msg_controllen = used < capacity ? used : capacity;
@@ -1194,7 +1235,7 @@ static int64_t unix_shutdown(unix_sock_t *socket, uint64_t how) {
 
 static int64_t sys_shutdown(int64_t fd, uint64_t how) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
+    open_file_t *file = socket_file_reference(fd, &error);
     if (!file) return error;
     int64_t result = how > SHUT_RDWR ? -EINVAL
                    : is_family_socket(file) ? socket_family_shutdown(file, (int)how) : unix_shutdown(file->private_data, how);
@@ -1204,7 +1245,7 @@ static int64_t sys_shutdown(int64_t fd, uint64_t how) {
 
 static int64_t socket_name_to_user(int64_t fd, uint64_t user_address, uint64_t user_length_address, int peer) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
+    open_file_t *file = socket_file_reference(fd, &error);
     if (!file) return error;
     socket_address_t address;
     int64_t result = socket_address_build(file, peer, &address);
@@ -1258,7 +1299,7 @@ static int64_t unix_set_option(unix_sock_t *socket, const socket_option_t *optio
 
 static int64_t sys_setsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length) {
     int64_t result = 0;
-    open_file_t *file = socket_file(fd, &result);
+    open_file_t *file = socket_file_reference(fd, &result);
     if (!file) return result;
     socket_option_t option = { .level = (int)level, .name = (int)name };
     option.length = (uint32_t)length < sizeof(option.value) ? (uint32_t)length : sizeof(option.value);
@@ -1315,7 +1356,7 @@ static int64_t socket_option_get(open_file_t *file, uint64_t length_address, soc
 
 static int64_t sys_getsockopt(int64_t fd, uint64_t level, uint64_t name, uint64_t value_address, uint64_t length_address) {
     int64_t error = 0;
-    open_file_t *file = socket_file(fd, &error);
+    open_file_t *file = socket_file_reference(fd, &error);
     if (!file) return error;
     socket_option_t option = { .level = (int)level, .name = (int)name };
     int64_t result = socket_option_get(file, length_address, &option);

@@ -257,7 +257,7 @@ static int64_t object_install(ntsync_device_t *device, ntsync_object_t *object) 
     if (!file) { kfree(object); return -ENOMEM; }
     file->private_data = object;
     device->reference_count++;
-    return fd_install(fd_table_current(), file, 0, 1);
+    return fd_install_current(file, 1);
 }
 
 static int64_t object_create(ntsync_device_t *device, uint64_t request, uint64_t argument) {
@@ -303,7 +303,7 @@ static int wait_setup(ntsync_device_t *device, const struct ntsync_wait_argument
     *wait = (ntsync_wait_t){ .thread = sched_current(), .owner = arguments->owner, .signaled = NOT_SIGNALED,
                              .count = arguments->count, .total = total };
     for (uint32_t index = 0; index < total; index++) {
-        open_file_t *file = fd_get_reference(fd_table_current(), descriptors[index]);
+        open_file_t *file = fd_get_current_reference(descriptors[index]);
         ntsync_object_t *object = file && file->operations == &object_operations ? file->private_data : NULL;
         int duplicate = object && all && index < arguments->count && object->duplicate_marker == wait;
         if (!object || object->device != device || duplicate) {

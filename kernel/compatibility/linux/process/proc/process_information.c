@@ -264,6 +264,13 @@ static void status_signals(text_t *text, const process_view_t *view) {
     status_hex_line(text, "SigCgt", caught, SIGNAL_MASK_DIGITS);
 }
 
+static uint32_t descriptor_capacity(linux_process_t *process) {
+    fd_table_t *table = fd_table_reference_of(process);
+    uint32_t capacity = table ? __atomic_load_n(&table->capacity, __ATOMIC_RELAXED) : 0;
+    if (table) fd_table_release(table);
+    return capacity;
+}
+
 void process_information_status(const process_view_t *view, text_t *text) {
     linux_process_t *process = view->process;
     const credentials_t *credentials = linux_process_credentials(process);
@@ -283,7 +290,7 @@ void process_information_status(const process_view_t *view, text_t *text) {
         status_identifiers(text, "Uid", (const uint32_t[4]){ credentials->uid, credentials->euid, credentials->suid, credentials->fsuid });
         status_identifiers(text, "Gid", (const uint32_t[4]){ credentials->gid, credentials->egid, credentials->sgid, credentials->fsgid });
     }
-    status_number_line(text, "FDSize", process->files ? process->files->capacity : 0);
+    status_number_line(text, "FDSize", descriptor_capacity(process));
     if (credentials) status_groups(text, credentials);
     status_memory(text, view);
     status_number_line(text, "Threads", process->live_threads);

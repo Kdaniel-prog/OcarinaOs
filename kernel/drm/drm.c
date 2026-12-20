@@ -38,12 +38,10 @@ void drm_zero(void *destination, uint64_t length) {
 /* ── File descriptors for PRIME buffers and fences ──────────────────────── */
 
 int64_t drm_file_descriptor_install(vnode_t *vnode, uint32_t flags) {
-    fd_table_t *table = fd_table_current();
-    if (!table) return -EBADF;
     open_file_t *file;
     int result = open_file_from_vnode(vnode, "/dmabuf:", flags & DRM_RDWR, &file);
     if (result < 0) return result;
-    return fd_install(table, file, 0, (flags & DRM_CLOEXEC) != 0);
+    return fd_install_current(file, (flags & DRM_CLOEXEC) != 0);
 }
 
 vnode_t *drm_file_descriptor_vnode(int32_t file_descriptor) {

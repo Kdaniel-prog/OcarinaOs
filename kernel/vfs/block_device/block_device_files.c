@@ -8,6 +8,7 @@
 #include "compatibility/linux/linux_uapi.h"
 #include "lib/memory.h"
 #include "mm/heap/heap.h"
+#include "sched/kernel_lock.h"
 #include <stddef.h>
 
 #define BLOCK_IOCTL_REREAD_PARTITIONS   0x125F   /* BLKRRPART */
@@ -113,9 +114,12 @@ static void block_device_file_release(vnode_t *vn) {
     if (vnode_release_finish(vn) && vn->link_count == 0) kfree(vn);
 }
 
+/* Partition lists, mount flags and /dev nodes still change under the kernel lock (backlog BLK-1). */
 static int64_t reread_partitions(block_device_t *disk) {
-    if (disk->parent || disk->mounted || block_partitions_rescan(disk) < 0) return -ERRNO_BUSY;
-    return 0;
+    kernel_lock_acquire();
+    int busy = disk->parent || disk->mounted || block_partitions_rescan(disk) < 0;
+    kernel_lock_release();
+    return busy ? -ERRNO_BUSY : 0;
 }
 
 /* BLKDISCARD: the byte range must be sector aligned and inside the device, as in Linux blk_ioctl_discard. */

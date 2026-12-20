@@ -15,6 +15,7 @@ typedef enum {
     SOCK_ST_CONNECTING = 3,   /* client: waiting for accept */
     SOCK_ST_CONNECTED  = 4,
     SOCK_ST_DISCONNECTED = 5,   /* the peer closed its end */
+    SOCK_ST_CLOSED     = 6,   /* a released listener that a connect still holds by a reference */
 } sock_state_t;
 
 #define UNIX_PASSED_FILES_MAX 16
@@ -35,6 +36,8 @@ typedef struct unix_connection {
 
 typedef struct unix_sock {
     sock_state_t  state;                /* read without a lock: connection is set before it becomes connected */
+    uint32_t      reference_count;      /* the file or accept queue, plus lookups in progress (Linux sock_hold) */
+    sleep_lock_t  state_lock;           /* bind, listen, connect and the accept queue (Linux unix_state_lock) */
     unix_connection_t *connection;      /* NULL until connected */
     sleep_lock_t  receive_mutex;        /* keeps a receive's peek, copy-out and consume together */
     char          path[UNIX_PATH_MAX];  /* bound path (listeners) */
@@ -67,15 +70,18 @@ typedef struct unix_sock {
     struct unix_sock *previous_socket;
 } unix_sock_t;
 
-/* Allocate (zeroed, unbound) / free an endpoint; NULL when memory is exhausted */
+/* Allocate an endpoint (zeroed, unbound, one reference); NULL when memory is exhausted. */
 unix_sock_t *unix_sock_alloc(void);
-void         unix_sock_free(unix_sock_t *socket);
+/* Drops a reference; the last one frees the endpoint and closes the files still queued on it. */
+void         unix_sock_put(unix_sock_t *socket);
 
-/* Listening socket with an abstract name by path; NULL if none. */
+/* Listening socket with an abstract name by path, with a reference; NULL if none. */
 unix_sock_t *unix_sock_find(const char *path);
+/* Names socket with an abstract path unless a listener already has it: -EADDRINUSE. */
+int          unix_sock_name_abstract(unix_sock_t *socket, const char *path);
 /* Binds socket to its socket file: takes over the caller's vnode reference. */
 void         unix_sock_bind_file(unix_sock_t *socket, struct vnode *vnode);
-/* Listening socket bound to the socket file vnode; NULL if none. */
+/* Listening socket bound to the socket file vnode, with a reference; NULL if none. */
 unix_sock_t *unix_sock_find_bound(const struct vnode *vnode);
 
 /* Bytes a receive may take: it ends with the first message that carries files, like a Linux skb with SCM_RIGHTS. */

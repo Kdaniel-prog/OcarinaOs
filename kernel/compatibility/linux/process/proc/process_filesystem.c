@@ -318,9 +318,12 @@ static int descriptor_access(const process_view_t *view) {
     return process_may_access(view->process) ? 0 : -EACCES;
 }
 
-/* The process's file at descriptor with a reference: another thread may close it and free it without the kernel lock. */
+/* The process's file at descriptor with a reference: another thread may close it, and the process may exit. */
 static open_file_t *descriptor_file(const process_view_t *view, int32_t descriptor) {
-    return view->process->files ? fd_get_reference(view->process->files, descriptor) : NULL;
+    fd_table_t *table = fd_table_reference_of(view->process);
+    open_file_t *file = fd_get_reference(table, descriptor);
+    if (table) fd_table_release(table);
+    return file;
 }
 
 static int descriptor_open(const process_view_t *view, int32_t descriptor) {
@@ -391,8 +394,9 @@ static int descriptors_readdir(vnode_t *directory, const process_node_t *node, u
     process_view_t view;
     int result = view_resolve(node, &view);
     if (result < 0 || (result = descriptor_access(&view)) < 0) return result;
-    if (!view.process->files) return 0;
-    int descriptor = fd_next_open(view.process->files, (int)(*cursor - FIRST_ENTRY_CURSOR));
+    fd_table_t *table = fd_table_reference_of(view.process);
+    int descriptor = table ? fd_next_open(table, (int)(*cursor - FIRST_ENTRY_CURSOR)) : -1;
+    if (table) fd_table_release(table);
     if (descriptor < 0) return 0;
     number_entry_fill(entry, descriptor, node->entry->directory == DIRECTORY_DESCRIPTORS ? VFS_TYPE_LNK : VFS_TYPE_REG,
                       directory->inode_number + (uint64_t)descriptor + 1);

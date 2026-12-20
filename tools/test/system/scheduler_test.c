@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -1265,6 +1267,118 @@ static void test_inet_races(void) {
     snprintf(detail, sizeof(detail), "%d threads: loopback TCP streams and UDP datagrams intact %s, hangup wakes a TCP receiver %s",
              WORKER_COUNT, atomic_load(&inet_failures) ? "no" : "yes", hangup ? "yes" : "no");
     report("INET-RACES", !atomic_load(&inet_failures) && hangup, detail);
+}
+
+#define SOCKET_ROUNDS     150
+#define SOCKET_NAME       "ocarina-socket-races"
+#define SOCKET_FLAP_NAME  "ocarina-socket-flap"
+
+static atomic_int socket_race_failures;
+static atomic_int socket_flapping;
+
+/* An abstract AF_UNIX address: a NUL byte, then the name (no socket file). */
+static socklen_t abstract_address(struct sockaddr_un *address, const char *name) {
+    memset(address, 0, sizeof(*address));
+    address->sun_family = AF_UNIX;
+    size_t length = strlen(name);
+    memcpy(address->sun_path + 1, name, length);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + length);
+}
+
+/* A full accept queue gives EAGAIN, as on Linux for a non-blocking connect; the client tries again. */
+static int connect_retrying(int fd, const char *name) {
+    struct sockaddr_un address;
+    socklen_t length = abstract_address(&address, name);
+    int result;
+    while ((result = connect(fd, (struct sockaddr *)&address, length)) < 0 && errno == EAGAIN) sched_yield();
+    return result;
+}
+
+static void *socket_client(void *argument) {
+    int seed = (int)(intptr_t)argument;
+    for (int round = 0; round < SOCKET_ROUNDS; round++) {
+        int value = seed * SOCKET_ROUNDS + round, fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect_retrying(fd, SOCKET_NAME) < 0 || send(fd, &value, sizeof(value), 0) != sizeof(value))
+            atomic_fetch_add(&socket_race_failures, 1);
+        if (fd >= 0) close(fd);
+        int flap = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (flap < 0 || (connect_retrying(flap, SOCKET_FLAP_NAME) < 0 && errno != ECONNREFUSED)) atomic_fetch_add(&socket_race_failures, 1);
+        if (flap >= 0) close(flap);
+    }
+    return NULL;
+}
+
+/* A second listener binds, listens and closes again and again while the clients connect to it (refused or queued). */
+static void *socket_flapper(void *argument) {
+    (void)argument;
+    struct sockaddr_un address;
+    socklen_t length = abstract_address(&address, SOCKET_FLAP_NAME);
+    while (atomic_load(&socket_flapping)) {
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) < 0 || listen(listener, 4) < 0)
+            atomic_fetch_add(&socket_race_failures, 1);
+        sched_yield();
+        if (listener >= 0) close(listener);
+    }
+    return NULL;
+}
+
+/* fcntl and ioctl on a shared descriptor table: each thread's close-on-exec flag stays its own. */
+static void *descriptor_flag_worker(void *argument) {
+    (void)argument;
+    while (atomic_load(&socket_flapping)) {
+        int fd = dup(0);
+        if (fd < 0) continue;
+        int set = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC;
+        int cleared = ioctl(fd, FIONCLEX) == 0 && fcntl(fd, F_GETFD) == 0;
+        if (!set || !cleared) atomic_fetch_add(&socket_race_failures, 1);
+        close(fd);
+    }
+    return NULL;
+}
+
+/* Every connection is accepted once with its value; the accepted end names its peer's address. */
+static long long accept_all(int listener, int connections) {
+    long long sum = 0;
+    for (int accepted = 0; accepted < connections; accepted++) {
+        int connection = accept(listener, NULL, NULL), value = -1;
+        if (connection < 0) { atomic_fetch_add(&socket_race_failures, 1); continue; }
+        struct sockaddr_un own;
+        socklen_t length = sizeof(own);
+        if (getsockname(connection, (struct sockaddr *)&own, &length) < 0 || own.sun_family != AF_UNIX) atomic_fetch_add(&socket_race_failures, 1);
+        if (recv(connection, &value, sizeof(value), MSG_WAITALL) != sizeof(value)) atomic_fetch_add(&socket_race_failures, 1);
+        else sum += value;
+        close(connection);
+    }
+    return sum;
+}
+
+/* Socket setup calls, fcntl and ioctl without the kernel lock: AF_UNIX listeners lock their state and accept queue. */
+static void test_socket_races(void) {
+    struct sockaddr_un address;
+    socklen_t length = abstract_address(&address, SOCKET_NAME);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) < 0 || listen(listener, 8) < 0) {
+        report("SOCKET-RACES", 0, "cannot listen on an abstract AF_UNIX name");
+        return;
+    }
+    atomic_store(&socket_flapping, 1);
+    pthread_t clients[WORKER_COUNT - 1], flapper, flags;
+    pthread_create(&flapper, NULL, socket_flapper, NULL);
+    pthread_create(&flags, NULL, descriptor_flag_worker, NULL);
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_create(&clients[index], NULL, socket_client, (void *)(intptr_t)index);
+    int connections = (WORKER_COUNT - 1) * SOCKET_ROUNDS;
+    long long sum = accept_all(listener, connections), expected = (long long)connections * (connections - 1) / 2;
+    for (int index = 0; index < WORKER_COUNT - 1; index++) pthread_join(clients[index], NULL);
+    atomic_store(&socket_flapping, 0);
+    pthread_join(flapper, NULL);
+    pthread_join(flags, NULL);
+    close(listener);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "%d clients: %d connections accepted once with their values %s, a listener closing under connects, "
+             "fcntl and ioctl flags: %d failures", WORKER_COUNT - 1, connections, sum == expected ? "yes" : "no",
+             atomic_load(&socket_race_failures));
+    report("SOCKET-RACES", sum == expected && !atomic_load(&socket_race_failures), detail);
 }
 
 #define VFS_ROUNDS        200
@@ -2655,6 +2769,7 @@ int main(int argc, char **argv) {
     test_vdso();
     test_file_races();
     test_inet_races();
+    test_socket_races();
     test_vfs_races();
     test_file_call_races();
     test_memory_races();

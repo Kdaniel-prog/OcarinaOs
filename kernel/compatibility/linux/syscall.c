@@ -31,6 +31,7 @@ static const uint16_t lock_free_syscalls[] = {
     13,  /* rt_sigaction */
     14,  /* rt_sigprocmask */
     15,  /* rt_sigreturn */
+    16,  /* ioctl */
     17,  /* pread64 */
     18,  /* pwrite64 */
     19,  /* readv */
@@ -48,10 +49,21 @@ static const uint16_t lock_free_syscalls[] = {
     35,  /* nanosleep */
     39,  /* getpid */
     40,  /* sendfile */
+    41,  /* socket */
+    42,  /* connect */
+    43,  /* accept */
     44,  /* sendto */
     45,  /* recvfrom */
     46,  /* sendmsg */
     47,  /* recvmsg */
+    48,  /* shutdown */
+    49,  /* bind */
+    50,  /* listen */
+    51,  /* getsockname */
+    52,  /* getpeername */
+    53,  /* socketpair */
+    54,  /* setsockopt */
+    55,  /* getsockopt */
     56,  /* clone */
     57,  /* fork */
     58,  /* vfork */
@@ -59,6 +71,7 @@ static const uint16_t lock_free_syscalls[] = {
     61,  /* wait4 */
     62,  /* kill */
     63,  /* uname */
+    72,  /* fcntl */
     73,  /* flock */
     74,  /* fsync */
     75,  /* fdatasync */
@@ -115,6 +128,7 @@ static const uint16_t lock_free_syscalls[] = {
     129, /* rt_sigqueueinfo */
     130, /* rt_sigsuspend */
     131, /* sigaltstack */
+    135, /* personality */
     137, /* statfs */
     138, /* fstatfs */
     140, /* getpriority */
@@ -168,6 +182,7 @@ static const uint16_t lock_free_syscalls[] = {
     269, /* faccessat */
     270, /* pselect6 */
     271, /* ppoll */
+    272, /* unshare */
     273, /* set_robust_list */
     274, /* get_robust_list */
     277, /* sync_file_range */
@@ -179,6 +194,7 @@ static const uint16_t lock_free_syscalls[] = {
     285, /* fallocate */
     286, /* timerfd_settime */
     287, /* timerfd_gettime */
+    288, /* accept4 */
     289, /* signalfd4 */
     290, /* eventfd2 */
     291, /* epoll_create1 */

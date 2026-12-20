@@ -8,6 +8,7 @@
 #include "sched/kernel_lock.h"
 #include "core/log/console.h"
 #include "mm/heap/heap.h"
+#include "mm/virtual/user_memory.h"
 #include <stddef.h>
 
 
@@ -245,18 +246,17 @@ static void descriptor_release(fd_table_t *table, open_file_t *file) {
     open_file_release(file);
 }
 
-fd_table_t *fd_table_current(void) {
-    linux_process_t *process = linux_current_process();
-    return process ? process->files : NULL;
-}
-
-fd_table_t *fd_table_current_reference(void) {
-    linux_process_t *process = linux_current_process();
+fd_table_t *fd_table_reference_of(linux_process_t *process) {
     uint64_t flags = spinlock_acquire_save(&process->files_lock);
     fd_table_t *table = process->files;
     if (table) __atomic_add_fetch(&table->reference_count, 1, __ATOMIC_RELAXED);
     spinlock_release_restore(&process->files_lock, flags);
     return table;
+}
+
+fd_table_t *fd_table_current_reference(void) {
+    linux_process_t *process = linux_current_process();
+    return process ? fd_table_reference_of(process) : NULL;
 }
 
 int fd_install_current(open_file_t *file, int close_on_exec) {
@@ -328,7 +328,10 @@ static uint32_t capacity_for(uint64_t descriptors) {
     return capacity;
 }
 
-/* Moves every open descriptor into a new block; the caller holds the kernel lock, so its readers see no half swap. */
+static int next_open(const fd_table_t *table, int fd);
+static int close_on_exec_bit(const fd_table_t *table, int fd);
+
+/* Moves every open descriptor into a new block under the table lock, which every reader of the block holds. */
 static int table_resize(fd_table_t *table, uint32_t capacity) {
     fd_table_t resized = { 0 };
     if (storage_allocate(&resized, capacity) < 0) return -ENOMEM;
@@ -338,8 +341,8 @@ static int table_resize(fd_table_t *table, uint32_t capacity) {
         kfree(resized.files);
         return 0;
     }
-    for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
-        slot_fill(&resized, fd, table->files[fd], fd_close_on_exec_get(table, fd));
+    for (int fd = next_open(table, 0); fd >= 0; fd = next_open(table, fd + 1))
+        slot_fill(&resized, fd, table->files[fd], close_on_exec_bit(table, fd));
     open_file_t **previous = table->files;
     table->capacity           = resized.capacity;
     table->files              = resized.files;
@@ -353,15 +356,14 @@ static int table_resize(fd_table_t *table, uint32_t capacity) {
 
 /* Linux expand_files: doubles until fd fits; callers have checked fd against RLIMIT_NOFILE (<= nr_open). */
 static int table_reserve(fd_table_t *table, uint64_t fd) {
-    if (fd < __atomic_load_n(&table->capacity, __ATOMIC_ACQUIRE)) return 0;
-    kernel_lock_acquire();
+    uint32_t current = __atomic_load_n(&table->capacity, __ATOMIC_ACQUIRE);
+    if (fd < current) return 0;
     uint32_t capacity = capacity_for(fd + 1);
-    int result = fd < table->capacity ? 0 : table_resize(table, capacity < table->capacity * 2 ? table->capacity * 2 : capacity);
-    kernel_lock_release();
-    return result;
+    return table_resize(table, capacity < current * 2 ? current * 2 : capacity);
 }
 
-int fd_next_open(const fd_table_t *table, int fd) {
+/* The bitmap walks below run under the table lock, or on a table nobody else references any more. */
+static int next_open(const fd_table_t *table, int fd) {
     if (fd < 0) fd = 0;
     for (uint32_t word = (uint32_t)fd / BITS_PER_WORD; word < words_for(table->capacity); word++) {
         uint64_t bits = table->open_bits[word];
@@ -371,9 +373,9 @@ int fd_next_open(const fd_table_t *table, int fd) {
     return -1;
 }
 
-int fd_next_open_locked(fd_table_t *table, int fd) {
+int fd_next_open(fd_table_t *table, int fd) {
     uint64_t flags = spinlock_acquire_save(&table->lock);
-    int next = fd_next_open(table, fd);
+    int next = next_open(table, fd);
     spinlock_release_restore(&table->lock, flags);
     return next;
 }
@@ -394,8 +396,15 @@ static uint64_t next_free(const fd_table_t *table, uint64_t minimum) {
     return table->capacity;
 }
 
-int fd_close_on_exec_get(const fd_table_t *table, int fd) {
+static int close_on_exec_bit(const fd_table_t *table, int fd) {
     return (table->close_on_exec_bits[fd / BITS_PER_WORD] >> (fd % BITS_PER_WORD)) & 1;
+}
+
+int fd_close_on_exec_get(fd_table_t *table, int fd) {
+    uint64_t flags = spinlock_acquire_save(&table->lock);
+    int close_on_exec = fd >= 0 && (uint32_t)fd < table->capacity && table->files[fd] && close_on_exec_bit(table, fd);
+    spinlock_release_restore(&table->lock, flags);
+    return close_on_exec;
 }
 
 void fd_close_on_exec_set(fd_table_t *table, int fd, int close_on_exec) {
@@ -426,19 +435,26 @@ fd_table_t *fd_table_create(void) {
 
 static int highest_open(const fd_table_t *table) {
     int highest = -1;
-    for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1)) highest = fd;
+    for (int fd = next_open(table, 0); fd >= 0; fd = next_open(table, fd + 1)) highest = fd;
+    return highest;
+}
+
+static int highest_open_locked(fd_table_t *table) {
+    uint64_t flags = spinlock_acquire_save(&table->lock);
+    int highest = highest_open(table);
+    spinlock_release_restore(&table->lock, flags);
     return highest;
 }
 
 /* The copy is sized for the highest open descriptor, so a table that once grew large shrinks on fork. */
 fd_table_t *fd_table_copy(fd_table_t *source) {
     for (;;) {
-        fd_table_t *table = fd_table_allocate(capacity_for((uint64_t)highest_open(source) + 1));
+        fd_table_t *table = fd_table_allocate(capacity_for((uint64_t)highest_open_locked(source) + 1));
         if (!table) return NULL;
         uint64_t flags = spinlock_acquire_save(&source->lock);
         int fits = highest_open(source) < (int)table->capacity;
-        for (int fd = fits ? fd_next_open(source, 0) : -1; fd >= 0; fd = fd_next_open(source, fd + 1)) {
-            slot_fill(table, fd, source->files[fd], fd_close_on_exec_get(source, fd));
+        for (int fd = fits ? next_open(source, 0) : -1; fd >= 0; fd = next_open(source, fd + 1)) {
+            slot_fill(table, fd, source->files[fd], close_on_exec_bit(source, fd));
             open_file_retain(source->files[fd]);
         }
         spinlock_release_restore(&source->lock, flags);
@@ -447,21 +463,30 @@ fd_table_t *fd_table_copy(fd_table_t *source) {
     }
 }
 
+/* Every user holds a reference (fd_table_reference_of), so the last one walks the table alone. */
 void fd_table_release(fd_table_t *table) {
-    if (reference_drop_unless_last(&table->reference_count)) return;
-    kernel_lock_acquire();
-    if (__atomic_sub_fetch(&table->reference_count, 1, __ATOMIC_ACQ_REL) == 0) {
-        for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
-            descriptor_release(table, table->files[fd]);
-        kfree(table->files);
-        kfree(table);
-    }
-    kernel_lock_release();
+    if (__atomic_sub_fetch(&table->reference_count, 1, __ATOMIC_ACQ_REL)) return;
+    for (int fd = next_open(table, 0); fd >= 0; fd = next_open(table, fd + 1))
+        descriptor_release(table, table->files[fd]);
+    kfree(table->files);
+    kfree(table);
+}
+
+/* The next open descriptor >= *fd marked close-on-exec leaves the table in the same hold of its lock (Linux do_close_on_exec). */
+static open_file_t *close_on_exec_take(fd_table_t *table, int *fd) {
+    uint64_t flags = spinlock_acquire_save(&table->lock);
+    int found = next_open(table, *fd);
+    while (found >= 0 && !close_on_exec_bit(table, found)) found = next_open(table, found + 1);
+    open_file_t *file = found >= 0 ? table->files[found] : NULL;
+    if (file) slot_clear(table, found);
+    spinlock_release_restore(&table->lock, flags);
+    *fd = found + 1;
+    return file;
 }
 
 void fd_table_close_on_exec(fd_table_t *table) {
-    for (int fd = fd_next_open(table, 0); fd >= 0; fd = fd_next_open(table, fd + 1))
-        if (fd_close_on_exec_get(table, fd)) fd_close(table, fd);
+    int fd = 0;
+    for (open_file_t *file; (file = close_on_exec_take(table, &fd)); ) descriptor_release(table, file);
 }
 
 /* The free slot is found and filled under the table lock; growing the table drops it and looks again. */
@@ -482,6 +507,30 @@ int fd_install(fd_table_t *table, open_file_t *file, int minimum_fd, int close_o
             return error;
         }
     }
+}
+
+static int64_t pair_install(fd_table_t *table, open_file_t *ends[2], uint64_t descriptors_address, int close_on_exec) {
+    int first_fd = fd_install(table, ends[0], 0, close_on_exec);
+    if (first_fd < 0) { open_file_release(ends[1]); return first_fd; }
+    int second_fd = fd_install(table, ends[1], 0, close_on_exec);
+    if (second_fd < 0) { fd_close(table, first_fd); return second_fd; }
+    int32_t descriptors[2] = { first_fd, second_fd };
+    if (copy_to_user(descriptors_address, descriptors, sizeof(descriptors)) == 0) return 0;
+    fd_close(table, first_fd);
+    fd_close(table, second_fd);
+    return -EFAULT;
+}
+
+int64_t fd_install_pair_current(open_file_t *ends[2], uint64_t descriptors_address, int close_on_exec) {
+    fd_table_t *table = fd_table_current_reference();
+    if (!table) {
+        open_file_release(ends[0]);
+        open_file_release(ends[1]);
+        return -EBADF;
+    }
+    int64_t result = pair_install(table, ends, descriptors_address, close_on_exec);
+    fd_table_release(table);
+    return result;
 }
 
 int fd_install_at(fd_table_t *table, int fd, open_file_t *file, int close_on_exec) {

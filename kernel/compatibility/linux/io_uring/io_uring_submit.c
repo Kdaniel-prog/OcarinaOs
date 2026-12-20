@@ -241,7 +241,7 @@ void io_uring_request_run(io_uring_request_t *request) {
 /* The fixed file or the descriptor's file, with a reference either way. */
 static open_file_t *request_file_reference(const io_uring_request_t *request) {
     int32_t fd = request->entry.fd;
-    if (!(request->entry.flags & IOSQE_FIXED_FILE)) return fd_get_reference(fd_table_current(), fd);
+    if (!(request->entry.flags & IOSQE_FIXED_FILE)) return fd_get_current_reference(fd);
     open_file_t *file = io_uring_fixed_file(request->ring, (uint32_t)fd);
     if (file) open_file_retain(file);
     return file;
@@ -432,7 +432,7 @@ int64_t io_uring_cancel(io_uring_ring_t *ring, const io_uring_request_t *cancel)
     int all = (match.flags & (IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY)) != 0;
     if (match.flags & IORING_ASYNC_CANCEL_FD) {
         int fixed = (match.flags & IORING_ASYNC_CANCEL_FD_FIXED) || (entry->flags & IOSQE_FIXED_FILE);
-        match.file = fixed ? io_uring_fixed_file(ring, (uint32_t)entry->fd) : fd_get_reference(fd_table_current(), entry->fd);
+        match.file = fixed ? io_uring_fixed_file(ring, (uint32_t)entry->fd) : fd_get_current_reference(entry->fd);
         if (!match.file) return -EBADF;
         if (!fixed) open_file_release(match.file);   /* compared by address only, never followed */
     }

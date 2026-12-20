@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 static unix_sock_t *live_sockets;
-static spinlock_t   live_sockets_lock = SPINLOCK_INITIALIZER;
+static spinlock_t   live_sockets_lock = SPINLOCK_INITIALIZER;   /* the live list, the bound hash, paths and lookups' references */
 
 #define BOUND_SOCKET_BUCKETS 64
 static unix_sock_t *bound_sockets[BOUND_SOCKET_BUCKETS];   /* sockets bound to a socket file, hashed by vnode */
@@ -36,6 +36,7 @@ unix_sock_t *unix_sock_alloc(void) {
     uint8_t *bytes = (uint8_t *)socket;
     for (uint64_t index = 0; index < sizeof(unix_sock_t); index++) bytes[index] = 0;
     socket->state = SOCK_ST_UNBOUND;
+    socket->reference_count = 1;
     socket->rx_buf = ring;
     uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
     socket->next_socket = live_sockets;
@@ -79,36 +80,65 @@ void unix_sock_detach(unix_sock_t *socket) {
     unix_sock_unlock(socket);
 }
 
-/* The end is detached first, so its peer no longer reaches it; the files still queued on it are closed. */
-void unix_sock_free(unix_sock_t *socket) {
-    if (!socket) return;
+/* Lookups take their reference under the list lock, so the last reference leaves the list in the same hold. */
+static int unix_sock_unlink_if_last(unix_sock_t *socket) {
+    uint32_t count = __atomic_load_n(&socket->reference_count, __ATOMIC_RELAXED);
+    while (count > 1)
+        if (__atomic_compare_exchange_n(&socket->reference_count, &count, count - 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 0;
+    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+    int last = __atomic_sub_fetch(&socket->reference_count, 1, __ATOMIC_ACQ_REL) == 0;
+    if (last) {
+        if (socket->bound_vnode) bound_socket_remove(socket);
+        if (socket->previous_socket) socket->previous_socket->next_socket = socket->next_socket;
+        else live_sockets = socket->next_socket;
+        if (socket->next_socket) socket->next_socket->previous_socket = socket->previous_socket;
+    }
+    spinlock_release_restore(&live_sockets_lock, flags);
+    return last;
+}
+
+/* The end was detached first, so its peer no longer reaches it; the files still queued on it are closed. */
+void unix_sock_put(unix_sock_t *socket) {
+    if (!socket || !unix_sock_unlink_if_last(socket)) return;
     while (socket->passed_count) open_file_release(unix_passed_take(socket));
     linux_wait_queue_destroy(&socket->queue);
     unix_connection_t *connection = socket->connection;
     if (connection && !__atomic_sub_fetch(&connection->reference_count, 1, __ATOMIC_ACQ_REL)) kfree(connection);
-    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
-    if (socket->bound_vnode) bound_socket_remove(socket);
-    if (socket->previous_socket) socket->previous_socket->next_socket = socket->next_socket;
-    else live_sockets = socket->next_socket;
-    if (socket->next_socket) socket->next_socket->previous_socket = socket->previous_socket;
-    spinlock_release_restore(&live_sockets_lock, flags);
     if (socket->bound_vnode) vnode_release(socket->bound_vnode);
     kfree(socket->rx_buf);
     kfree(socket);
 }
 
-unix_sock_t *unix_sock_find(const char *path) {
-    if (!path) return (void*)0;
-    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+/* Under the list lock. */
+static unix_sock_t *abstract_listener(const char *path) {
     unix_sock_t *socket = live_sockets;
     for (; socket; socket = socket->next_socket) {
-        if (socket->state != SOCK_ST_LISTENING || socket->bound_vnode) continue;
+        if (unix_sock_state(socket) != SOCK_ST_LISTENING || socket->bound_vnode) continue;
         int character = 0;
         while (socket->path[character] && path[character] && socket->path[character] == path[character]) character++;
         if (socket->path[character] == path[character]) break;
     }
+    return socket;
+}
+
+unix_sock_t *unix_sock_find(const char *path) {
+    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+    unix_sock_t *socket = abstract_listener(path);
+    if (socket) __atomic_add_fetch(&socket->reference_count, 1, __ATOMIC_RELAXED);
     spinlock_release_restore(&live_sockets_lock, flags);
     return socket;
+}
+
+int unix_sock_name_abstract(unix_sock_t *socket, const char *path) {
+    uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
+    int taken = abstract_listener(path) != (void*)0;
+    if (!taken) {
+        int character = 0;
+        for (; path[character] && character < UNIX_PATH_MAX - 1; character++) socket->path[character] = path[character];
+        socket->path[character] = '\0';
+    }
+    spinlock_release_restore(&live_sockets_lock, flags);
+    return taken ? -EADDRINUSE : 0;
 }
 
 void unix_sock_bind_file(unix_sock_t *socket, struct vnode *vnode) {
@@ -124,8 +154,10 @@ unix_sock_t *unix_sock_find_bound(const struct vnode *vnode) {
     uint64_t flags = spinlock_acquire_save(&live_sockets_lock);
     unix_sock_t *socket = *bound_bucket(vnode);
     while (socket && socket->bound_vnode != vnode) socket = socket->bound_next;
+    if (socket && unix_sock_state(socket) != SOCK_ST_LISTENING) socket = (void*)0;
+    if (socket) __atomic_add_fetch(&socket->reference_count, 1, __ATOMIC_RELAXED);
     spinlock_release_restore(&live_sockets_lock, flags);
-    return socket && socket->state == SOCK_ST_LISTENING ? socket : (void*)0;
+    return socket;
 }
 
 void unix_sock_wake(unix_sock_t *socket, int events) {
