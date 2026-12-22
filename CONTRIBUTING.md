@@ -22,6 +22,16 @@ a public issue ([SECURITY.md](SECURITY.md)). Questions belong in Discussions.
 5. Open a pull request against `main` and fill in the template. The maintainer reviews it; changes are merged only
    after the maintainer's approval and a green CI run.
 
+## Build packages
+
+On Ubuntu 24.04:
+```bash
+sudo apt-get install build-essential g++ gcc-x86-64-linux-gnu nasm xorriso mtools sbsigntool python3-virt-firmware \
+  libwayland-dev wayland-protocols libpixman-1-dev libxkbcommon-dev libfreetype-dev libpng-dev libjpeg-dev \
+  qemu-system-x86 ovmf curl unzip xz-utils python3 python3-pil
+```
+The Vulkan test needs QEMU 11.1 and virglrenderer 1.3 built from source ([docs/testing.md](docs/testing.md)).
+
 ## Code rules
 
 - Everything is in English: code, comments, kernel messages, docs.

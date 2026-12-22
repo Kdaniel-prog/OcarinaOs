@@ -6,7 +6,7 @@ kernel and FreeBSD's Linuxulator runs them on the FreeBSD kernel.
 Guiding principle: **implement interfaces exactly, then reuse existing software unmodified.**
 Every correct Linux syscall or Wayland message unlocks thousands of existing programs with zero porting.
 
-Development follows these layers, top to bottom (the diagram is in the [README](../README.md#how-it-fits-together)).
+Development follows these layers, top to bottom (the diagram is in the [README](../README.md#how-it-works)).
 A layer talks only to the one below it, through that layer's public interface.
 
 | Layer | What it holds | Where |
